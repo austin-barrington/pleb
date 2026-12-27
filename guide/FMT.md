@@ -7,7 +7,7 @@ The rules below are the specification. If the formatter and a human disagree, th
 ## Whitespace
 
 - **Indentation** is 4 spaces. No tabs, ever. A tab in the input is an error E306 ("tab where space expected") unless it is inside a string literal.
-- **One statement per line.** Two statements on one line are an error. (This is the opposite of Go/C, where `;` is the separator; in Pleb the newline is the terminator and the line is the unit.)
+- **One statement per line.** Two statements on one line are an error. (In Pleb the newline is the terminator and the line is the unit; semicolons are not statement separators.)
 - **No trailing whitespace** at end of line.
 - **No blank lines** inside a block of consecutive statements, except to separate *logical groups* — and a logical group is a run of statements where each depends on the one before. The formatter does not infer intent; it collapses consecutive blank lines to one and strips leading/trailing blank lines inside blocks.
 - **Files end with exactly one newline.**

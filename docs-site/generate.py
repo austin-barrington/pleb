@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Single-source-of-truth Odin-style documentation & LLM brief generator (Track 5).
+"""Single-source-of-truth documentation & LLM brief generator (Track 5).
 
     python3 docs-site/generate.py [--pleb /path/to/pleb] [--out docs-site/dist]
 
 Generates:
-  Human site (Odin-inspired dark slate/indigo theme):
+  Human site (dark slate/indigo theme):
     /index.html, /docs/index.html     - Language hub, Getting Started, Guide, Soundness & Benchmarks
     /docs/errors/index.html           - Interactive searchable error/warning matrix (E001-E306, W101-W105)
     /docs/guide/index.html            - Rendered GUIDE.md
     /docs/spec/index.html             - Rendered SPEC.md + GRAMMAR.md + FMT.md
     /docs/benchmarks/index.html       - Rendered docs/BENCHMARKS.md
-    /pkg/index.html                   - 3-column Odin-style package portal with instant `/` fuzzy search
+    /pkg/index.html                   - 3-column package portal with instant `/` fuzzy search
     /pkg/<slug>/index.html            - Per-module 3-column docs with Types/Constants/Functions/Laws & Verified Law Badges
   Machine / LLM endpoints (strict token budgets):
     /llms.txt                         - Root LLM index
@@ -251,7 +251,7 @@ def page_shell(title: str, root_rel: str, body: str, active_nav: str = "") -> st
 
 LANG_BRIEF_MD = """# Pleb Language Brief (LLM Reference)
 
-Pleb is a statically-typed, self-hosted systems/app language: Go-like syntax, Rust-style borrow checking with CoW value semantics, total `err` channel (S4), acyclic call graph (no recursion, S3), canonical `pleb fmt` (S7), and Lean `4.34.0`-replayed `law`/`proof` blocks.
+Pleb is a statically-typed, self-hosted systems/app language with minimal syntax, borrow checking with CoW value semantics, total `err` channel (S4), acyclic call graph (no recursion, S3), canonical `pleb fmt` (S7), and Lean `4.34.0`-replayed `law`/`proof` blocks.
 
 ## Types & Literals
 - Primitives: `int` (arbitrary precision, i64 fast path), `float` (f64), `bool`, `byte` (`0x00`..`0xff`), `str` (UTF-8), `err` (`noerr`, `error("fmt %s %d", a, b)`).
@@ -496,7 +496,7 @@ def main() -> int:
     # 1. Human landing & /docs/ hub
     hub_body = f"""<div class="container">
   <h1>Pleb Language Documentation</h1>
-  <p>Self-hosted compiled language combining Go clarity, Rust ownership, total S4 error handling,
+  <p>Self-hosted compiled language with ownership and borrowing, total S4 error handling,
   canonical formatting (S7), and <strong>Lean 4.34.0-verified laws</strong>.</p>
   <div class="card-grid">
     <div class="card"><h3>56 Stdlib Modules</h3><p>{total_funcs} documented functions across networking, HTTP/1.1, TLS 1.3, crypto, compression, regex, PNG, and X11 windowing.</p><a href="{{rel}}pkg/index.html">Browse Packages →</a></div>
@@ -514,7 +514,7 @@ func main() err {{
   <ul>
     <li><a href="{{rel}}docs/guide/index.html">Language Guide</a> — types, ownership, S4 errors, laws, concurrency, and package manager</li>
     <li><a href="{{rel}}docs/laws/index.html">Laws &amp; Proofs Guide</a> — writing human-readable laws instead of tests, every tactic, and Lean 4.34.0 replay</li>
-    <li><a href="{{rel}}pkg/index.html">Standard Library Portal (/pkg/)</a> — 3-column Odin-style browser with Verified Law Badges</li>
+    <li><a href="{{rel}}pkg/index.html">Standard Library Portal (/pkg/)</a> — 3-column browser with Verified Law Badges</li>
     <li><a href="{{rel}}docs/errors/index.html">Error & Warning Reference</a> — all {len(errors_list)} codes (E001–E306, W101–W105)</li>
     <li><a href="{{rel}}docs/spec/index.html">SPEC, GRAMMAR & FMT</a> — formal guarantees S1–S7</li>
     <li><a href="{{rel}}docs/benchmarks/index.html">Benchmarks &amp; Safety-vs-Speed Ablation</a></li>
@@ -607,7 +607,7 @@ func main() err {{
     llms_lines = [
         "# Pleb Programming Language — LLM Documentation Index",
         "",
-        "> Self-hosted compiled language with Go syntax, Rust ownership, total S4 `err` channel,",
+        "> Self-hosted compiled language with ownership and borrowing, total S4 `err` channel,",
         "> acyclic call graph (S3), canonical `pleb fmt` (S7), and Lean 4.34.0-replayed `law`/`proof` blocks.",
         "",
         "## Core Briefs",

@@ -1,6 +1,6 @@
 # Pleb
 
-It works like Rust, feels like Go, and abides by the law.
+Safe by ownership, simple by design, and proved by law.
 
 Pleb is a self-hosted, general-purpose compiled programming language. It gives you:
 
@@ -8,7 +8,7 @@ Pleb is a self-hosted, general-purpose compiled programming language. It gives y
 - **A single total error channel (S4):** every fallible function returns `(value, err)` or `err`. No exceptions, no panics on OS/parse errors, no hidden control flow.
 - **Machine-checked laws and proofs:** declare invariants directly in `.pleb` source, checked by Pleb's decidable kernel and replayable in **Lean `4.34.0`**.
 - **One canonical format (S7):** `pleb fmt` is deterministic, total, and confluent.
-- **Zero-dependency Go-scale standard library & toolchain:** 56 bundled `std/*` modules with **310+ Lean-replayed laws**, native x86-64/AArch64 binaries, `< 50 ms` incremental builds, and Go-style `pleb get` / `pleb mod` package management.
+- **Zero-dependency standard library & toolchain:** 56 bundled `std/*` modules with **310+ Lean-replayed laws**, native x86-64/AArch64 binaries, `< 50 ms` incremental builds, and built-in `pleb get` / `pleb mod` package management.
 
 ```pleb
 import std/io
@@ -28,7 +28,7 @@ func main() err {
 2. **Errors are values.** Every fallible function returns `err` as its final return value. The caller must compare `e` against `noerr` or return it in the same block (`E005`).
 3. **Code proves what it claims.** Loop-free core logic can declare `law` / `proof` blocks checked structurally by the compiler and replayable in Lean `4.34.0` using only `[propext, Classical.choice, Quot.sound]`.
 4. **One way to write code.** `pleb fmt` is deterministic and confluent. Style arguments end at the formatter.
-5. **Batteries-included, law-verified standard library.** `std/*` ships 56 bundled modules (I/O, OS, networking, HTTP/1.1, TLS 1.3, modern cryptography, compression, archives, linear-time regex, PNG, and native windowing) with zero external C toolchain dependencies.
+5. **Batteries-included, law-verified standard library.** `std/*` ships 56 bundled modules (I/O, OS, networking, HTTP/1.1, TLS 1.3, modern cryptography, compression, archives, linear-time regex, PNG, and native windowing) with zero external toolchain dependencies.
 
 ## Hello, world
 
@@ -174,7 +174,7 @@ Division and remainder (`/`, `%`) on `int` and `byte` statically require a nonze
 
 ## Control flow and loops
 
-Pleb has Go-style `for` loops (`for init; cond; step`, `for cond`, `for`, `for x in xs`, `for k, v in m`), `if` / `else if` / `else` (usable as an expression when `else` is present), `break`, and `continue`.
+Pleb has `for` loops (`for init; cond; step`, `for cond`, `for`, `for x in xs`, `for k, v in m`), `if` / `else if` / `else` (usable as an expression when `else` is present), `break`, and `continue`.
 
 ```pleb
 func sum_squares(n: int) int {
@@ -258,7 +258,7 @@ func main() err {
 
 ## Standard library (56 bundled modules)
 
-Pleb ships a Go-scale, zero-dependency standard library organized in three tiers, with **310+ Lean-replayed laws**:
+Pleb ships a zero-dependency standard library organized in three tiers, with **310+ Lean-replayed laws**:
 
 - **Tier 1 (Core):** `std`, `std/io`, `std/process`, `std/list`, `std/map`, `std/sync`, `std/hash`, `std/math/bits`, `std/unicode`, `std/utf8`, `std/bytes`, `std/str`, `std/json`, `std/sort`, `std/slices`, `std/maps`, `std/heap`, `std/strconv`, `std/flag`, `std/time`, `std/fmt`, `std/path`, `std/os`, `std/bufio`, `std/log`, `std/math`, `std/math/rand`.
 - **Tier 2 (Networking, Crypto, Encodings, Archives):** `std/net`, `std/net/url`, `std/net/http`, `std/crypto/{rand,sha256,sha512,hmac,aes,chacha20,ed25519,tls}`, `std/encoding/{binary,hex,base64,csv,toml,json}`, `std/compress/{flate,zlib,gzip}`, `std/archive/{tar,zip}`.
