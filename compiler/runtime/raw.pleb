@@ -94,6 +94,13 @@ func sock_read(fd: int, max_len: int) (list<byte>, err) {
 func sock_close(fd: int) err {
     return error("sock_close unavailable in stage0")
 }
+# Raw file descriptor read/write hooks (map to runtime fd_read/fd_write; unavailable on stage0).
+func fd_read(fd: int, max_len: int) (list<byte>, err) {
+    return [], error("fd_read unavailable in stage0")
+}
+func fd_write(fd: int, data: list<byte>) (int, err) {
+    return 0, error("fd_write unavailable in stage0")
+}
 # Fast zero-boxing ELF writer: reads raw prefix file, appends entry bytes, applies
 # 32-bit LE relocations, and writes an executable directly to out_path.
 func emit_patched_elf(

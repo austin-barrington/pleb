@@ -3,6 +3,7 @@ import std/process
 
 import diagnostics
 import driver
+import lsp
 import mod
 import tooling
 
@@ -21,6 +22,7 @@ func main() err {
     if args.len() >= 1 && args[0] == "run" { return tooling::run_command(args.slice(1, args.len())) }
     if args.len() >= 1 && args[0] == "test" { return tooling::test_command(args.slice(1, args.len())) }
     if args.len() >= 1 && args[0] == "doc" { return tooling::doc_command(args.slice(1, args.len())) }
+    if args.len() >= 1 && args[0] == "lsp" { return lsp::run_command(args.slice(1, args.len())) }
     if args.len() >= 1 && args[0] == "init" { return tooling::init_command(args.slice(1, args.len())) }
     if args.len() >= 1 && args[0] == "get" { return mod::get_command(args.slice(1, args.len())) }
     if args.len() >= 1 && args[0] == "mod" { return mod::mod_command(args.slice(1, args.len())) }

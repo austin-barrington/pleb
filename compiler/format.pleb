@@ -937,17 +937,71 @@ func declarations(source: str) (list<(str, int, int)>, err) {
     return result, noerr
 }
 
-# Each top-level law name, in declaration order.
-func law_names(source: str) (list<str>, err) {
-    result: list<str>
-    tokens, lex_error := lexer::lex(source)
+# 1-indexed line number for byte offset within source.
+func line_of_offset(source: &str, offset: int) int {
+    bytes := source.bytes()
+    limit := offset
+    if limit > bytes.len() { limit = bytes.len() }
+    line := 1
+    for index := 0; index < limit; index = index + 1 {
+        found := bytes.get(index.clone())
+        if found.is_some {
+            if found.value == 0x0a { line = line + 1 }
+        }
+    }
+    return line
+}
+
+# Each top-level law name and its 1-indexed declaration line, in declaration order.
+func law_items(source: str) (list<(str, int)>, err) {
+    result: list<(str, int)>
+    tokens, lex_error := lexer::lex(source.clone())
     if lex_error != noerr { return result, lex_error }
     roles, starts := roles_of(&tokens)
     for start in starts {
         if text_at(&tokens, start.clone()) != "law" { continue }
         position := skip_trivia(&tokens, start + 1)
-        name := text_at(&tokens, position)
-        if name != "" { result.push(name) }
+        tok      := token_of(&tokens, position)
+        name     := tok.1
+        if name != "" { result.push((name, line_of_offset(&source, tok.2))) }
+    }
+    return result, noerr
+}
+
+# Each top-level law name, in declaration order.
+func law_names(source: str) (list<str>, err) {
+    result: list<str>
+    items, scan_error := law_items(source)
+    if scan_error != noerr { return result, scan_error }
+    for item in items { result.push(item.0) }
+    return result, noerr
+}
+
+# Each function whose name starts with test_, its result kind, and its 1-indexed line.
+func test_function_items(source: str) (list<(str, str, int)>, err) {
+    result: list<(str, str, int)>
+    tokens, lex_error := lexer::lex(source.clone())
+    if lex_error != noerr { return result, lex_error }
+    roles, starts := roles_of(&tokens)
+    for start in starts {
+        if text_at(&tokens, start.clone()) != "func" { continue }
+        position := skip_trivia(&tokens, start + 1)
+        tok      := token_of(&tokens, position.clone())
+        name     := tok.1.clone()
+        if !name.starts_with("test_") { continue }
+        open      := skip_trivia(&tokens, position + 1)
+        close     := skip_trivia(&tokens, open + 1)
+        after     := skip_trivia(&tokens, close + 1)
+        following := text_at(&tokens, after.clone())
+        kind      := "invalid"
+        if text_at(&tokens, open) == "(" && text_at(&tokens, close) == ")" {
+            if following == "{" {
+                kind = ""
+            } else if following == "err" && text_at(&tokens, skip_trivia(&tokens, after + 1)) == "{" {
+                kind = "err"
+            }
+        }
+        result.push((name, kind, line_of_offset(&source, tok.2)))
     }
     return result, noerr
 }
@@ -956,27 +1010,8 @@ func law_names(source: str) (list<str>, err) {
 # "err", or "invalid" when it takes arguments or returns something else.
 func test_functions(source: str) (list<(str, str)>, err) {
     result: list<(str, str)>
-    tokens, lex_error := lexer::lex(source)
-    if lex_error != noerr { return result, lex_error }
-    roles, starts := roles_of(&tokens)
-    for start in starts {
-        if text_at(&tokens, start.clone()) != "func" { continue }
-        position := skip_trivia(&tokens, start + 1)
-        name := text_at(&tokens, position.clone())
-        if !name.starts_with("test_") { continue }
-        open := skip_trivia(&tokens, position + 1)
-        close := skip_trivia(&tokens, open + 1)
-        after := skip_trivia(&tokens, close + 1)
-        following := text_at(&tokens, after.clone())
-        kind := "invalid"
-        if text_at(&tokens, open) == "(" && text_at(&tokens, close) == ")" {
-            if following == "{" {
-                kind = ""
-            } else if following == "err" && text_at(&tokens, skip_trivia(&tokens, after + 1)) == "{" {
-                kind = "err"
-            }
-        }
-        result.push((name, kind))
-    }
+    items, scan_error := test_function_items(source)
+    if scan_error != noerr { return result, scan_error }
+    for item in items { result.push((item.0, item.1)) }
     return result, noerr
 }

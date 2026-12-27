@@ -146,3 +146,105 @@ func display(problem: err) err {
     if problem == noerr { return noerr }
     return report(lines(problem))
 }
+
+func json_body(text: str) str {
+    out := ""
+    bs  := text.bytes()
+    run := 0
+    for i := 0; i < bs.len(); i = i + 1 {
+        b := byte_at(&bs, i.clone())
+        if b == 0x22 || b == 0x5c || b < 0x20 {
+            if i > run { out = out + text.slice(run.clone(), i.clone()) }
+            if b == 0x22 {
+                out = out + "\\\""
+            } else if b == 0x5c {
+                out = out + "\\\\"
+            } else if b == 0x0a {
+                out = out + "\\n"
+            } else if b == 0x0d {
+                out = out + "\\r"
+            } else if b == 0x09 {
+                out = out + "\\t"
+            } else {
+                out = out + " "
+            }
+            run = i + 1
+        }
+    }
+    if bs.len() > run { out = out + text.slice(run, bs.len()) }
+    return out
+}
+
+func json_escape(text: str) str {
+    return "\"" + json_body(text) + "\""
+}
+
+# Compute 1-indexed UTF-8 (line, col, end_line, end_col) for byte offsets start..end.
+func locate(source: &str, start: int, end: int) (int, int, int, int) {
+    bytes := source.bytes()
+    limit := start.clone()
+    if limit < 0 { limit = 0 }
+    if limit > bytes.len() { limit = bytes.len() }
+    stop := end.clone()
+    if stop < limit { stop = limit.clone() }
+    if stop > bytes.len() { stop = bytes.len() }
+    line       := 1
+    line_start := 0
+    for index := 0; index < limit; index = index + 1 {
+        if byte_at(&bytes, index.clone()) == 0x0a {
+            line = line + 1
+            line_start = index + 1
+        }
+    }
+    col := 1
+    for index := line_start.clone(); index < limit; index = index + 1 {
+        if starts_char(byte_at(&bytes, index.clone())) { col = col + 1 }
+    }
+    end_line       := line.clone()
+    end_line_start := line_start.clone()
+    for index := limit.clone(); index < stop; index = index + 1 {
+        if byte_at(&bytes, index.clone()) == 0x0a {
+            end_line = end_line + 1
+            end_line_start = index + 1
+        }
+    }
+    end_col := 1
+    for index := end_line_start; index < stop; index = index + 1 {
+        if starts_char(byte_at(&bytes, index.clone())) { end_col = end_col + 1 }
+    }
+    if end_line == line && end_col <= col { end_col = col.clone() + 1 }
+    return line, col, end_line, end_col
+}
+
+func json_diagnostic(
+    code:     str,
+    severity: str,
+    file:     str,
+    line:     int,
+    col:      int,
+    end_line: int,
+    end_col:  int,
+    message:  str,
+    hint:     str
+) str {
+    return "{\"code\":" + json_escape(code) + ",\"severity\":" + json_escape(severity) +
+            ",\"file\":" + json_escape(file) + ",\"line\":" + line.to_str() + ",\"col\":" +
+            col.to_str() + ",\"end_line\":" + end_line.to_str() + ",\"end_col\":" +
+            end_col.to_str() + ",\"message\":" + json_escape(message) + ",\"hint\":" +
+            json_escape(hint) + "}"
+}
+
+func problem_json(problem: err, fallback_file: str) str {
+    text := problem.to_str()
+    parsed, ok := parse(text.clone())
+    if !ok {
+        return json_diagnostic("E000", "error", fallback_file, 1, 1, 1, 1, text, "")
+    }
+    path, code, start, end, message, suggestion := parsed
+    source, read_error := io::read_file(path.clone())
+    if read_error != noerr {
+        return json_diagnostic(code, "error", path, 1, 1, 1, 1, message, suggestion)
+    }
+    line, col, end_line, end_col := locate(&source, start, end)
+    return json_diagnostic(code, "error", path, line, col, end_line, end_col, message, suggestion)
+}

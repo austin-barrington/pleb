@@ -75,6 +75,8 @@ jobs:
           python3 scripts/check-opt-parity.py "$PLEB_STAGE2"
           python3 scripts/check-stdlib.py "$PLEB_STAGE2"
           python3 scripts/check-pkg-manager.py "$PLEB_STAGE2"
+          python3 scripts/check-json-cli.py "$PLEB_STAGE2"
+          python3 scripts/check-lsp.py "$PLEB_STAGE2"
           python3 scripts/check-docs.py "$PLEB_STAGE2"
           python3 scripts/verify-binary-format.py "$PLEB_STAGE2"
 

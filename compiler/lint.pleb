@@ -88,8 +88,13 @@ func emit_warning(
     }
 }
 
-func check_file(path: str, source: str, nodes: &list<Node>, roots: &list<int>) list<str> {
-    out: list<str>
+func check_file_items(
+    path:   str,
+    source: str,
+    nodes:  &list<Node>,
+    roots:  &list<int>
+) list<(str, str, int, int, str, str)> {
+    items: list<(str, str, int, int, str, str)>
     for root in roots.clone() {
         if root < 0 || root >= nodes.len() { continue }
         item := nodes[root.clone()].clone()
@@ -98,38 +103,33 @@ func check_file(path: str, source: str, nodes: &list<Node>, roots: &list<int>) l
         if name == "" || name == "_" { continue }
         if kind == "struct" || kind == "choice" || kind == "alias" {
             if !is_camel_case(name.clone()) {
-                emit_warning(&mut out, path.clone(), &source, "W102", item.2.clone(),
-                        item.3.clone(),
+                items.push((path.clone(), "W102", item.2.clone(), item.3.clone(),
                         "type name " + name.clone() + " should be CamelCase",
-                        "rename " + name.clone() + " to CamelCase without underscores")
+                        "rename " + name.clone() + " to CamelCase without underscores"))
             }
             if has_allcaps_acronym(name.clone()) {
-                emit_warning(&mut out, path.clone(), &source, "W105", item.2.clone(),
-                        item.3.clone(),
+                items.push((path.clone(), "W105", item.2.clone(), item.3.clone(),
                         "identifier " + name.clone() +
                         " contains an all-caps acronym longer than 2 letters",
-                        "capitalize only the first letter of the acronym (e.g. HttpServer)")
+                        "capitalize only the first letter of the acronym (e.g. HttpServer)"))
             }
         } else if kind == "function" {
             if !is_snake_case(name.clone()) {
-                emit_warning(&mut out, path.clone(), &source, "W103", item.2.clone(),
-                        item.3.clone(),
+                items.push((path.clone(), "W103", item.2.clone(), item.3.clone(),
                         "function name " + name.clone() + " should be snake_case",
-                        "rename " + name.clone() + " using lowercase letters and underscores")
+                        "rename " + name.clone() + " using lowercase letters and underscores"))
             }
             if has_allcaps_acronym(name.clone()) {
-                emit_warning(&mut out, path.clone(), &source, "W105", item.2.clone(),
-                        item.3.clone(),
+                items.push((path.clone(), "W105", item.2.clone(), item.3.clone(),
                         "identifier " + name.clone() +
                         " contains an all-caps acronym longer than 2 letters",
-                        "use lowercase acronym letters in snake_case names")
+                        "use lowercase acronym letters in snake_case names"))
             }
         } else if kind == "constant" {
             if !is_screaming_snake(name.clone()) {
-                emit_warning(&mut out, path.clone(), &source, "W104", item.2.clone(),
-                        item.3.clone(),
+                items.push((path.clone(), "W104", item.2.clone(), item.3.clone(),
                         "const name " + name.clone() + " should be SCREAMING_SNAKE",
-                        "rename " + name + " using uppercase letters and underscores")
+                        "rename " + name + " using uppercase letters and underscores"))
             }
         }
     }
@@ -142,16 +142,25 @@ func check_file(path: str, source: str, nodes: &list<Node>, roots: &list<int>) l
         name := item.1.clone()
         if name == "" || name == "_" { continue }
         if !is_snake_case(name.clone()) {
-            emit_warning(&mut out, path.clone(), &source, "W101", item.2.clone(), item.3.clone(),
+            items.push((path.clone(), "W101", item.2.clone(), item.3.clone(),
                     "local variable " + name.clone() + " should be snake_case",
-                    "rename " + name.clone() + " using lowercase letters and underscores")
+                    "rename " + name.clone() + " using lowercase letters and underscores"))
         }
         if has_allcaps_acronym(name.clone()) {
-            emit_warning(&mut out, path.clone(), &source, "W105", item.2.clone(), item.3.clone(),
+            items.push((path.clone(), "W105", item.2.clone(), item.3.clone(),
                     "identifier " + name.clone() +
                     " contains an all-caps acronym longer than 2 letters",
-                    "use lowercase acronym letters in snake_case names")
+                    "use lowercase acronym letters in snake_case names"))
         }
+    }
+    return items
+}
+
+func check_file(path: str, source: str, nodes: &list<Node>, roots: &list<int>) list<str> {
+    out: list<str>
+    items := check_file_items(path, source.clone(), nodes, roots)
+    for item in items {
+        emit_warning(&mut out, item.0, &source, item.1, item.2, item.3, item.4, item.5)
     }
     return out
 }

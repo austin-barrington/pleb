@@ -1,0 +1,1447 @@
+# In-binary Language Server Protocol (JSON-RPC 2.0 over stdio) for Pleb.
+# Supports initialize/shutdown/exit, document sync + publishDiagnostics,
+# hover (types, doc comments, verified law badge), go-to-definition (same-file
+# and imported modules), documentSymbol, formatting, and quick-fix codeActions
+# for E005, E038, and E302.
+
+import std/io
+import std/json
+import std/process
+import std/str
+
+import backend
+import diagnostics
+import format
+import lexer
+import lint
+import parser
+import paths
+import project
+import standard_source
+import version
+
+import runtime/raw
+
+# ---------------------------------------------------------------------------
+# Diagnostics & verification
+
+struct DiagInfo {
+    code:     str,
+    severity: int,
+    file:     str,
+    sl:       int,
+    sc:       int,
+    el:       int,
+    ec:       int,
+    message:  str,
+    hint:     str,
+}
+
+# ---------------------------------------------------------------------------
+# Source scanning: symbols, doc comments, word-at-position, local types
+
+struct SymItem {
+    kind:        str,
+    name:        str,
+    sig:         str,
+    doc:         str,
+    line:        int,
+    col:         int,
+    end_line:    int,
+    end_col:     int,
+    sym_kind:    int,
+    is_verified: bool,
+}
+
+# ---------------------------------------------------------------------------
+# JSON & string helpers (zero external deps, Stage-0 safe)
+
+func byte_at(bs: &list<byte>, idx: int) byte {
+    found := bs.get(idx)
+    if found.is_some { return found.value }
+    return 0x00
+}
+
+func json_esc(text: str) str {
+    return diagnostics::json_escape(text)
+}
+
+func json_body(text: str) str {
+    return diagnostics::json_body(text)
+}
+
+func bytes_to_str_lossy(bs: &list<byte>, start: int, end: int) str {
+    s := start.clone()
+    e := end.clone()
+    if s < 0 { s = 0 }
+    if e > bs.len() { e = bs.len() }
+    if s >= e { return "" }
+    out, ok := raw::slice_str(bs, s.clone(), e.clone() - s.clone())
+    if ok { return out }
+    acc := ""
+    for i := s; i < e; i = i + 1 {
+        b := raw::byte_val(byte_at(bs, i.clone()))
+        if b == 10 {
+            acc = acc + " "
+        } else if b >= 32 && b < 127 {
+            alpha :=
+                    " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+            acc = acc + alpha.slice(b.clone() - 32, b - 31)
+        }
+    }
+    return acc
+}
+
+func split_lines(text: str) list<str> {
+    out: list<str>
+    bs    := text.bytes()
+    start := 0
+    for i := 0; i < bs.len(); i = i + 1 {
+        if raw::byte_val(byte_at(&bs, i.clone())) == 10 {
+            stop := i.clone()
+            if stop > start && raw::byte_val(byte_at(&bs, stop - 1)) == 13 { stop = stop - 1 }
+            out.push(text.slice(start.clone(), stop))
+            start = i + 1
+        }
+    }
+    if start < bs.len() {
+        stop := bs.len()
+        if stop > start && raw::byte_val(byte_at(&bs, stop - 1)) == 13 { stop = stop - 1 }
+        out.push(text.slice(start, stop))
+    }
+    if out.len() == 0 { out.push("") }
+    return out
+}
+
+func join_lines_json(lines: list<str>) str {
+    escaped: list<str>
+    for line in lines { escaped.push(json_body(line)) }
+    return "\"" + str::join("\\n", escaped) + "\""
+}
+
+func find_substr(haystack: str, needle: str, start: int) int {
+    hb := haystack.bytes()
+    nb := needle.bytes()
+    if nb.len() == 0 { return start }
+    limit := hb.len() - nb.len()
+    for i := start.clone(); i <= limit; i = i + 1 {
+        matched := true
+        for j := 0; j < nb.len(); j = j + 1 {
+            if byte_at(&hb, i.clone() + j.clone()) != byte_at(&nb, j.clone()) {
+                matched = false
+                break
+            }
+        }
+        if matched { return i }
+    }
+    return -1
+}
+
+func is_ident_byte(b: byte) bool {
+    v := raw::byte_val(b)
+    return (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || (v >= 48 && v <= 57) || v == 95
+}
+
+func is_lower_ascii(b: byte) bool {
+    v := raw::byte_val(b)
+    return v >= 97 && v <= 122
+}
+
+func is_upper_ascii(b: byte) bool {
+    v := raw::byte_val(b)
+    return v >= 65 && v <= 90
+}
+
+func leading_spaces(line: str) str {
+    bs := line.bytes()
+    i  := 0
+    for i < bs.len() {
+        v := raw::byte_val(byte_at(&bs, i.clone()))
+        if v != 32 && v != 9 { break }
+        i = i + 1
+    }
+    return line.slice(0, i)
+}
+
+func ascii_lower(s: str) str {
+    upper := "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    lower := "abcdefghijklmnopqrstuvwxyz"
+    out   := ""
+    bs    := s.bytes()
+    for i := 0; i < bs.len(); i = i + 1 {
+        b := raw::byte_val(byte_at(&bs, i.clone()))
+        if b >= 65 && b <= 90 {
+            idx := b - 65
+            out = out + lower.slice(idx.clone(), idx + 1)
+        } else {
+            out = out + s.slice(i.clone(), i + 1)
+        }
+    }
+    return out
+}
+
+func json_obj_get(v: json, key: str) opt<json> {
+    return case v{
+            jnull => opt.none,
+            jbool(b) => opt.none,
+            jnum(n) => opt.none,
+            jstr(s) => opt.none,
+            jarr(xs) => opt.none,
+            jobj(m) => m.get(key),
+    }
+}
+
+func json_as_str(v: json) (str, bool) {
+    return case v{
+            jnull => ("", false),
+            jbool(b) => ("", false),
+            jnum(n) => ("", false),
+            jstr(s) => (s, true),
+            jarr(xs) => ("", false),
+            jobj(m) => ("", false),
+    }
+}
+
+func parse_json_int(f: float) (int, bool) {
+    s      := f.to_str()
+    parsed := s.to_int()
+    if parsed.is_some { return parsed.value, true }
+    dot := find_substr(s.clone(), ".", 0)
+    if dot > 0 {
+        whole := s.slice(0, dot).to_int()
+        if whole.is_some { return whole.value, true }
+    }
+    return 0, false
+}
+
+func json_raw_num(f: float) str {
+    s := f.to_str()
+    if s.ends_with(".0") { return s.slice(0, s.len() - 2) }
+    return s
+}
+
+func json_as_int(v: json) (int, bool) {
+    return case v{
+            jnull => (0, false),
+            jbool(b) => (0, false),
+            jnum(n) => parse_json_int(n),
+            jstr(s) => (0, false),
+            jarr(xs) => (0, false),
+            jobj(m) => (0, false),
+    }
+}
+
+func json_as_arr(v: json) (list<json>, bool) {
+    return case v{
+            jnull => ([], false),
+            jbool(b) => ([], false),
+            jnum(n) => ([], false),
+            jstr(s) => ([], false),
+            jarr(xs) => (xs, true),
+            jobj(m) => ([], false),
+    }
+}
+
+func json_raw_id(v: json) (str, bool) {
+    return case v{
+            jnull => ("null", true),
+            jbool(b) => ("", false),
+            jnum(n) => (json_raw_num(n), true),
+            jstr(s) => (json_esc(s), true),
+            jarr(xs) => ("", false),
+            jobj(m) => ("", false),
+    }
+}
+
+# ---------------------------------------------------------------------------
+# URI <-> filesystem path conversion
+
+func hex_nibble(b: byte) int {
+    v := raw::byte_val(b)
+    if v >= 48 && v <= 57 { return v - 48 }
+    if v >= 65 && v <= 70 { return v - 55 }
+    if v >= 97 && v <= 102 { return v - 87 }
+    return -1
+}
+
+func percent_decode(text: str) str {
+    bs := text.bytes()
+    out: list<byte>
+    i := 0
+    for i < bs.len() {
+        b := byte_at(&bs, i.clone())
+        if raw::byte_val(b.clone()) == 37 && i + 2 < bs.len() {
+            hi := hex_nibble(byte_at(&bs, i.clone() + 1))
+            lo := hex_nibble(byte_at(&bs, i.clone() + 2))
+            if hi >= 0 && lo >= 0 {
+                val := (hi * 16 + lo).to_byte()
+                if val.is_some {
+                    out.push(val.value)
+                    i = i + 3
+                    continue
+                }
+            }
+        }
+        out.push(b)
+        i = i + 1
+    }
+    return bytes_to_str_lossy(&out, 0, out.len())
+}
+
+func uri_to_path(uri: str) str {
+    if uri.starts_with("file://") {
+        rest := uri.slice(7, uri.len())
+        if rest.starts_with("localhost/") {
+            rest = rest.slice(9, rest.len())
+        }
+        return percent_decode(rest)
+    }
+    return uri
+}
+
+func path_to_uri(path: str) str {
+    if path.starts_with("file://") { return path }
+    if path.starts_with("/") { return "file://" + path }
+    return "file:///" + path
+}
+
+func lsp_range(sl: int, sc: int, el: int, ec: int) str {
+    return "{\"start\":{\"line\":" + sl.to_str() + ",\"character\":" + sc.to_str() +
+            "},\"end\":{\"line\":" + el.to_str() + ",\"character\":" + ec.to_str() + "}}"
+}
+
+# ---------------------------------------------------------------------------
+# JSON-RPC 2.0 stdio transport (Content-Length framed)
+
+func write_all_fd(fd: int, data: list<byte>) err {
+    total := data.len()
+    pos   := 0
+    for pos < total {
+        chunk := data.slice(pos.clone(), total.clone())
+        n, werr := raw::fd_write(fd.clone(), chunk)
+        if werr != noerr { return werr }
+        if n <= 0 { return error("lsp: short write on stdout") }
+        pos = pos + n
+    }
+    return noerr
+}
+
+func write_frame(body: str) err {
+    body_bytes := body.bytes()
+    header     := "Content-Length: " + body_bytes.len().to_str()
+    frame: list<byte>
+    for b in header.bytes() { frame.push(b) }
+    frame.push(0x0d)
+    frame.push(0x0a)
+    frame.push(0x0d)
+    frame.push(0x0a)
+    for b in body_bytes { frame.push(b) }
+    return write_all_fd(1, frame)
+}
+
+func write_response(id_json: str, result_json: str) err {
+    return write_frame("{\"jsonrpc\":\"2.0\",\"id\":" + id_json + ",\"result\":" + result_json +
+            "}")
+}
+
+func write_error_response(id_json: str, code: int, message: str) err {
+    return write_frame("{\"jsonrpc\":\"2.0\",\"id\":" + id_json + ",\"error\":{\"code\":" +
+            code.to_str() + ",\"message\":" + json_esc(message) + "}}")
+}
+
+func write_notification(method: str, params_json: str) err {
+    return write_frame("{\"jsonrpc\":\"2.0\",\"method\":" + json_esc(method) + ",\"params\":" +
+            params_json + "}")
+}
+
+func find_header_end(buf: &list<byte>) (int, int) {
+    n := buf.len()
+    for i := 0; i + 3 < n; i = i + 1 {
+        if raw::byte_val(byte_at(buf, i.clone())) == 13 &&
+                raw::byte_val(byte_at(buf, i.clone() + 1)) == 10 &&
+                raw::byte_val(byte_at(buf, i.clone() + 2)) == 13 &&
+                raw::byte_val(byte_at(buf, i.clone() + 3)) == 10 {
+            return i, 4
+        }
+    }
+    for i := 0; i + 1 < n; i = i + 1 {
+        if raw::byte_val(byte_at(buf, i.clone())) == 10 &&
+                raw::byte_val(byte_at(buf, i.clone() + 1)) == 10 {
+            return i, 2
+        }
+    }
+    return -1, 0
+}
+
+func parse_content_length(header_text: str) (int, bool) {
+    lines := split_lines(header_text)
+    for line in lines {
+        lower := ascii_lower(line.trim())
+        if lower.starts_with("content-length:") {
+            val_str := lower.slice(15, lower.len()).trim()
+            parsed  := val_str.to_int()
+            if parsed.is_some {
+                pv := parsed.value
+                if pv >= 0 { return pv, true }
+            }
+        }
+    }
+    return 0, false
+}
+
+func read_frame(buf_in: list<byte>) (list<byte>, str, bool, err) {
+    buf := buf_in
+    for {
+        hdr_end, sep_len := find_header_end(&buf)
+        if hdr_end >= 0 {
+            hdr_text := bytes_to_str_lossy(&buf, 0, hdr_end.clone())
+            clen, has_len := parse_content_length(hdr_text)
+            if !has_len {
+                buf = buf.slice(hdr_end + sep_len, buf.len())
+                continue
+            }
+            body_start := hdr_end + sep_len
+            body_end   := body_start.clone() + clen.clone()
+            for buf.len() < body_end {
+                need := body_end.clone() - buf.len()
+                if need > 65536 { need = 65536 }
+                chunk, rerr := raw::fd_read(0, need)
+                if rerr != noerr { return buf, "", false, rerr }
+                if chunk.len() == 0 { return buf, "", true, noerr }
+                for b in chunk { buf.push(b) }
+            }
+            body := bytes_to_str_lossy(&buf, body_start, body_end.clone())
+            rest := buf.slice(body_end, buf.len())
+            return rest, body, false, noerr
+        }
+        chunk, rerr := raw::fd_read(0, 4096)
+        if rerr != noerr { return buf, "", false, rerr }
+        if chunk.len() == 0 { return buf, "", true, noerr }
+        for b in chunk { buf.push(b) }
+    }
+}
+
+func diag_from_problem(
+    problem:       err,
+    fallback_path: str,
+    overlay_path:  str,
+    overlay_src:   &str
+) DiagInfo {
+    text := problem.to_str()
+    parsed, ok := diagnostics::parse(text.clone())
+    if !ok {
+        return DiagInfo{
+                code: "E000",
+                severity: 1,
+                file: fallback_path,
+                sl: 0,
+                sc: 0,
+                el: 0,
+                ec: 1,
+                message: text,
+                hint: "",
+        }
+    }
+    path, code, start, end, message, hint := parsed
+    src := ""
+    if path == overlay_path {
+        src = overlay_src.clone()
+    } else {
+        loaded, rerr := io::read_file(path.clone())
+        if rerr == noerr { src = loaded } else { src = overlay_src.clone() }
+    }
+    line, col, end_line, end_col := diagnostics::locate(&src, start, end)
+    sl := line - 1
+    sc := col - 1
+    el := end_line - 1
+    ec := end_col - 1
+    if sl < 0 { sl = 0 }
+    if sc < 0 { sc = 0 }
+    if el < sl { el = sl.clone() }
+    if el == sl && ec <= sc { ec = sc.clone() + 1 }
+    return DiagInfo{
+            code: code,
+            severity: 1,
+            file: path,
+            sl: sl,
+            sc: sc,
+            el: el,
+            ec: ec,
+            message: message,
+            hint: hint,
+    }
+}
+
+func check_document(path: str, source: str) (list<DiagInfo>, bool) {
+    diags: list<DiagInfo>
+    units, load_err := project::load_overlay(path.clone(), source.clone(), [])
+    if load_err != noerr {
+        diags.push(diag_from_problem(load_err, path.clone(), path, &source))
+        return diags, false
+    }
+    expansions, check_err := backend::check(units)
+    if check_err != noerr {
+        diags.push(diag_from_problem(check_err, path.clone(), path, &source))
+        return diags, false
+    }
+    return diags, true
+}
+
+func publish_diagnostics(uri: str, diags: &list<DiagInfo>) err {
+    items: list<str>
+    for d in diags.clone() {
+        full_msg := if d.hint != "" { d.message + " (hint: " + d.hint + ")" } else { d.message }
+        items.push("{\"range\":" + lsp_range(d.sl, d.sc, d.el, d.ec) + ",\"severity\":" +
+                d.severity.to_str() + ",\"code\":" + json_esc(d.code) +
+                ",\"source\":\"pleb\",\"message\":" + json_esc(full_msg) + "}")
+    }
+    params := "{\"uri\":" + json_esc(uri) + ",\"diagnostics\":[" + str::join(",", items) + "]}"
+    return write_notification("textDocument/publishDiagnostics", params)
+}
+
+func doc_ident_after(line: str, kw_len: int) str {
+    rest := line.slice(kw_len, line.len()).trim()
+    bs   := rest.bytes()
+    end  := 0
+    for end < bs.len() {
+        if !is_ident_byte(byte_at(&bs, end.clone())) { break }
+        end = end + 1
+    }
+    return rest.slice(0, end)
+}
+
+func ident_col_on_line(line: str, name: str, start: int) int {
+    idx := find_substr(line, name, start)
+    if idx >= 0 { return idx }
+    return 0
+}
+
+func scan_symbols_lines(lines: &list<str>, verified: bool) list<SymItem> {
+    out: list<SymItem>
+    pending_doc: list<str>
+    n := lines.len()
+    for idx := 0; idx < n; idx = idx + 1 {
+        raw_line := lines[idx.clone()].clone()
+        trimmed  := raw_line.trim()
+        if trimmed == "" {
+            pending_doc = []
+            continue
+        }
+        if raw_line.starts_with("#") {
+            pending_doc.push(raw_line.slice(1, raw_line.len()).trim())
+            continue
+        }
+        is_struct := raw_line.starts_with("struct ")
+        is_choice := raw_line.starts_with("choice ")
+        is_type   := raw_line.starts_with("type ")
+        is_const  := raw_line.starts_with("const ")
+        is_func   := raw_line.starts_with("func ")
+        is_law    := raw_line.starts_with("law ")
+        if !is_struct && !is_choice && !is_type && !is_const && !is_func && !is_law {
+            pending_doc = []
+            continue
+        }
+        doc_text := str::join(" ", pending_doc.clone())
+        pending_doc = []
+        start_line := idx.clone()
+        if is_type {
+            name := doc_ident_after(raw_line.clone(), 5)
+            col  := ident_col_on_line(raw_line.clone(), name.clone(), 5)
+            out.push(SymItem{
+                    kind: "type",
+                    name: name.clone(),
+                    sig: trimmed,
+                    doc: doc_text,
+                    line: start_line.clone(),
+                    col: col.clone(),
+                    end_line: start_line,
+                    end_col: col + name.len(),
+                    sym_kind: 26,
+                    is_verified: false,
+                    })
+        } else if is_const {
+            name := doc_ident_after(raw_line.clone(), 6)
+            col  := ident_col_on_line(raw_line.clone(), name.clone(), 6)
+            out.push(SymItem{
+                    kind: "const",
+                    name: name.clone(),
+                    sig: trimmed,
+                    doc: doc_text,
+                    line: start_line.clone(),
+                    col: col.clone(),
+                    end_line: start_line,
+                    end_col: col + name.len(),
+                    sym_kind: 14,
+                    is_verified: false,
+                    })
+        } else if is_struct || is_choice {
+            kind     := if is_struct { "struct" } else { "choice" }
+            skind    := if is_struct { 23 } else { 10 }
+            name     := doc_ident_after(raw_line.clone(), 7)
+            col      := ident_col_on_line(raw_line.clone(), name.clone(), 7)
+            end_line := start_line.clone()
+            if !raw_line.contains("}") {
+                for j := idx.clone() + 1; j < n; j = j + 1 {
+                    bl := lines[j.clone()].clone()
+                    if bl.starts_with("}") {
+                        end_line = j.clone()
+                        idx = j
+                        break
+                    }
+                }
+            }
+            out.push(SymItem{
+                    kind: kind,
+                    name: name.clone(),
+                    sig: trimmed,
+                    doc: doc_text,
+                    line: start_line,
+                    col: col.clone(),
+                    end_line: end_line,
+                    end_col: col + name.len(),
+                    sym_kind: skind,
+                    is_verified: false,
+                    })
+        } else if is_func {
+            name    := doc_ident_after(raw_line.clone(), 5)
+            col     := ident_col_on_line(raw_line.clone(), name.clone(), 5)
+            hparts  := [trimmed.clone()]
+            sig_idx := idx.clone()
+            cur_l   := raw_line.clone()
+            for !cur_l.contains("{") && sig_idx + 1 < n {
+                sig_idx = sig_idx + 1
+                cur_l = lines[sig_idx.clone()].clone()
+                hparts.push(cur_l.trim())
+            }
+            joined   := str::join(" ", hparts)
+            bpos     := find_substr(joined.clone(), "{", 0)
+            sig      := if bpos >= 0 { joined.slice(0, bpos).trim() } else { joined }
+            end_line := sig_idx.clone()
+            if !cur_l.contains("}") {
+                for j := sig_idx.clone() + 1; j < n; j = j + 1 {
+                    bl := lines[j.clone()].clone()
+                    if bl.starts_with("}") {
+                        end_line = j
+                        break
+                    }
+                }
+            }
+            out.push(SymItem{
+                    kind: "func",
+                    name: name.clone(),
+                    sig: sig,
+                    doc: doc_text,
+                    line: start_line,
+                    col: col.clone(),
+                    end_line: end_line,
+                    end_col: col + name.len(),
+                    sym_kind: 12,
+                    is_verified: false,
+                    })
+        } else if is_law {
+            name     := doc_ident_after(raw_line.clone(), 4)
+            col      := ident_col_on_line(raw_line.clone(), name.clone(), 4)
+            end_line := start_line.clone()
+            if !raw_line.contains("}") {
+                for j := idx.clone() + 1; j < n; j = j + 1 {
+                    bl := lines[j.clone()].clone()
+                    if bl.starts_with("}") {
+                        end_line = j.clone()
+                        idx = j
+                        break
+                    }
+                }
+            }
+            out.push(SymItem{
+                    kind: "law",
+                    name: name.clone(),
+                    sig: trimmed,
+                    doc: doc_text,
+                    line: start_line,
+                    col: col.clone(),
+                    end_line: end_line,
+                    end_col: col + name.len(),
+                    sym_kind: 12,
+                    is_verified: verified.clone(),
+                    })
+        }
+    }
+    return out
+}
+
+func scan_imports(lines: &list<str>) list<(str, str)> {
+    out: list<(str, str)>
+    for idx := 0; idx < lines.len(); idx = idx + 1 {
+        trimmed := lines[idx.clone()].trim()
+        if trimmed.starts_with("import ") {
+            imp   := trimmed.slice(7, trimmed.len()).trim()
+            parts := imp.split("/")
+            alias := parts[parts.len() - 1].clone()
+            out.push((alias, imp))
+        }
+    }
+    return out
+}
+
+# Returns (qualifier, symbol_name, is_import_line, import_path) at (line, char).
+func symbol_at(lines: &list<str>, line_no: int, char_no: int) (str, str, bool, str) {
+    if line_no < 0 || line_no >= lines.len() { return "", "", false, "" }
+    line    := lines[line_no].clone()
+    trimmed := line.trim()
+    if trimmed.starts_with("import ") {
+        imp := trimmed.slice(7, trimmed.len()).trim()
+        return "", "", true, imp
+    }
+    bs := line.bytes()
+    if bs.len() == 0 { return "", "", false, "" }
+    pos := char_no.clone()
+    if pos >= bs.len() { pos = bs.len() - 1 }
+    if pos < 0 { pos = 0 }
+    if !is_ident_byte(byte_at(&bs, pos.clone())) && pos > 0 &&
+            is_ident_byte(byte_at(&bs, pos.clone() - 1)) {
+        pos = pos - 1
+    }
+    if !is_ident_byte(byte_at(&bs, pos.clone())) { return "", "", false, "" }
+    start := pos.clone()
+    for start > 0 && is_ident_byte(byte_at(&bs, start.clone() - 1)) { start = start - 1 }
+    end := pos.clone()
+    for end < bs.len() && is_ident_byte(byte_at(&bs, end.clone())) { end = end + 1 }
+    name := line.slice(start.clone(), end.clone())
+    # Check for preceding `mod::`
+    if start >= 2 && raw::byte_val(byte_at(&bs, start.clone() - 1)) == 58 &&
+            raw::byte_val(byte_at(&bs, start.clone() - 2)) == 58 {
+        qend   := start - 2
+        qstart := qend.clone()
+        for qstart > 0 && is_ident_byte(byte_at(&bs, qstart.clone() - 1)) { qstart = qstart - 1 }
+        if qstart < qend {
+            return line.slice(qstart, qend), name, false, ""
+        }
+    }
+    return "", name, false, ""
+}
+
+func infer_expr_type(expr: str) str {
+    e := expr.trim()
+    if e == "true" || e == "false" { return "bool" }
+    if e == "noerr" || e.starts_with("error(") { return "err" }
+    if e.starts_with("\"") { return "str" }
+    if e.starts_with("0x") { return "byte" }
+    if e.starts_with("[") { return "list<...>" }
+    if e.starts_with("map<") {
+        close := find_substr(e.clone(), ">", 4)
+        if close > 0 { return e.slice(0, close + 1) }
+        return "map<...>"
+    }
+    if e.starts_with("opt.some(") || e == "opt.none" { return "opt<...>" }
+    bs := e.bytes()
+    if bs.len() > 0 {
+        c0 := raw::byte_val(byte_at(&bs, 0))
+        if (c0 >= 48 && c0 <= 57) || (c0 == 45 && bs.len() > 1) {
+            if e.contains(".") { return "float" }
+            return "int"
+        }
+        if c0 >= 65 && c0 <= 90 {
+            brace := find_substr(e.clone(), "{", 0)
+            if brace > 0 { return e.slice(0, brace).trim() }
+            dot := find_substr(e.clone(), ".", 0)
+            if dot > 0 { return e.slice(0, dot).trim() }
+        }
+    }
+    if e.ends_with(".to_str()") { return "str" }
+    if e.ends_with(".len()") { return "int" }
+    return ""
+}
+
+func find_local_def(lines: &list<str>, line_no: int, name: str) (int, int, str, bool) {
+    # Find enclosing top-level function header.
+    fn_start := 0
+    for i := line_no.clone(); i >= 0; i = i - 1 {
+        l := lines[i.clone()].clone()
+        if l.starts_with("func ") || l.starts_with("law ") {
+            fn_start = i.clone()
+            break
+        }
+    }
+    # Check parameters on function/law header line.
+    header  := lines[fn_start.clone()].clone()
+    open_p  := find_substr(header.clone(), "(", 0)
+    close_p := find_substr(header.clone(), ")", 0)
+    if open_p >= 0 && close_p > open_p {
+        params_txt := header.slice(open_p.clone() + 1, close_p)
+        for p in params_txt.split(",") {
+            pt    := p.trim()
+            colon := find_substr(pt.clone(), ":", 0)
+            if colon > 0 {
+                pname := pt.slice(0, colon.clone()).trim()
+                if pname == name {
+                    pty := pt.slice(colon + 1, pt.len()).trim()
+                    col := ident_col_on_line(header.clone(), name.clone(), open_p.clone())
+                    return fn_start.clone(), col, pty, true
+                }
+            }
+        }
+    }
+    # Scan body lines up to line_no for `name := ...` or `name: type`.
+    needle_walrus := name.clone() + " :="
+    needle_typed  := name.clone() + ":"
+    for i := fn_start + 1; i <= line_no && i < lines.len(); i = i + 1 {
+        raw_l := lines[i.clone()].clone()
+        t     := raw_l.trim()
+        if t.starts_with(needle_walrus.clone()) {
+            rhs := t.slice(needle_walrus.len(), t.len()).trim()
+            ty  := infer_expr_type(rhs)
+            col := ident_col_on_line(raw_l, name.clone(), 0)
+            return i.clone(), col, ty, true
+        }
+        if t.starts_with(needle_typed.clone()) && !t.starts_with(name.clone() + "::") {
+            rest := t.slice(needle_typed.len(), t.len()).trim()
+            eq   := find_substr(rest.clone(), "=", 0)
+            ty   := if eq > 0 { rest.slice(0, eq).trim() } else { rest }
+            col  := ident_col_on_line(raw_l, name.clone(), 0)
+            return i.clone(), col, ty, true
+        }
+    }
+    return 0, 0, "", false
+}
+
+# Resolve an imported alias (e.g., "math" or "str") to (file_path, lines, is_std).
+func resolve_import_lines(
+    doc_path: str,
+    doc_src:  str,
+    alias:    str
+) (str, list<str>, bool, bool) {
+    lines    := split_lines(doc_src.clone())
+    imps     := scan_imports(&lines)
+    imp_path := ""
+    for imp in imps {
+        if imp.0 == alias {
+            imp_path = imp.1
+            break
+        }
+    }
+    if imp_path == "" { return "", [], false, false }
+    if imp_path.starts_with("std/") || imp_path == "std" {
+        mlines, ok := standard_source::module_lines(imp_path.clone())
+        if ok { return imp_path, mlines, true, true }
+        return "", [], true, false
+    }
+    units, load_err := project::load_overlay(doc_path, doc_src, [])
+    if load_err != noerr { return "", [], false, false }
+    for row in units.1 {
+        if row.0 == alias && row.1 != "" {
+            idx_opt := units.2.get(row.1.clone())
+            if idx_opt.is_some {
+                unit := units.0[idx_opt.value].clone()
+                return unit.0, split_lines(unit.1), false, true
+            }
+        }
+    }
+    return "", [], false, false
+}
+
+# ---------------------------------------------------------------------------
+# Request handlers
+
+func handle_initialize(id_json: str) err {
+    caps :=
+            "{\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":true}}" +
+            ",\"hoverProvider\":true" +
+            ",\"definitionProvider\":true" +
+            ",\"documentSymbolProvider\":true" +
+            ",\"documentFormattingProvider\":true" +
+            ",\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}}"
+    result := "{\"capabilities\":" + caps + ",\"serverInfo\":{\"name\":\"pleb-lsp\",\"version\":" +
+            json_esc(version::number()) + "}}"
+    return write_response(id_json, result)
+}
+
+func handle_document_symbol(id_json: str, source: str, verified: bool) err {
+    lines := split_lines(source)
+    syms  := scan_symbols_lines(&lines, verified)
+    items: list<str>
+    for s in syms {
+        full_r := lsp_range(s.line.clone(), 0, s.end_line.clone(), s.end_col.clone())
+        sel_r  := lsp_range(s.line.clone(), s.col.clone(), s.line, s.col + s.name.clone().len())
+        detail := if s.kind == "law" && s.is_verified {
+            "Verified law (Lean 4.34.0)"
+        } else {
+            s.sig
+        }
+        items.push("{\"name\":" + json_esc(s.name) + ",\"detail\":" + json_esc(detail) +
+                ",\"kind\":" + s.sym_kind.to_str() + ",\"range\":" + full_r +
+                ",\"selectionRange\":" + sel_r + "}")
+    }
+    return write_response(id_json, "[" + str::join(",", items) + "]")
+}
+
+func format_hover_md(sym: SymItem, mod_label: str) str {
+    parts: list<str>
+    header := if mod_label != "" { mod_label + " — " + sym.sig } else { sym.sig }
+    parts.push("```pleb")
+    parts.push(header)
+    parts.push("```")
+    if sym.kind == "law" {
+        parts.push("")
+        if sym.is_verified {
+            parts.push("✓ Verified law (Lean 4.34.0)")
+        } else {
+            parts.push("law declaration")
+        }
+    }
+    if sym.doc != "" {
+        parts.push("")
+        parts.push(sym.doc)
+    }
+    return join_lines_json(parts)
+}
+
+func handle_hover(
+    id_json:  str,
+    path:     str,
+    source:   str,
+    verified: bool,
+    line_no:  int,
+    char_no:  int
+) err {
+    lines := split_lines(source.clone())
+    qual, name, is_imp, imp_path := symbol_at(&lines, line_no.clone(), char_no)
+    if is_imp {
+        body := join_lines_json(["```pleb", "import " + imp_path, "```"])
+        return write_response(id_json, "{\"contents\":{\"kind\":\"markdown\",\"value\":" + body +
+                "}}")
+    }
+    if name == "" { return write_response(id_json, "null") }
+    if qual != "" {
+        mod_path, mlines, is_std, found := resolve_import_lines(path, source, qual.clone())
+        if found {
+            msyms := scan_symbols_lines(&mlines, is_std || verified)
+            for ms in msyms {
+                if ms.name == name {
+                    md := format_hover_md(ms, qual)
+                    return write_response(id_json,
+                            "{\"contents\":{\"kind\":\"markdown\",\"value\":" + md + "}}")
+                }
+            }
+        }
+        return write_response(id_json, "null")
+    }
+    syms := scan_symbols_lines(&lines, verified)
+    for s in syms {
+        if s.name == name {
+            md := format_hover_md(s, "")
+            return write_response(id_json, "{\"contents\":{\"kind\":\"markdown\",\"value\":" + md +
+                    "}}")
+        }
+    }
+    dl, dc, dty, dok := find_local_def(&lines, line_no, name.clone())
+    if dok {
+        label := if dty != "" { name + ": " + dty } else { name }
+        md    := join_lines_json(["```pleb", label, "```"])
+        return write_response(id_json, "{\"contents\":{\"kind\":\"markdown\",\"value\":" + md +
+                "}}")
+    }
+    return write_response(id_json, "null")
+}
+
+func handle_definition(
+    id_json: str,
+    uri:     str,
+    path:    str,
+    source:  str,
+    line_no: int,
+    char_no: int
+) err {
+    lines := split_lines(source.clone())
+    qual, name, is_imp, imp_path := symbol_at(&lines, line_no.clone(), char_no)
+    if is_imp {
+        parts := imp_path.split("/")
+        alias := parts[parts.len() - 1].clone()
+        mod_path, mlines, is_std, found := resolve_import_lines(path, source, alias)
+        if found && !is_std {
+            loc := "{\"uri\":" + json_esc(path_to_uri(mod_path)) + ",\"range\":" +
+                    lsp_range(0, 0, 0, 0) + "}"
+            return write_response(id_json, loc)
+        }
+        return write_response(id_json, "null")
+    }
+    if name == "" { return write_response(id_json, "null") }
+    if qual != "" {
+        mod_path, mlines, is_std, found := resolve_import_lines(path, source, qual)
+        if found && !is_std {
+            msyms := scan_symbols_lines(&mlines, false)
+            for ms in msyms {
+                if ms.name == name {
+                    loc := "{\"uri\":" + json_esc(path_to_uri(mod_path)) + ",\"range\":" +
+                            lsp_range(ms.line.clone(), ms.col.clone(), ms.line,
+                            ms.col + ms.name.clone().len()) + "}"
+                    return write_response(id_json, loc)
+                }
+            }
+        }
+        return write_response(id_json, "null")
+    }
+    syms := scan_symbols_lines(&lines, false)
+    for s in syms {
+        if s.name == name {
+            loc := "{\"uri\":" + json_esc(uri) + ",\"range\":" + lsp_range(s.line.clone(),
+                    s.col.clone(), s.line, s.col + s.name.clone().len()) + "}"
+            return write_response(id_json, loc)
+        }
+    }
+    dl, dc, dty, dok := find_local_def(&lines, line_no, name.clone())
+    if dok {
+        loc := "{\"uri\":" + json_esc(uri) + ",\"range\":" + lsp_range(dl.clone(), dc.clone(), dl,
+                dc + name.len()) + "}"
+        return write_response(id_json, loc)
+    }
+    return write_response(id_json, "null")
+}
+
+func handle_formatting(id_json: str, source: str) err {
+    lines, ferr := format::format(source.clone())
+    if ferr != noerr { return write_response(id_json, "[]") }
+    orig_lines := split_lines(source)
+    end_line   := orig_lines.len()
+    new_text   := join_lines_json(lines)
+    # Include trailing newline in the formatted output.
+    if new_text.len() >= 2 {
+        new_text = new_text.slice(0, new_text.len() - 1) + "\\n\""
+    }
+    edit := "{\"range\":" + lsp_range(0, 0, end_line, 0) + ",\"newText\":" + new_text + "}"
+    return write_response(id_json, "[" + edit + "]")
+}
+
+# Build a quick-fix TextEdit JSON for E005, E038, or E302.
+func e005_action(uri: str, lines: &list<str>, d: DiagInfo) (str, bool) {
+    # Extract variable name from "the error value in <name> can be left unchecked"
+    prefix := "the error value in "
+    if !d.message.starts_with(prefix.clone()) { return "", false }
+    rest := d.message.slice(prefix.len(), d.message.len())
+    sp   := find_substr(rest.clone(), " ", 0)
+    if sp <= 0 { return "", false }
+    err_var  := rest.slice(0, sp)
+    line_idx := d.sl.clone()
+    if line_idx < 0 || line_idx >= lines.len() { return "", false }
+    src_line := lines[line_idx.clone()].clone()
+    indent   := leading_spaces(src_line)
+    # Check enclosing function return type for single vs multi-return.
+    ret_expr := err_var.clone()
+    for i := line_idx.clone(); i >= 0; i = i - 1 {
+        hdr := lines[i.clone()].clone()
+        if hdr.starts_with("func ") {
+            cp := find_substr(hdr.clone(), ")", 0)
+            br := find_substr(hdr.clone(), "{", 0)
+            if cp >= 0 && br > cp {
+                rt := hdr.slice(cp + 1, br).trim()
+                if rt == "(int, err)" { ret_expr = "0, " + err_var.clone() }
+                if rt == "(str, err)" { ret_expr = "\"\", " + err_var.clone() }
+                if rt == "(bool, err)" { ret_expr = "false, " + err_var.clone() }
+            }
+            break
+        }
+    }
+    insert_line := line_idx + 1
+    check_stmt  := indent + "if " + err_var.clone() + " != noerr { return " + ret_expr + " }"
+    edit        := "{\"range\":" + lsp_range(insert_line.clone(), 0, insert_line, 0) +
+            ",\"newText\":" + join_lines_json([check_stmt, ""]) + "}"
+    title  := "Insert `if " + err_var + " != noerr` check"
+    action := "{\"title\":" + json_esc(title) + ",\"kind\":\"quickfix\",\"edit\":{\"changes\":{" +
+            json_esc(uri) + ":[" + edit + "]}}}"
+    return action, true
+}
+
+func e038_action(uri: str, lines: &list<str>, d: DiagInfo) (str, bool) {
+    # Extract variable name from "<name> was moved ..."
+    sp := find_substr(d.message.clone(), " ", 0)
+    if sp <= 0 { return "", false }
+    var_name := d.message.slice(0, sp)
+    if var_name == "" { return "", false }
+    # Search backward inside enclosing function for a call or assignment that moved var_name.
+    fn_start := 0
+    for i := d.sl.clone(); i >= 0; i = i - 1 {
+        if lines[i.clone()].starts_with("func ") {
+            fn_start = i
+            break
+        }
+    }
+    call_pat1  := "(" + var_name.clone() + ")"
+    call_pat2  := "(" + var_name.clone() + ","
+    call_pat3  := ", " + var_name.clone() + ")"
+    call_pat4  := ", " + var_name.clone() + ","
+    assign_pat := ":= " + var_name.clone()
+    for i := d.sl.clone() - 1; i > fn_start; i = i - 1 {
+        ln  := lines[i.clone()].clone()
+        pos := -1
+        p1  := find_substr(ln.clone(), call_pat1.clone(), 0)
+        if p1 >= 0 { pos = p1 + 1 + var_name.len() }
+        if pos < 0 {
+            p2 := find_substr(ln.clone(), call_pat2.clone(), 0)
+            if p2 >= 0 { pos = p2 + 1 + var_name.len() }
+        }
+        if pos < 0 {
+            p3 := find_substr(ln.clone(), call_pat3.clone(), 0)
+            if p3 >= 0 { pos = p3 + 2 + var_name.len() }
+        }
+        if pos < 0 {
+            p4 := find_substr(ln.clone(), call_pat4.clone(), 0)
+            if p4 >= 0 { pos = p4 + 2 + var_name.len() }
+        }
+        if pos < 0 {
+            p5 := find_substr(ln.clone(), assign_pat.clone(), 0)
+            if p5 >= 0 { pos = p5 + assign_pat.len() }
+        }
+        if pos >= 0 {
+            already := ln.slice(pos.clone(), ln.len())
+            if !already.starts_with(".clone()") {
+                edit := "{\"range\":" + lsp_range(i.clone(), pos.clone(), i.clone(), pos) +
+                        ",\"newText\":\".clone()\"}"
+                title  := "Add `.clone()` to `" + var_name + "`"
+                action := "{\"title\":" + json_esc(title) +
+                        ",\"kind\":\"quickfix\",\"edit\":{\"changes\":{" + json_esc(uri) + ":[" +
+                        edit + "]}}}"
+                return action, true
+            }
+        }
+    }
+    return "", false
+}
+
+func rewrite_str_escape(line: str, esc: str, replacement: str) (str, bool) {
+    bs     := line.bytes()
+    in_str := false
+    i      := 0
+    for i < bs.len() {
+        b := raw::byte_val(byte_at(&bs, i.clone()))
+        if b == 34 {
+            in_str = !in_str
+            i = i + 1
+            continue
+        }
+        if in_str && b == 92 && i + 1 < bs.len() {
+            nxt       := raw::byte_val(byte_at(&bs, i.clone() + 1))
+            target_ch := if esc == "\\n" { 110 } else { 116 }
+            if nxt == target_ch {
+                before := line.slice(0, i.clone())
+                after  := line.slice(i.clone() + 2, line.len())
+                return before + "\" + " + replacement + " + \"" + after, true
+            }
+            i = i + 2
+            continue
+        }
+        i = i + 1
+    }
+    return line, false
+}
+
+func e302_action(uri: str, lines: &list<str>, d: DiagInfo) (str, bool) {
+    if !d.message.contains("unsupported string escape") { return "", false }
+    if d.sl < 0 || d.sl >= lines.len() { return "", false }
+    orig := lines[d.sl.clone()].clone()
+    updated, chg_n := rewrite_str_escape(orig.clone(), "\\n", "str::newline()")
+    label := "Replace `\\n` with `str::newline()`"
+    if !chg_n {
+        u2, chg_t := rewrite_str_escape(orig.clone(), "\\t", "str::tab()")
+        if !chg_t { return "", false }
+        updated = u2
+        label = "Replace `\\t` with `str::tab()`"
+    }
+    edits: list<str>
+    edits.push("{\"range\":" + lsp_range(d.sl.clone(), 0, d.sl, orig.len()) +
+            ",\"newText\":" + json_esc(updated) + "}")
+    # Ensure `import std/str` is present.
+    has_str := false
+    for l in lines.clone() {
+        if l.trim() == "import std/str" {
+            has_str = true
+            break
+        }
+    }
+    if !has_str {
+        edits.push("{\"range\":" + lsp_range(0, 0, 0, 0) +
+                ",\"newText\":\"import std/str\\n\"}")
+    }
+    action := "{\"title\":" + json_esc(label) +
+            ",\"kind\":\"quickfix\",\"edit\":{\"changes\":{" + json_esc(uri) + ":[" +
+            str::join(",", edits) + "]}}}"
+    return action, true
+}
+
+func handle_code_action(
+    id_json: str,
+    uri:     str,
+    path:    str,
+    source:  str,
+    diags:   &list<DiagInfo>
+) err {
+    lines := split_lines(source)
+    actions: list<str>
+    for d in diags.clone() {
+        if d.code == "E005" {
+            a, ok := e005_action(uri.clone(), &lines, d)
+            if ok { actions.push(a) }
+        } else if d.code == "E038" {
+            a, ok := e038_action(uri.clone(), &lines, d)
+            if ok { actions.push(a) }
+        } else if d.code == "E302" {
+            a, ok := e302_action(uri.clone(), &lines, d)
+            if ok { actions.push(a) }
+        }
+    }
+    return write_response(id_json, "[" + str::join(",", actions) + "]")
+}
+
+# ---------------------------------------------------------------------------
+# Main event loop
+
+func run_command(args: list<str>) err {
+    buf: list<byte>
+    docs: map<str, str>
+    verified_docs: map<str, bool>
+    shutdown_called := false
+    for {
+        next_buf, body, eof, rerr := read_frame(buf)
+        buf = next_buf
+        if rerr != noerr { return rerr }
+        if eof {
+            if shutdown_called { return noerr }
+            return process::exit(0)
+        }
+        msg, perr := json::parse(body)
+        if perr != noerr { continue }
+        method_opt := json_obj_get(msg.clone(), "method")
+        method     := ""
+        mok        := false
+        if method_opt.is_some {
+            mv, okm := json_as_str(method_opt.value)
+            method = mv
+            mok = okm
+        }
+        if !mok { continue }
+        id_opt := json_obj_get(msg.clone(), "id")
+        has_id := false
+        id_raw := "null"
+        if id_opt.is_some {
+            ir, iok := json_raw_id(id_opt.value)
+            if iok {
+                has_id = true
+                id_raw = ir
+            }
+        }
+        if method == "initialize" {
+            if has_id {
+                werr := handle_initialize(id_raw)
+                if werr != noerr { return werr }
+            }
+            continue
+        }
+        if method == "initialized" || method == "$/cancelRequest" { continue }
+        if method == "shutdown" {
+            shutdown_called = true
+            if has_id {
+                werr := write_response(id_raw, "null")
+                if werr != noerr { return werr }
+            }
+            continue
+        }
+        if method == "exit" {
+            if shutdown_called { return process::exit(0) }
+            return process::exit(1)
+        }
+        params_opt := json_obj_get(msg, "params")
+        has_params := false
+        params     := json.jnull
+        if params_opt.is_some {
+            has_params = true
+            params = params_opt.value
+        }
+        if !has_params {
+            if has_id {
+                werr := write_response(id_raw, "null")
+                if werr != noerr { return werr }
+            }
+            continue
+        }
+        if method == "textDocument/didOpen" {
+            td_opt := json_obj_get(params, "textDocument")
+            if td_opt.is_some {
+                td    := td_opt.value
+                u_opt := json_obj_get(td.clone(), "uri")
+                t_opt := json_obj_get(td, "text")
+                if u_opt.is_some {
+                    if t_opt.is_some {
+                        uri, uok := json_as_str(u_opt.value)
+                        text, tok := json_as_str(t_opt.value)
+                        if uok && tok {
+                            docs.put(uri.clone(), text.clone())
+                            diags, ok := check_document(uri_to_path(uri.clone()), text)
+                            verified_docs.put(uri.clone(), ok)
+                            perr2 := publish_diagnostics(uri, &diags)
+                            if perr2 != noerr { return perr2 }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if method == "textDocument/didChange" {
+            td_opt := json_obj_get(params.clone(), "textDocument")
+            cc_opt := json_obj_get(params, "contentChanges")
+            if td_opt.is_some {
+                if cc_opt.is_some {
+                    u_opt := json_obj_get(td_opt.value, "uri")
+                    changes, cok := json_as_arr(cc_opt.value)
+                    if u_opt.is_some {
+                        if cok && changes.len() > 0 {
+                            uri, uok := json_as_str(u_opt.value)
+                            last_ch := changes[changes.len() - 1].clone()
+                            t_opt   := json_obj_get(last_ch, "text")
+                            if uok {
+                                if t_opt.is_some {
+                                    text, tok := json_as_str(t_opt.value)
+                                    if tok {
+                                        docs.put(uri.clone(), text.clone())
+                                        diags, ok := check_document(uri_to_path(uri.clone()), text)
+                                        verified_docs.put(uri.clone(), ok)
+                                        perr2 := publish_diagnostics(uri, &diags)
+                                        if perr2 != noerr { return perr2 }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if method == "textDocument/didSave" {
+            td_opt := json_obj_get(params.clone(), "textDocument")
+            if td_opt.is_some {
+                u_opt := json_obj_get(td_opt.value, "uri")
+                if u_opt.is_some {
+                    uri, uok := json_as_str(u_opt.value)
+                    if uok {
+                        text  := ""
+                        t_opt := json_obj_get(params, "text")
+                        if t_opt.is_some {
+                            tv, tok := json_as_str(t_opt.value)
+                            if tok { text = tv }
+                        }
+                        if text == "" {
+                            existing := docs.get(uri.clone())
+                            if existing.is_some {
+                                text = existing.value
+                            } else {
+                                loaded, lerr := io::read_file(uri_to_path(uri.clone()))
+                                if lerr == noerr { text = loaded }
+                            }
+                        }
+                        docs.put(uri.clone(), text.clone())
+                        diags, ok := check_document(uri_to_path(uri.clone()), text)
+                        verified_docs.put(uri.clone(), ok)
+                        perr2 := publish_diagnostics(uri, &diags)
+                        if perr2 != noerr { return perr2 }
+                    }
+                }
+            }
+            continue
+        }
+        if method == "textDocument/didClose" {
+            td_opt := json_obj_get(params, "textDocument")
+            if td_opt.is_some {
+                u_opt := json_obj_get(td_opt.value, "uri")
+                if u_opt.is_some {
+                    uri, uok := json_as_str(u_opt.value)
+                    if uok {
+                        docs.delete(uri.clone())
+                        verified_docs.delete(uri.clone())
+                        empty: list<DiagInfo>
+                        perr2 := publish_diagnostics(uri, &empty)
+                        if perr2 != noerr { return perr2 }
+                    }
+                }
+            }
+            continue
+        }
+        if !has_id { continue }
+        td_opt := json_obj_get(params.clone(), "textDocument")
+        has_td := false
+        td_val := json.jnull
+        if td_opt.is_some {
+            has_td = true
+            td_val = td_opt.value
+        }
+        if !has_td {
+            werr := write_response(id_raw, "null")
+            if werr != noerr { return werr }
+            continue
+        }
+        u_opt := json_obj_get(td_val, "uri")
+        uri   := ""
+        uok   := false
+        if u_opt.is_some {
+            uv, oku := json_as_str(u_opt.value)
+            uri = uv
+            uok = oku
+        }
+        if !uok {
+            werr := write_response(id_raw, "null")
+            if werr != noerr { return werr }
+            continue
+        }
+        src_opt := docs.get(uri.clone())
+        source  := ""
+        if src_opt.is_some {
+            source = src_opt.value
+        } else {
+            loaded, lerr := io::read_file(uri_to_path(uri.clone()))
+            if lerr == noerr { source = loaded }
+        }
+        ver_opt  := verified_docs.get(uri.clone())
+        verified := if ver_opt.is_some { ver_opt.value } else { false }
+        if method == "textDocument/documentSymbol" {
+            werr := handle_document_symbol(id_raw, source, verified)
+            if werr != noerr { return werr }
+            continue
+        }
+        if method == "textDocument/formatting" {
+            werr := handle_formatting(id_raw, source)
+            if werr != noerr { return werr }
+            continue
+        }
+        if method == "textDocument/codeAction" {
+            path := uri_to_path(uri.clone())
+            diags, ok := check_document(path.clone(), source.clone())
+            werr := handle_code_action(id_raw, uri, path, source, &diags)
+            if werr != noerr { return werr }
+            continue
+        }
+        pos_opt := json_obj_get(params, "position")
+        line_no := 0
+        char_no := 0
+        if pos_opt.is_some {
+            ln_opt := json_obj_get(pos_opt.value.clone(), "line")
+            ch_opt := json_obj_get(pos_opt.value, "character")
+            if ln_opt.is_some {
+                lv, lok := json_as_int(ln_opt.value)
+                if lok { line_no = lv }
+            }
+            if ch_opt.is_some {
+                cv, cok := json_as_int(ch_opt.value)
+                if cok { char_no = cv }
+            }
+        }
+        if method == "textDocument/hover" {
+            werr := handle_hover(id_raw, uri_to_path(uri), source, verified, line_no, char_no)
+            if werr != noerr { return werr }
+            continue
+        }
+        if method == "textDocument/definition" {
+            path := uri_to_path(uri.clone())
+            werr := handle_definition(id_raw, uri, path, source, line_no, char_no)
+            if werr != noerr { return werr }
+            continue
+        }
+        werr := write_error_response(id_raw, -32601, "method not found: " + method)
+        if werr != noerr { return werr }
+    }
+}

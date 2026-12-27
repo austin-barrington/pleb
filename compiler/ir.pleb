@@ -2096,6 +2096,20 @@ func call(
             return noerr
         }
         if base.0 == "name" && base.1 == "raw" &&
+                callee.1 == "::fd_read" && src.imports.contains("runtime/raw") {
+            tasks.push(("host", id.clone(), "list<byte>|err", 2, 2, "fd_read"))
+            tasks.push(("eval", arguments[1].clone(), "int", 0, 0, ""))
+            tasks.push(("eval", arguments[0].clone(), "int", 0, 0, ""))
+            return noerr
+        }
+        if base.0 == "name" && base.1 == "raw" &&
+                callee.1 == "::fd_write" && src.imports.contains("runtime/raw") {
+            tasks.push(("host", id.clone(), "int|err", 2, 2, "fd_write"))
+            tasks.push(("eval", arguments[1].clone(), "list<byte>", 0, 0, ""))
+            tasks.push(("eval", arguments[0].clone(), "int", 0, 0, ""))
+            return noerr
+        }
+        if base.0 == "name" && base.1 == "raw" &&
                 callee.1 == "::emit_patched_elf" && src.imports.contains("runtime/raw") {
             tasks.push(("host", id.clone(), "err", 6, 1, "emit_patched_elf"))
             tasks.push(("eval", arguments[5].clone(), "str", 0, 0, ""))

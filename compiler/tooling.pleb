@@ -7,6 +7,7 @@
 import std/io
 import std/process
 import std/str
+import std/time
 
 import backend
 import diagnostics
@@ -272,8 +273,41 @@ func run_command(arguments: list<str>) err {
     return process::exit(status)
 }
 
-# `test [path...]`: check module laws and run each test_ function of each *_test.pleb file.
-func test_command(paths: list<str>) err {
+func test_result_json(
+    name:        str,
+    kind:        str,
+    status:      str,
+    file:        str,
+    line:        int,
+    duration_ms: int,
+    error_text:  str
+) str {
+    err_json := if error_text == "" { "null" } else { json_escape(error_text) }
+    return "{\"name\":" + json_escape(name) + ",\"kind\":" + json_escape(kind) +
+            ",\"status\":" + json_escape(status) + ",\"file\":" + json_escape(file) +
+            ",\"line\":" + line.to_str() + ",\"duration_ms\":" + duration_ms.to_str() +
+            ",\"error\":" + err_json + "}"
+}
+
+# `test [--format text|json] [path...]`: check module laws and run each test_
+# function of each *_test.pleb file.
+func test_command(arguments: list<str>) err {
+    paths: list<str>
+    fmt_kind := "text"
+    for index := 0; index < arguments.len(); index = index + 1 {
+        arg := arguments[index.clone()].clone()
+        if arg == "--format" {
+            following := arguments.get(index + 1)
+            if !following.is_some { return error("--format requires text or json") }
+            if following.is_some { fmt_kind = following.value }
+            index = index + 1
+        } else {
+            paths.push(arg)
+        }
+    }
+    if fmt_kind != "text" && fmt_kind != "json" {
+        return error("unsupported --format %s (expected text or json)", fmt_kind)
+    }
     named, target_error := targets(paths)
     if target_error != noerr { return target_error }
     files: list<str>
@@ -285,26 +319,76 @@ func test_command(paths: list<str>) err {
     proved := 0
     passed := 0
     failed := 0
+    json_results: list<str>
     for file in files {
-        laws, results, problem := test_file(file)
-        if problem != noerr { return problem }
-        for law_name in laws {
+        laws, results, problem := test_file_detailed(file.clone(), fmt_kind == "json")
+        if problem != noerr {
+            if fmt_kind == "json" {
+                failed = failed + 1
+                err_file := file.clone()
+                err_line := 1
+                err_msg  := problem.to_str()
+                parsed, ok := diagnostics::parse(err_msg.clone())
+                if ok {
+                    err_file = parsed.0.clone()
+                    src, rerr := io::read_file(err_file.clone())
+                    if rerr == noerr {
+                        loc := diagnostics::locate(&src, parsed.2, parsed.3)
+                        err_line = loc.0
+                    }
+                    err_msg = parsed.1 + ": " + parsed.4
+                }
+                json_results.push(test_result_json(base_name(file), "check", "FAIL", err_file,
+                        err_line, 0, err_msg))
+                continue
+            }
+            return problem
+        }
+        for law_item in laws {
             proved = proved + 1
-            printed := io::print("PROVED  " + law_name)
-            if printed != noerr { return printed }
+            if fmt_kind == "json" {
+                json_results.push(test_result_json(law_item.0, "law", "PROVED", file.clone(),
+                        law_item.1, 0, ""))
+            } else {
+                printed := io::print("PROVED  " + law_item.0)
+                if printed != noerr { return printed }
+            }
         }
         for result in results {
-            name, ok, output := result
-            line := "PASS  " + name.clone()
+            name, ok, output, line_no, dur_ms := result
             if ok {
                 passed = passed + 1
+                if fmt_kind == "json" {
+                    json_results.push(test_result_json(name, "test", "PASS", file.clone(), line_no,
+                            dur_ms, ""))
+                } else {
+                    printed := io::print("PASS  " + name)
+                    if printed != noerr { return printed }
+                }
             } else {
                 failed = failed + 1
-                line = "FAIL  " + name + ": " + output.trim()
+                trimmed_out := output.trim()
+                if fmt_kind == "json" {
+                    json_results.push(test_result_json(name, "test", "FAIL", file.clone(), line_no,
+                            dur_ms, trimmed_out))
+                } else {
+                    printed := io::print("FAIL  " + name + ": " + trimmed_out)
+                    if printed != noerr { return printed }
+                }
             }
-            printed := io::print(line)
-            if printed != noerr { return printed }
         }
+    }
+    if fmt_kind == "json" {
+        total   := proved.clone() + passed.clone() + failed.clone()
+        ok_str  := if failed == 0 { "true" } else { "false" }
+        summary := "{\"proved\":" + proved.to_str() + ",\"passed\":" + passed.to_str() +
+                ",\"failed\":" + failed.to_str() + ",\"total\":" + total.to_str() + "}"
+        payload := "{\"ok\":" + ok_str + ",\"summary\":" + summary + ",\"results\":[" +
+                str::join(",", json_results) + "]}"
+        printed := io::print(payload)
+        if printed != noerr { return printed }
+        if failed > 0 { return process::exit(1) }
+        return noerr
     }
     summary := if proved > 0 {
         proved.to_str() + " laws proved, " + passed.to_str() + " passed, " + failed.to_str() +
@@ -319,19 +403,28 @@ func test_command(paths: list<str>) err {
 }
 
 # Build one test file into a program that runs the test its argument names,
-# then run each test: its name, whether it passed, and stderr then stdout.
-func test_file(input: str) (list<str>, list<(str, bool, str)>, err) {
-    laws: list<str>
-    results: list<(str, bool, str)>
+# then run each test: (name, passed, output, line, duration_ms).
+func test_file_detailed(
+    input:   str,
+    raw_err: bool
+) (list<(str, int)>, list<(str, bool, str, int, int)>, err) {
+    laws: list<(str, int)>
+    results: list<(str, bool, str, int, int)>
     units, problem := project::load(input.clone(), [])
-    if problem != noerr { return laws, results, diagnostics::display(problem) }
+    if problem != noerr {
+        if raw_err { return laws, results, problem }
+        return laws, results, diagnostics::display(problem)
+    }
     expansions, check_error := backend::check(units.clone())
-    if check_error != noerr { return laws, results, diagnostics::display(check_error) }
+    if check_error != noerr {
+        if raw_err { return laws, results, check_error }
+        return laws, results, diagnostics::display(check_error)
+    }
     entry := units.0[units.0.len() - 1].clone()
-    found_laws, law_error := format::law_names(entry.1.clone())
+    found_laws, law_error := format::law_items(entry.1.clone())
     if law_error != noerr { return laws, results, law_error }
     laws = found_laws
-    tests, scan_error := format::test_functions(entry.1)
+    tests, scan_error := format::test_function_items(entry.1)
     if scan_error != noerr { return laws, results, scan_error }
     for test in tests.clone() {
         if test.1 == "invalid" {
@@ -349,7 +442,7 @@ func test_file(input: str) (list<str>, list<(str, bool, str)>, err) {
             "    if pleb_problem != noerr { return pleb_problem }",
             "    if pleb_arguments.len() == 0 { return process::exit(1) }"]
     for test in tests.clone() {
-        name, kind := test
+        name, kind, line_no := test
         if kind == "err" {
             harness.push("    if pleb_arguments[0] == \"" + name.clone() + "\" { return " +
                     module.clone() + "::" + name + "() }")
@@ -379,14 +472,22 @@ func test_file(input: str) (list<str>, list<(str, bool, str)>, err) {
         return laws, results, built
     }
     for test in tests {
+        start_ns, t1_err := time::now_ns()
         status, out, errors, run_error := process::output(executable.clone(), [test.0.clone()])
+        end_ns, t2_err := time::now_ns()
+        dur_ms := 0
+        t1_ok  := t1_err == noerr
+        t2_ok  := t2_err == noerr
+        if t1_ok && t2_ok && end_ns >= start_ns {
+            dur_ms = (end_ns - start_ns) / 1000000
+        }
         if run_error != noerr {
             remove_workspace(directory, scratch)
             return laws, results, run_error
         }
         output := errors + out
         if status != 0 && output == "" { output = "exit status: " + status.to_str() }
-        results.push((test.0, status == 0, output))
+        results.push((test.0, status == 0, output, test.2, dur_ms))
     }
     remove_workspace(directory, scratch)
     return laws, results, noerr
@@ -751,13 +852,77 @@ func package_name(directory: str) str {
     return "pleb_app"
 }
 
-# `init [directory | module-path]`: initializes a Pleb project.
+func ai_guide_lines() list<str> {
+    return ["# AGENTS.md — Pleb Project Guide", "",
+            "This repository uses **Pleb**, a self-hosted compiled language with ownership and borrowing,",
+            "a total `err` channel (S4), acyclic call graphs (S3), canonical `pleb fmt` (S7),",
+            "and Lean `4.34.0`-replayed `law`/`proof` verification.", "",
+            "## Authoritative Language References", "",
+            "- Language Brief (<= 1,500 tokens): https://pleblang.github.io/pleb/llm/lang-brief.md",
+            "- Standard Library Index (<= 800 tokens): https://pleblang.github.io/pleb/llm/std-index.md",
+            "- Error & Warning Catalog: https://pleblang.github.io/pleb/llm/errors.json",
+            "- Root LLM Index: https://pleblang.github.io/pleb/llms.txt", "",
+            "## Required Tooling Loop", "",
+            "1. Typecheck, borrow-check, and verify laws with structured JSON diagnostics:",
+            "   `pleb check --format json main.pleb`",
+            "2. Check naming and style lint warnings (`W101`-`W105`):",
+            "   `pleb check --lint --format json main.pleb`",
+            "3. Format canonically before finishing (S7):",
+            "   `pleb fmt <file.pleb>...`",
+            "4. Run unified laws (`PROVED`) and runtime `test_*` functions (`PASS`/`FAIL`):",
+            "   `pleb test --format json`", "",
+            "## Law-First Workflow", "",
+            "- Extract pure, loop-free core logic into dedicated functions without `map` types.",
+            "- Pair each pure invariant with a concise `law name(x: int) { ... }` block.",
+            "- Omit `proof { ... }` (or write `proof { auto }`) so the compiler synthesizes explicit",
+            "  Lean `4.34.0`-replayable certificates automatically.",
+            "- Run `pleb test --format json` and fix any `FAIL` or `E205` result before moving on.",
+            "",
+            "## Key Pleb Rules", "",
+            "- String escapes support only `\\\"` and `\\\\`. Use `str::newline()` and `str::tab()` (never literal escape sequences; `E302`).",
+            "- Check every `err` return value with `e != noerr` or return it in the same block (`E005`).",
+            "- Call `.clone()` before moving a value you still need later (`E038`).",
+            "- Always unwrap `opt<T>` inside `if o.is_some { v := o.value ... }` (`E001`).",
+            "- Guard integer division and modulo with `if d == 0 { ... }` (`E014`).",
+            "- No recursion (`E106`); use `for` loops."]
+}
+
+func write_ai_files(dir: str, write_claude: bool) err {
+    lines := ai_guide_lines()
+    ae    := write_lines(joined(dir.clone(), "AGENTS.md"), lines.clone())
+    if ae != noerr { return ae }
+    if write_claude {
+        ce := write_lines(joined(dir, "CLAUDE.md"), lines)
+        if ce != noerr { return ce }
+    }
+    return noerr
+}
+
+# `init [--ai] [--claude] [directory | module-path]`: initializes a Pleb project.
 # When given a URL-style module path (e.g., `example.com/acme/app`), creates a
 # pleb.toml v2 manifest in the current directory without clobbering existing files.
+# When `--ai` is passed, scaffolds `AGENTS.md` (and `CLAUDE.md` with `--claude`).
 func init_command(arguments: list<str>) err {
-    if arguments.len() > 1 { return error("usage: pleb init [directory | module-path]") }
-    if arguments.len() == 1 {
-        arg    := arguments[0].clone()
+    ai_mode     := false
+    claude_mode := false
+    positional: list<str>
+    for arg in arguments {
+        if arg == "--ai" {
+            ai_mode = true
+        } else if arg == "--claude" {
+            claude_mode = true
+            ai_mode = true
+        } else if arg.starts_with("-") {
+            return error("unknown option %s", arg)
+        } else {
+            positional.push(arg)
+        }
+    }
+    if positional.len() > 1 {
+        return error("usage: pleb init [--ai] [--claude] [directory | module-path]")
+    }
+    if positional.len() == 1 {
+        arg    := positional[0].clone()
         is_mod := !arg.starts_with("/") && !arg.starts_with("./") && !arg.starts_with("../") &&
                 !arg.starts_with("\\") && arg != "." && arg != ".." &&
                 (arg.contains("/") || arg.contains(".")) &&
@@ -765,17 +930,22 @@ func init_command(arguments: list<str>) err {
         if is_mod {
             cwd, ce := process::current_dir()
             if ce != noerr { return ce }
-            mpath := joined(cwd, "pleb.toml")
-            if io::exists(mpath.clone()) {
+            mpath := joined(cwd.clone(), "pleb.toml")
+            if !io::exists(mpath.clone()) {
+                wt := write_lines(mpath, ["[package]", "module = \"" + arg.clone() + "\"",
+                        "pleb = \"1.0\"", "", "[deps]"])
+                if wt != noerr { return wt }
+            } else if !ai_mode {
                 return error("%s: pleb.toml already exists", mpath)
             }
-            wt := write_lines(mpath, ["[package]", "module = \"" + arg.clone() + "\"",
-                    "pleb = \"1.0\"", "", "[deps]"])
-            if wt != noerr { return wt }
+            if ai_mode {
+                ai_err := write_ai_files(cwd, claude_mode)
+                if ai_err != noerr { return ai_err }
+            }
             return io::print("Initialized Pleb module " + arg)
         }
     }
-    directory := if arguments.len() == 1 { arguments[0].clone() } else { "." }
+    directory := if positional.len() == 1 { positional[0].clone() } else { "." }
     made      := create_dir_all(directory.clone())
     if made != noerr { return error("%s: %s", directory, made) }
     full, problem := absolute(directory.clone())
@@ -788,7 +958,8 @@ func init_command(arguments: list<str>) err {
             ("lib.pleb", ["func greeting() str { return \"Hello, world.\" }"])]
     created: list<str>
     for file in files {
-        path    := joined(full.clone(), file.0)
+        path := joined(full.clone(), file.0)
+        if ai_mode && io::exists(path.clone()) { continue }
         written := io::create_bytes(path.clone(), text_bytes(file.1))
         if written != noerr {
             for previous in created {
@@ -798,6 +969,10 @@ func init_command(arguments: list<str>) err {
             return error("%s: %s", path, written)
         }
         created.push(path)
+    }
+    if ai_mode {
+        ai_err := write_ai_files(full, claude_mode)
+        if ai_err != noerr { return ai_err }
     }
     return io::print("Initialized Pleb project in " + directory)
 }

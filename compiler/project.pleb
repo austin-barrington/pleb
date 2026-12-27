@@ -213,10 +213,8 @@ func resolve(from: str, name: str, package: &Manifest, search: &list<str>, env_p
     return opt.none, noerr
 }
 
-func prepare(path: str, search: &list<str>, env_paths: &list<str>,
+func prepare_with_source(path: str, source: str, search: &list<str>, env_paths: &list<str>,
         root_override: &map<str, str>, rows: &mut list<(str, str)>) (Frame, err) {
-    source, source_error := io::read_file(path.clone())
-    if source_error != noerr { return ("", "", 0, 0, 0), error("%s: %s", path, source_error) }
     imports, import_error := parser::import_paths(source.clone())
     if import_error != noerr { return ("", "", 0, 0, 0), error("%s: %s", path, import_error) }
     from := directory(path.clone())
@@ -247,13 +245,17 @@ func prepare(path: str, search: &list<str>, env_paths: &list<str>,
     return (path, source, first.clone(), rows.len(), first), noerr
 }
 
-func load(input: str, search: list<str>) (Graph, err) {
+func prepare(path: str, search: &list<str>, env_paths: &list<str>,
+        root_override: &map<str, str>, rows: &mut list<(str, str)>) (Frame, err) {
+    source, source_error := io::read_file(path.clone())
+    if source_error != noerr { return ("", "", 0, 0, 0), error("%s: %s", path, source_error) }
+    return prepare_with_source(path, source, search, env_paths, root_override, rows)
+}
+
+func load_graph_from(entry_path: str, entry_source: str, use_overlay: bool,
+        search: list<str>) (Graph, err) {
     env_paths, env_error := process::paths("PLEB_PATH")
     if env_error != noerr { return ([], [], map<str, int>{}), env_error }
-    entry, entry_error := io::canonical_file(input.clone())
-    if entry_error != noerr { return ([], [], map<str, int>{}), error("%s: %s", input, entry_error) }
-    entry_path := ""
-    if entry.is_some { entry_path = entry.value } else { return ([], [], map<str, int>{}), error("%s: expected a source file", input) }
     empty_ov: map<str, str>
     root_manifest, rm_err := read_manifest(entry_path.clone(), &empty_ov)
     if rm_err != noerr { return ([], [], map<str, int>{}), rm_err }
@@ -263,7 +265,12 @@ func load(input: str, search: list<str>) (Graph, err) {
         if dv.is_some { root_override.put(dk, joined(root_manifest.0.clone(), dv.value)) }
     }
     imports: list<(str, str)>
-    first, first_error := prepare(entry_path, &search, &env_paths, &root_override, &mut imports)
+    first, first_error := if use_overlay {
+        prepare_with_source(entry_path.clone(), entry_source.clone(), &search, &env_paths,
+                &root_override, &mut imports)
+    } else {
+        prepare(entry_path.clone(), &search, &env_paths, &root_override, &mut imports)
+    }
     if first_error != noerr { return ([], [], map<str, int>{}), first_error }
     frames := [first]
     units: list<Unit>
@@ -299,9 +306,31 @@ func load(input: str, search: list<str>) (Graph, err) {
             return ([], [], map<str, int>{}), error("E007: cyclic imports: %s", trail + child)
         }
         if frames.len() >= 128 { return ([], [], map<str, int>{}), error("%s: E007: import nesting exceeds 128 modules", child) }
-        dependency, load_error := prepare(child, &search, &env_paths, &root_override, &mut imports)
+        dependency, load_error := if use_overlay && child == entry_path {
+            prepare_with_source(child, entry_source.clone(), &search, &env_paths, &root_override,
+                    &mut imports)
+        } else {
+            prepare(child, &search, &env_paths, &root_override, &mut imports)
+        }
         if load_error != noerr { return ([], [], map<str, int>{}), load_error }
         frames.push(dependency)
     }
     return (units, imports, known), noerr
+}
+
+func load(input: str, search: list<str>) (Graph, err) {
+    entry, entry_error := io::canonical_file(input.clone())
+    if entry_error != noerr { return ([], [], map<str, int>{}), error("%s: %s", input, entry_error) }
+    entry_path := ""
+    if entry.is_some { entry_path = entry.value } else { return ([], [], map<str, int>{}), error("%s: expected a source file", input) }
+    return load_graph_from(entry_path, "", false, search)
+}
+
+func load_overlay(input: str, source: str, search: list<str>) (Graph, err) {
+    entry_path := input.clone()
+    entry, entry_error := io::canonical_file(input)
+    if entry_error == noerr {
+        if entry.is_some { entry_path = entry.value }
+    }
+    return load_graph_from(entry_path, source, true, search)
 }

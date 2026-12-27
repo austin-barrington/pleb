@@ -268,12 +268,13 @@ Browse complete API documentation and Verified Law Badges at `/pkg/`, or inspect
 
 ## Toolchain & package management
 
-- `pleb check [-v | --certificates | --lint] <file.pleb>... | --std` — typecheck, ownership-check, proof-check, and lint (`W101`–`W105`).
+- `pleb check [-v | --certificates | --lint] [--format text|json] <file.pleb>... | --std` — typecheck, ownership-check, proof-check, and lint (`W101`–`W105`), with machine-readable JSON diagnostics via `--format json`.
 - `pleb build <file.pleb> [-o out] [-O0|-O1|-O2] [--no-cache] [-l dir]` — compile native binaries (`< 50 ms` warm incremental builds at `-O0`, full optimizer at `-O1`/`-O2`).
 - `pleb run <file.pleb> [args...]` — build and execute.
 - `pleb fmt <file.pleb>...` — canonical atomic formatter (S7).
-- `pleb test [path...]` — run `func test_*` suites in `*_test.pleb`.
+- `pleb test [--format text|json] [path...]` — run `law` proofs and `func test_*` suites in `*_test.pleb`, with structured JSON results via `--format json`.
+- `pleb lsp` — built-in Language Server Protocol server over stdio (JSON-RPC 2.0, zero external dependencies): live diagnostics, hover with doc comments and verified law badges, go-to-definition, document symbols, formatting, and quick-fix code actions (`E005`, `E038`, `E302`).
 - `pleb doc [path...] [--std] [--format html|json] [-o path]` — generate HTML or JSON documentation from `#` comments and laws.
-- `pleb init [directory | module-path]` — create a v1 project or v2 `pleb.toml` module (`pleb init example.com/acme/app`).
+- `pleb init [--ai] [--claude] [directory | module-path]` — create a v1 project or v2 `pleb.toml` module (`pleb init example.com/acme/app`). Pass `--ai` to scaffold `AGENTS.md` (and `--claude` for `CLAUDE.md`) pinned to `/llm/lang-brief.md`, `--format json` commands, and the law-first `pleb test` workflow.
 - `pleb get <module>[@<version>]` — fetch modules over HTTP (`PLEB_PROXY`), resolve versions via deterministic **Minimal Version Selection (MVS)**, and record `h1:` SHA-256 tree hashes + `laws:` attestations in `pleb.sum`.
 - `pleb mod <tidy|verify|vendor|graph|why <module>>` — sync dependencies, verify cryptographic + law integrity, vendor for air-gapped offline builds, and inspect the dependency graph.

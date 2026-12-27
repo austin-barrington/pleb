@@ -238,6 +238,7 @@ def page_shell(title: str, root_rel: str, body: str, active_nav: str = "") -> st
     {nav_link("docs/errors/index.html", "Errors", "errors")}
     {nav_link("docs/benchmarks/index.html", "Benchmarks", "benchmarks")}
     <a href="{root_rel}llms.txt">llms.txt</a>
+    <a href="https://github.com/pleblang/pleb-playground">Playground</a>
   </nav>
   <span class="spacer"></span>
   <input id="quick-search" class="search" type="search" placeholder="Search (press /)..." oninput="filterItems('quick-search', '.searchable')">
@@ -297,8 +298,8 @@ func main() err {
 ```
 
 ## CLI & Modules (`pleb.toml` v2)
-- `pleb check [--lint|--certificates|--std]`, `pleb build [-O0|-O1|-O2]`, `pleb run`, `pleb test`, `pleb fmt`, `pleb doc [--format json --std]`.
-- `pleb init <module>`, `pleb get <mod>@<ver>`, `pleb mod {tidy,verify,vendor,graph,why}`.
+- `pleb check [--lint|--certificates|--std] [--format json]`, `pleb build [-O0|-O1|-O2]`, `pleb run`, `pleb test [--format json]`, `pleb fmt`, `pleb lsp`, `pleb doc [--format json --std]`.
+- `pleb init [--ai] [--claude] <module>`, `pleb get <mod>@<ver>`, `pleb mod {tidy,verify,vendor,graph,why}`.
 """
 
 
@@ -518,6 +519,8 @@ func main() err {{
     <li><a href="{{rel}}docs/errors/index.html">Error & Warning Reference</a> — all {len(errors_list)} codes (E001–E306, W101–W105)</li>
     <li><a href="{{rel}}docs/spec/index.html">SPEC, GRAMMAR & FMT</a> — formal guarantees S1–S7</li>
     <li><a href="{{rel}}docs/benchmarks/index.html">Benchmarks &amp; Safety-vs-Speed Ablation</a></li>
+    <li><a href="https://github.com/pleblang/pleb-playground">Interactive Playground</a> — run Pleb, verify laws, and inspect diagnostics in a sandboxed container</li>
+    <li><a href="https://github.com/pleblang/tree-sitter-pleb">Tree-sitter Grammar</a> &middot; <a href="https://github.com/pleblang/pleb-vscode">VS Code / Cursor Extension</a> &middot; <a href="https://github.com/pleblang/pleb-mcp">Official MCP Server &amp; Skill</a></li>
   </ul>
 </div>"""
     (out / "index.html").write_text(page_shell("Home", "./", hub_body.replace("{rel}", "./"), "docs"), encoding="utf-8")
