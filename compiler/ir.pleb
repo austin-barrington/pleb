@@ -1960,6 +1960,7 @@ func call(
             ("host/net", "tcp_listen", "int|int|err", "str|int|int"),
             ("host/net", "tcp_accept", "int|str|int|err", "int"),
             ("host/net", "tcp_connect", "int|err", "str|int"),
+            ("host/net", "tcp_connect_within", "int|err", "str|int|int"),
             ("host/net", "udp_bind", "int|int|err", "str|int"),
             ("host/net", "udp_send_to", "int|err", "int|str|int|list<byte>"),
             ("host/net", "udp_recv_from", "list<byte>|str|int|err", "int|int"),

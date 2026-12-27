@@ -23,10 +23,12 @@ Exercises Tiers 1, 2, and 3 of the Pleb standard library end-to-end:
      live X11 under xvfb-run when available).
 """
 import argparse
+import concurrent.futures
 import gzip
 import math
 from pathlib import Path
 import shutil
+import socket
 import struct
 import subprocess
 import tarfile
@@ -1091,6 +1093,89 @@ func main() err {
 '''
 
 
+# One mode per run, as each needs a peer from outside. check_net_limits() drives it.
+NET_LIMITS_PLEB = r'''
+import std/io
+import std/net
+import std/os
+import std/strconv
+import std/time
+
+# Listens, but never accepts.
+func listen_mode() err {
+    listener, e1 := net::listen_tcp("127.0.0.1", 0)
+    if e1 != noerr { return e1 }
+    e2 := io::print(listener.port.to_str())
+    if e2 != noerr { return e2 }
+    return time::sleep(time::secs(60))
+}
+
+# Dials 127.0.0.1:port with half a second to answer, and reads until the peer closes.
+func dial_mode(port: str) err {
+    n, e1 := strconv::atoi(port)
+    if e1 != noerr { return e1 }
+    conn, e2 := net::dial_tcp_within("127.0.0.1", n, 500)
+    if e2 != noerr { return e2 }
+    # An empty read here would mean that the socket still doesn't block.
+    data, e3 := net::tcp_read(&conn, 100)
+    if e3 != noerr { return e3 }
+    e4 := net::tcp_write_all(&conn, &data)
+    if e4 != noerr { return e4 }
+    return net::tcp_close(&mut conn)
+}
+
+func main() err {
+    args, problem := os::args()
+    if problem != noerr { return problem }
+    if args[0] == "dial" { return dial_mode(args[1].clone()) }
+    if args[0] == "listen" { return listen_mode() }
+    return error("unknown mode")
+}
+'''
+
+
+def check_net_limits(program: Path) -> None:
+    """Connecting takes no longer than asked, and a burst of connections fits in the listen queue."""
+    def dial(port: int) -> tuple[str, float]:
+        start = time.monotonic()
+        r = subprocess.run([str(program), "dial", str(port)], capture_output=True, text=True, timeout=30)
+        return r.stderr if r.returncode else "", time.monotonic() - start
+
+    with socket.create_server(("127.0.0.1", 0), backlog=0) as server:
+        port = server.getsockname()[1]
+
+        def echo() -> None:
+            peer, _ = server.accept()
+            with peer:
+                time.sleep(0.2)
+                peer.sendall(b"late")
+                assert peer.recv(100) == b"late"
+
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            answer = pool.submit(echo)
+            assert dial(port)[0] == ""
+            answer.result(10)
+        # With its queue full, the server no longer answers.
+        with socket.create_connection(("127.0.0.1", port)):
+            problem, took = dial(port)
+            assert "timed out" in problem and 0.4 < took < 5, (problem, took)
+    problem, took = dial(port)
+    assert "refused" in problem, problem
+
+    with subprocess.Popen([str(program), "listen"], stdout=subprocess.PIPE) as p:
+        port = int(p.stdout.readline())
+        waiting = []
+        try:
+            for _ in range(300):
+                waiting.append(socket.create_connection(("127.0.0.1", port), 2))
+        except TimeoutError:
+            raise AssertionError(f"only {len(waiting)} connections fit in the listen queue") from None
+        finally:
+            p.kill()
+            for s in waiting:
+                s.close()
+
+
 def make_py_png(path: Path) -> None:
     """Write a valid 4x4 8-bit RGBA PNG (filter=0) where every pixel is (10,20,30,255)."""
     w, h = 4, 4
@@ -1149,9 +1234,7 @@ def verify_pleb_png(path: Path) -> None:
     assert list(row[off : off + 4]) == [255, 64, 32, 255], f"PNG pixel mismatch: {list(row[off:off+4])}"
 
 
-def build_and_run(
-    compiler: Path, src: str, name: str, tmp: Path, args: list[str], prefix: list[str] | None = None
-) -> str:
+def build(compiler: Path, src: str, name: str, tmp: Path) -> Path:
     pleb_file = tmp / f"{name}.pleb"
     bin_file = tmp / name
     pleb_file.write_text(src, encoding="utf-8")
@@ -1163,6 +1246,13 @@ def build_and_run(
     )
     if b.returncode != 0:
         raise RuntimeError(f"build failed for {name}:\nSTDOUT:\n{b.stdout}\nSTDERR:\n{b.stderr}")
+    return bin_file
+
+
+def build_and_run(
+    compiler: Path, src: str, name: str, tmp: Path, args: list[str], prefix: list[str] | None = None
+) -> str:
+    bin_file = build(compiler, src, name, tmp)
     cmd = (prefix or []) + [str(bin_file)] + args
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
@@ -1235,6 +1325,10 @@ def main() -> int:
         verify_pleb_png(work / "pleb.png")
         x11_tag = "with Xvfb X11" if xvfb else "headless only"
         print(f"  [ok] tier3 ({out4.strip()}, {x11_tag})")
+
+        # 5. Connect time limit and listen queue
+        check_net_limits(build(compiler, NET_LIMITS_PLEB, "net_limits", tmp))
+        print("  [ok] net limits")
 
         elapsed = time.monotonic() - t0
         print(

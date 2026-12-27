@@ -1073,6 +1073,17 @@ func tcp_connect(ip_tag: int, ip: int, port_tag: int, port: int) (int, int, int,
     return tag_int, -1, tag_err, message("host/net::tcp_connect unsupported on macos")
 }
 
+func tcp_connect_within(
+    ip_tag:   int,
+    ip:       int,
+    port_tag: int,
+    port:     int,
+    ms_tag:   int,
+    ms:       int
+) (int, int, int, int) {
+    return tag_int, -1, tag_err, message("host/net::tcp_connect_within unsupported on macos")
+}
+
 func udp_bind(ip_tag: int, ip: int, port_tag: int, port: int) (int, int, int, int, int, int) {
     return tag_int, -1, tag_int, 0, tag_err, message("host/net::udp_bind unsupported on macos")
 }

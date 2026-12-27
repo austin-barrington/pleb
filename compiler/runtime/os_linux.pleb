@@ -253,6 +253,11 @@ func sys_setsockopt() int {
     return 54
 }
 
+func sys_getsockopt() int {
+    if raw::arch() == 1 { return 209 }
+    return 55
+}
+
 func sys_accept4() int {
     if raw::arch() == 1 { return 242 }
     return 288
@@ -1660,27 +1665,66 @@ func tcp_accept(fd_tag: int, fd: int) (int, int, int, int, int, int, int, int) {
 }
 
 func tcp_connect(ip_tag: int, ip: int, port_tag: int, port: int) (int, int, int, int) {
+    fd_tag, fd, e_tag, e := tcp_connect_within(ip_tag, ip, port_tag, port, tag_int, -1)
+    return fd_tag, fd, e_tag, e
+}
+
+# Connects, waiting at most ms milliseconds, or as long as the kernel does if ms is negative.
+func tcp_connect_within(
+    ip_tag:   int,
+    ip:       int,
+    port_tag: int,
+    port:     int,
+    ms_tag:   int,
+    ms:       int
+) (int, int, int, int) {
     if port_tag == tag_big || port <= 0 || port > 65535 {
         return tag_int, -1, tag_err, message("port must be between 1 and 65535")
     }
+    if ms_tag == tag_big { return tag_int, -1, tag_err, message("invalid connect timeout") }
     sa := raw::alloc(16)
     if !fill_sockaddr_in(sa.clone(), ip, port) {
         raw::free(sa, 16)
         return tag_int, -1, tag_err, message("invalid IPv4 address")
     }
-    fd := call(sys_socket(), 2, 524289, 0, 0)
+    # SOCK_STREAM (1) | SOCK_CLOEXEC (524288), and SOCK_NONBLOCK (2048) with a time limit
+    fd := call(sys_socket(), 2, if ms < 0 { 524289 } else { 526337 }, 0, 0)
     if fd < 0 {
         raw::free(sa, 16)
         return tag_int, -1, tag_err, os_error(fd)
     }
     cres := call(sys_connect(), fd.clone(), sa.clone(), 16, 0)
     raw::free(sa, 16)
+    # EINPROGRESS (115): it is done when the socket can be written to (4).
+    if ms >= 0 && cres == -115 {
+        n_tag, events, e_tag, e := sock_poll(tag_int, fd.clone(), tag_int, 4, ms_tag, ms.clone())
+        if e != 0 {
+            call(sys_close(), fd, 0, 0, 0)
+            return tag_int, -1, e_tag, e
+        }
+        # ETIMEDOUT (110)
+        cres = if events == 0 { -110 } else { socket_error(fd.clone()) }
+    }
     if cres < 0 {
         call(sys_close(), fd, 0, 0, 0)
         return tag_int, -1, tag_err, os_error(cres)
     }
+    # F_SETFL (4) without O_NONBLOCK
+    if ms >= 0 { call(sys_fcntl(), fd.clone(), 4, 0, 0) }
     set_sockopt_int(fd.clone(), 6, 1, 1)
     return tag_int, fd, tag_err, 0
+}
+
+# Returns the error that a finished connect left on its socket, as a system call would: SOL_SOCKET (1),
+# SO_ERROR (4).
+func socket_error(fd: int) int {
+    buf := raw::alloc(16)
+    raw::store(buf.clone(), 0, 0)
+    raw::store(buf.clone(), 8, 4)
+    res  := call5(sys_getsockopt(), fd, 1, 4, buf.clone(), buf.clone() + 8)
+    code := raw::load(buf.clone(), 0)
+    raw::free(buf, 16)
+    return if res < 0 { res } else { 0 - code }
 }
 
 func udp_bind(ip_tag: int, ip: int, port_tag: int, port: int) (int, int, int, int, int, int) {
