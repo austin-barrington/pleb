@@ -1736,7 +1736,7 @@ end NativeStorage
 
 namespace NativeStorage
 
-/-- Tag words matching `compiler/runtime/core_common.pleb:26-43` and `compiler/emit.pleb:30-46`. -/
+/-- Tag words matching `compiler/runtime/core_common.pleb:26-43` and `compiler/emit.pleb:32-48`. -/
 inductive Tag where
   | unit | int | byte | bool | float
   | str | err | tuple | list | map | struct | choice | opt
@@ -1749,7 +1749,7 @@ def Tag.toNat : Tag → Nat
   | .struct => 10 | .choice => 11 | .opt => 12 | .ref => 13
   | .big => 14 | .fn => 15 | .channel => 16 | .thread => 17
 
-/-- `counted` in `compiler/emit.pleb:102-108`: `float` and `fn` are uncounted immediates;
+/-- `counted` in `compiler/emit.pleb:104-110`: `float` and `fn` are uncounted immediates;
 `channel` and `thread` are atomic refcounted heap objects. -/
 def Tag.isCounted : Tag → Bool
   | .str | .err | .tuple | .list | .map | .struct | .choice | .opt

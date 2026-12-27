@@ -1091,6 +1091,76 @@ func main() err {
 '''
 
 
+# Blocks of many sizes are allocated in one thread and freed in another, and threads come and go.
+HEAP_PLEB = r'''
+import std/io
+import std/sync
+
+func fill(size: int, tag: int) list<int> {
+    out: list<int>
+    for i := 0; i < size; i = i + 1 { out.push(tag + i.clone()) }
+    return out
+}
+
+func give(ch: channel<list<int>>, seed: int) err {
+    for i := 0; i < 2000; i = i + 1 {
+        problem := ch.send(fill(1 + (seed.clone() * 7 + i.clone() * 13) % 600, seed.clone() * 100000 + i.clone()))
+        if problem != noerr { return problem }
+    }
+    return noerr
+}
+
+func take(ch: channel<list<int>>, seen: channel<int>) err {
+    kept: list<list<int>>
+    count := 0
+    for xs in ch {
+        # Hold on to some, so that blocks are not freed in the order they came.
+        kept.push(xs)
+        if kept.len() < 40 { continue }
+        for old in kept {
+            for i := 1; i < old.len(); i = i + 1 {
+                if old[i.clone()] != old[0].clone() + i.clone() { return error("a block was overwritten") }
+            }
+            count = count + 1
+        }
+        kept = []
+    }
+    return seen.send(count + kept.len())
+}
+
+func main() err {
+    for round := 0; round < 4; round = round + 1 {
+        ch   := sync::channel<list<int>>(64)
+        seen := sync::channel<int>(8)
+        givers: list<handle<err>>
+        takers: list<handle<err>>
+        for i := 0; i < 8; i = i + 1 {
+            givers.push(sync::spawn(give, ch.clone(), i.clone()))
+            takers.push(sync::spawn(take, ch.clone(), seen.clone()))
+        }
+        for h in givers {
+            e1 := h.join()
+            if e1 != noerr { return e1 }
+        }
+        e2 := ch.close()
+        if e2 != noerr { return e2 }
+        for h in takers {
+            e3 := h.join()
+            if e3 != noerr { return e3 }
+        }
+        total := 0
+        for i := 0; i < 8; i = i + 1 {
+            n, e4 := seen.recv()
+            if e4 != noerr { return e4 }
+            total = total + n
+        }
+        if total != 16000 { return error("%s of 16000 lists arrived", total.to_str()) }
+    }
+    return io::print("PASS heap")
+}
+'''
+
+
 def make_py_png(path: Path) -> None:
     """Write a valid 4x4 8-bit RGBA PNG (filter=0) where every pixel is (10,20,30,255)."""
     w, h = 4, 4
@@ -1235,6 +1305,10 @@ def main() -> int:
         verify_pleb_png(work / "pleb.png")
         x11_tag = "with Xvfb X11" if xvfb else "headless only"
         print(f"  [ok] tier3 ({out4.strip()}, {x11_tag})")
+
+        # 5. Blocks that move between the heaps of threads
+        out5 = build_and_run(compiler, HEAP_PLEB, "heap", tmp, [])
+        print(f"  [ok] thread heaps ({out5.strip()})")
 
         elapsed = time.monotonic() - t0
         print(

@@ -50,16 +50,16 @@
   {
     "proof": "hardening/proofs/NativeStorage.lean",
     "source": "compiler/emit.pleb",
-    "start": 30,
-    "end": 46,
+    "start": 32,
+    "end": 48,
     "func": "<top>",
     "hash": "f984ef0aff5cc48a"
   },
   {
     "proof": "hardening/proofs/NativeStorage.lean",
     "source": "compiler/emit.pleb",
-    "start": 102,
-    "end": 108,
+    "start": 104,
+    "end": 110,
     "func": "counted",
     "hash": "43a8c172fd989cc3"
   },
