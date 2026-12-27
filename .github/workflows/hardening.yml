@@ -1,0 +1,85 @@
+name: Hardening & Deep Audits
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PLEB_BOOTSTRAP_URL: https://github.com/pleblang/pleb/releases/download/v1.0.0-rc.1/pleb-linux-x86_64.tar.gz
+  PLEB_BOOTSTRAP_SHA256: ef40d536c35beb31ef0b8aac3cf7bedd6da20677a355ec84c7b0832f523a5bb9
+  LEAN_URL: https://github.com/leanprover/lean4/releases/download/v4.34.0/lean-4.34.0-linux.tar.zst
+  LEAN_SHA256: caaa98356098c85dc0fcbbd28e1ec66f39eb6551829972b752ff20e1286b646b
+
+jobs:
+  deep-hardening:
+    name: deep-hardening
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install optional Xvfb for X11 smoke check
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb
+
+      - name: Download pinned Pleb bootstrap binary and build Stage 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/hardening"
+          mkdir -p "$work/seed" "$work/stage1" "$work/stage2"
+          curl --fail --location --retry 3 "$PLEB_BOOTSTRAP_URL" -o "$work/seed/pleb.tar.gz"
+          echo "$PLEB_BOOTSTRAP_SHA256  $work/seed/pleb.tar.gz" | sha256sum -c -
+          tar -xzf "$work/seed/pleb.tar.gz" -C "$work/seed"
+          chmod +x "$work/seed/pleb"
+          cp -R compiler std "$work/stage1/"
+          cp -R compiler std "$work/stage2/"
+          (cd "$work/stage1" && /usr/bin/env -i "$work/seed/pleb" linux-x86_64 compiler/main_linux.pleb "$work/pleb-stage1")
+          (cd "$work/stage2" && /usr/bin/env -i "$work/pleb-stage1" linux-x86_64 compiler/main_linux.pleb pleb)
+          echo "PLEB_STAGE2=$work/stage2/pleb" >> "$GITHUB_ENV"
+
+      - name: Install pinned Lean 4.34.0
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 "$LEAN_URL" -o lean-4.34.0-linux.tar.zst
+          echo "$LEAN_SHA256  lean-4.34.0-linux.tar.zst" | sha256sum -c -
+          tar --zstd -xf lean-4.34.0-linux.tar.zst
+          echo "$RUNNER_TEMP/lean-4.34.0-linux/bin" >> "$GITHUB_PATH"
+
+      - name: Checked storage invariant suite
+        run: hardening/check-storage.sh "$PLEB_STAGE2" linux-x86_64
+
+      - name: Broken-kernel negative mutation gate
+        run: python3 hardening/test-broken-kernel.py "$PLEB_STAGE2"
+
+      - name: Differential ownership oracle
+        run: python3 hardening/check-ownership-oracle.py "$PLEB_STAGE2"
+
+      - name: Isolated Linux release install & offline successor rebuild
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -czf "$RUNNER_TEMP/pleb-src.tar.gz" compiler std
+          compiler/check-linux-release.sh "$PLEB_STAGE2" "$RUNNER_TEMP/pleb-src.tar.gz" linux-x86_64
+
+      - name: Flagship examples stress checks
+        run: python3 scripts/check-examples.py "$PLEB_STAGE2"
+
+      - name: Fuzz smoke pass
+        run: python3 hardening/fuzz.py "$RUNNER_TEMP/pleb-fuzz" --pleb "$PLEB_STAGE2" --seconds 15 --jobs 4
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compiler-fuzz-smoke
+          path: ${{ runner.temp }}/pleb-fuzz

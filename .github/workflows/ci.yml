@@ -1,0 +1,167 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PLEB_BOOTSTRAP_URL: https://github.com/pleblang/pleb/releases/download/v1.0.0-rc.1/pleb-linux-x86_64.tar.gz
+  PLEB_BOOTSTRAP_SHA256: ef40d536c35beb31ef0b8aac3cf7bedd6da20677a355ec84c7b0832f523a5bb9
+  LEAN_URL: https://github.com/leanprover/lean4/releases/download/v4.34.0/lean-4.34.0-linux.tar.zst
+  LEAN_SHA256: caaa98356098c85dc0fcbbd28e1ec66f39eb6551829972b752ff20e1286b646b
+  BUN_URL: https://github.com/oven-sh/bun/releases/download/bun-v1.3.3/bun-linux-x64.zip
+  BUN_SHA256: f5c546736f955141459de231167b6fdf7b01418e8be3609f2cde9dfe46a93a3d
+
+jobs:
+  bootstrap-and-test:
+    name: bootstrap-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download pinned Pleb bootstrap binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/seed"
+          curl --fail --location --retry 3 "$PLEB_BOOTSTRAP_URL" -o "$RUNNER_TEMP/seed/pleb.tar.gz"
+          echo "$PLEB_BOOTSTRAP_SHA256  $RUNNER_TEMP/seed/pleb.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/seed/pleb.tar.gz" -C "$RUNNER_TEMP/seed"
+          chmod +x "$RUNNER_TEMP/seed/pleb"
+          "$RUNNER_TEMP/seed/pleb" --version
+
+      - name: Static audits (runtime embed, citations, S3 budgets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 compiler/runtime/embed.py --check
+          python3 hardening/check-citations.py
+          python3 hardening/check-s3-budgets.py
+
+      - name: Reproducible self-host bootstrap (Stage 1 -> Stage 2 == Stage 3)
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/self-host"
+          mkdir -p "$work/stage1" "$work/stage2" "$work/stage3"
+          cp -R compiler std "$work/stage1/"
+          cp -R compiler std "$work/stage2/"
+          cp -R compiler std "$work/stage3/"
+          (cd "$work/stage1" && /usr/bin/env -i "$RUNNER_TEMP/seed/pleb" linux-x86_64 compiler/main_linux.pleb "$work/pleb-stage1")
+          (cd "$work/stage2" && /usr/bin/env -i "$work/pleb-stage1" linux-x86_64 compiler/main_linux.pleb pleb)
+          (cd "$work/stage3" && /usr/bin/env -i "$work/stage2/pleb" linux-x86_64 compiler/main_linux.pleb pleb)
+          cmp "$work/stage2/pleb" "$work/stage3/pleb"
+          sha256sum "$work/stage2/pleb" "$work/stage3/pleb"
+          echo "PLEB_STAGE2=$work/stage2/pleb" >> "$GITHUB_ENV"
+
+      - name: Verify stdlib, conformance, errors, fmt, cross-module, native, cache, pkg, docs, and binary formats
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PLEB_STAGE2" check --std
+          python3 compiler/check-conformance.py "$PLEB_STAGE2"
+          python3 compiler/check-errors-matrix.py "$PLEB_STAGE2"
+          python3 scripts/check-fmt.py "$PLEB_STAGE2"
+          python3 compiler/check-cross-module.py "$PLEB_STAGE2"
+          compiler/check-native.sh "$PLEB_STAGE2" linux-x86_64
+          python3 scripts/check-opt-parity.py "$PLEB_STAGE2"
+          python3 scripts/check-stdlib.py "$PLEB_STAGE2"
+          python3 scripts/check-pkg-manager.py "$PLEB_STAGE2"
+          python3 scripts/check-docs.py "$PLEB_STAGE2"
+          python3 scripts/verify-binary-format.py "$PLEB_STAGE2"
+
+      - name: Emit kernel certificates for every accepted law
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 hardening/emit-certificates.py "$PLEB_STAGE2" "$RUNNER_TEMP/certificates"
+
+      - name: Upload Stage 2 compiler
+        uses: actions/upload-artifact@v4
+        with:
+          name: pleb-stage2-linux-x86_64
+          path: ${{ runner.temp }}/self-host/stage2/pleb
+          if-no-files-found: error
+
+      - name: Upload kernel certificates
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-certificates-linux-x86_64
+          path: ${{ runner.temp }}/certificates
+          if-no-files-found: error
+
+  lean-and-bend-proofs:
+    name: lean-and-bend-proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: bendlang/bend
+          ref: 6180be5b21c4af6895395b27ad3cde026909364e
+          path: .proof-tools/bend
+          persist-credentials: false
+
+      - name: Install pinned Lean 4.34.0 and Bun 1.3.3
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 "$LEAN_URL" -o lean-4.34.0-linux.tar.zst
+          curl --fail --location --retry 3 "$BUN_URL" -o bun-linux-x64.zip
+          echo "$LEAN_SHA256  lean-4.34.0-linux.tar.zst" | sha256sum -c -
+          echo "$BUN_SHA256  bun-linux-x64.zip" | sha256sum -c -
+          tar --zstd -xf lean-4.34.0-linux.tar.zst
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -q bun-linux-x64.zip
+          else
+            python3 -m zipfile -e bun-linux-x64.zip .
+            chmod +x bun-linux-x64/bun
+          fi
+          echo "$RUNNER_TEMP/lean-4.34.0-linux/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/bun-linux-x64" >> "$GITHUB_PATH"
+
+      - name: Check all Lean 4.34.0 theorems and Bend dual proofs
+        shell: bash
+        run: PLEB_PROOF_JOBS=4 hardening/check-proofs.sh .proof-tools/bend
+
+  certificate-replay:
+    name: certificate-replay
+    needs: bootstrap-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernel-certificates-linux-x86_64
+          path: ${{ runner.temp }}/certificates
+
+      - name: Install pinned Lean 4.34.0
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 "$LEAN_URL" -o lean-4.34.0-linux.tar.zst
+          echo "$LEAN_SHA256  lean-4.34.0-linux.tar.zst" | sha256sum -c -
+          tar --zstd -xf lean-4.34.0-linux.tar.zst
+          echo "$RUNNER_TEMP/lean-4.34.0-linux/bin" >> "$GITHUB_PATH"
+
+      - name: Replay every law certificate in Lean 4.34.0
+        shell: bash
+        run: hardening/replay-certificates.sh "$RUNNER_TEMP/certificates"

@@ -1,0 +1,205 @@
+name: Release binaries
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PLEB_RELEASE_NAME: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || '' }}
+  PLEB_BOOTSTRAP_URL: https://github.com/pleblang/pleb/releases/download/v1.0.0-rc.1/pleb-linux-x86_64.tar.gz
+  PLEB_BOOTSTRAP_SHA256: ef40d536c35beb31ef0b8aac3cf7bedd6da20677a355ec84c7b0832f523a5bb9
+
+jobs:
+  build:
+    name: Build Pleb (all targets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      PLEB_PLATFORM: linux-x86_64
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Stamp release version metadata and archive sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${PLEB_RELEASE_NAME:-0.1.0}"
+          cat > compiler/version.pleb <<EOF
+          # Version metadata stamped into release builds (deterministic across Stage 2 and Stage 3).
+          func number() str { return "$version" }
+          func revision() str { return "$GITHUB_SHA" }
+          EOF
+          python3 compiler/runtime/embed.py --check
+          tar -czf "$RUNNER_TEMP/pleb-src.tar.gz" compiler std
+
+      - name: Download pinned Pleb bootstrap binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/seed"
+          curl --fail --location --retry 3 "$PLEB_BOOTSTRAP_URL" -o "$RUNNER_TEMP/seed/pleb.tar.gz"
+          echo "$PLEB_BOOTSTRAP_SHA256  $RUNNER_TEMP/seed/pleb.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/seed/pleb.tar.gz" -C "$RUNNER_TEMP/seed"
+          chmod +x "$RUNNER_TEMP/seed/pleb"
+          "$RUNNER_TEMP/seed/pleb" --version
+
+      - name: Bootstrap Stage 1 -> Stage 2 == Stage 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/release-build"
+          mkdir -p "$work/stage1" "$work/stage2" "$work/stage3"
+          cp -R compiler std "$work/stage1/"
+          cp -R compiler std "$work/stage2/"
+          cp -R compiler std "$work/stage3/"
+          (cd "$work/stage1" && /usr/bin/env -i "$RUNNER_TEMP/seed/pleb" "$PLEB_PLATFORM" compiler/main_linux.pleb "$work/pleb-stage1")
+          (cd "$work/stage2" && /usr/bin/env -i "$work/pleb-stage1" "$PLEB_PLATFORM" compiler/main_linux.pleb pleb)
+          (cd "$work/stage3" && /usr/bin/env -i "$work/stage2/pleb" "$PLEB_PLATFORM" compiler/main_linux.pleb pleb)
+          cmp "$work/stage2/pleb" "$work/stage3/pleb"
+          sha256sum "$work/stage2/pleb" "$work/stage3/pleb"
+          echo "PLEB_RELEASE_BIN=$work/stage2/pleb" >> "$GITHUB_ENV"
+
+      - name: Verify release executable and offline successor rebuild
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$("$PLEB_RELEASE_BIN" --version)"
+          printf '%s\n' "$version"
+          if [[ -n "$PLEB_RELEASE_NAME" ]]; then
+            grep -Fx "pleb $PLEB_RELEASE_NAME" <<< "$version"
+          fi
+          grep -Fx "target: $PLEB_PLATFORM" <<< "$version"
+          grep -Fx "source revision: $GITHUB_SHA" <<< "$version"
+          compiler/check-linux-release.sh "$PLEB_RELEASE_BIN" "$RUNNER_TEMP/pleb-src.tar.gz" "$PLEB_PLATFORM"
+
+      - name: Run verification gates before packaging
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 hardening/check-citations.py
+          python3 hardening/check-s3-budgets.py
+          "$PLEB_RELEASE_BIN" check --std
+          python3 scripts/check-stdlib.py "$PLEB_RELEASE_BIN"
+          python3 scripts/check-pkg-manager.py "$PLEB_RELEASE_BIN"
+          python3 scripts/check-docs.py "$PLEB_RELEASE_BIN"
+          python3 scripts/check-examples.py "$PLEB_RELEASE_BIN"
+          python3 compiler/check-conformance.py "$PLEB_RELEASE_BIN"
+          python3 compiler/check-errors-matrix.py "$PLEB_RELEASE_BIN"
+          python3 scripts/check-fmt.py "$PLEB_RELEASE_BIN"
+          python3 scripts/check-opt-parity.py "$PLEB_RELEASE_BIN"
+          compiler/check-native.sh "$PLEB_RELEASE_BIN" "$PLEB_PLATFORM"
+
+      - name: Cross-build and package all 5 targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/verify-binary-format.py "$PLEB_RELEASE_BIN"
+          stage_dir=$(dirname "$PLEB_RELEASE_BIN")
+          tar -czf "pleb-$PLEB_PLATFORM.tar.gz" -C "$stage_dir" pleb
+          work="$RUNNER_TEMP/release-build"
+          mkdir -p "$work/aarch64" "$work/windows" "$work/macos-arm64" "$work/macos-x64"
+          (cd "$work/aarch64" && "$PLEB_RELEASE_BIN" linux-aarch64 "$GITHUB_WORKSPACE/compiler/main_linux.pleb" pleb && tar -czf "$GITHUB_WORKSPACE/pleb-linux-aarch64.tar.gz" pleb)
+          (cd "$work/windows" && "$PLEB_RELEASE_BIN" windows-x86_64 "$GITHUB_WORKSPACE/compiler/main.pleb" pleb.exe && python3 -m zipfile -c "$GITHUB_WORKSPACE/pleb-windows-x86_64.zip" pleb.exe)
+          (cd "$work/macos-arm64" && "$PLEB_RELEASE_BIN" macos-aarch64 "$GITHUB_WORKSPACE/compiler/main.pleb" pleb && tar -czf "$GITHUB_WORKSPACE/pleb-macos-aarch64.tar.gz" pleb)
+          (cd "$work/macos-x64" && "$PLEB_RELEASE_BIN" macos-x86_64 "$GITHUB_WORKSPACE/compiler/main.pleb" pleb && tar -czf "$GITHUB_WORKSPACE/pleb-macos-x86_64.tar.gz" pleb)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pleb-linux-x86_64
+          path: pleb-linux-x86_64.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pleb-linux-aarch64
+          path: pleb-linux-aarch64.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pleb-windows-x86_64
+          path: pleb-windows-x86_64.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pleb-macos-aarch64
+          path: pleb-macos-aarch64.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pleb-macos-x86_64
+          path: pleb-macos-x86_64.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pleb-src
+          path: ${{ runner.temp }}/pleb-src.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pleb-*
+          path: release
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and publish release
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version_pattern='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+          if [[ ! "$GITHUB_REF_NAME" =~ $version_pattern ]]; then
+            echo "Expected a version tag such as v1.2.3 or v1.2.3-rc.1" >&2
+            exit 1
+          fi
+
+          archives=(
+            pleb-linux-x86_64.tar.gz
+            pleb-linux-aarch64.tar.gz
+            pleb-windows-x86_64.zip
+            pleb-macos-aarch64.tar.gz
+            pleb-macos-x86_64.tar.gz
+            pleb-src.tar.gz
+          )
+          for archive in "${archives[@]}"; do
+            if [[ ! -s "release/$archive" ]]; then
+              echo "Missing or empty release archive: release/$archive" >&2
+              exit 1
+            fi
+          done
+          (cd release && sha256sum "${archives[@]}" > SHA256SUMS)
+
+          flags=(--verify-tag --generate-notes --title "$PLEB_RELEASE_NAME")
+          if [[ "${GITHUB_REF_NAME%%+*}" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            release/pleb-linux-x86_64.tar.gz \
+            release/pleb-linux-aarch64.tar.gz \
+            release/pleb-windows-x86_64.zip \
+            release/pleb-macos-aarch64.tar.gz \
+            release/pleb-macos-x86_64.tar.gz \
+            release/pleb-src.tar.gz \
+            release/SHA256SUMS \
+            "${flags[@]}"

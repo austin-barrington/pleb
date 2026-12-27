@@ -16,7 +16,7 @@ case "$os" in
     Linux)  os_tag="linux" ;;
     Darwin) os_tag="macos" ;;
     *)
-        echo "Unsupported OS: $os (for Windows, download pleb-windows-x86_64.zip from GitHub Releases)" >&2
+        echo "Unsupported OS: $os (for Windows, run install.ps1 or download pleb-windows-x86_64.zip from GitHub Releases)" >&2
         exit 1
         ;;
 esac
@@ -32,7 +32,35 @@ esac
 
 archive="pleb-${os_tag}-${arch_tag}.tar.gz"
 if [ "$VERSION" = "latest" ]; then
-    base_url="https://github.com/${REPO}/releases/latest/download"
+    if curl -fsSI -L "https://github.com/${REPO}/releases/latest/download/SHA256SUMS" >/dev/null 2>&1; then
+        base_url="https://github.com/${REPO}/releases/latest/download"
+    else
+        # GitHub's /releases/latest ignores pre-releases; fall back to the newest published release.
+        releases_json="$(curl -fsSL -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${REPO}/releases?per_page=10")"
+        resolved_tag="$(printf '%s\n' "$releases_json" | awk '
+            /"tag_name"[[:space:]]*:/ {
+                line = $0
+                sub(/.*"tag_name"[[:space:]]*:[[:space:]]*"/, "", line)
+                sub(/".*/, "", line)
+                tag = line
+            }
+            /"draft"[[:space:]]*:[[:space:]]*false/ {
+                if (tag != "") {
+                    print tag
+                    exit
+                }
+            }
+            /"draft"[[:space:]]*:[[:space:]]*true/ {
+                tag = ""
+            }
+        ')"
+        if [ -z "$resolved_tag" ]; then
+            echo "Could not resolve a published release tag for ${REPO}" >&2
+            exit 1
+        fi
+        echo "Resolved latest release: ${resolved_tag}"
+        base_url="https://github.com/${REPO}/releases/download/${resolved_tag}"
+    fi
 else
     base_url="https://github.com/${REPO}/releases/download/${VERSION}"
 fi

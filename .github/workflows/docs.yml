@@ -1,0 +1,79 @@
+name: Docs & GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  PLEB_BOOTSTRAP_URL: https://github.com/pleblang/pleb/releases/download/v1.0.0-rc.1/pleb-linux-x86_64.tar.gz
+  PLEB_BOOTSTRAP_SHA256: ef40d536c35beb31ef0b8aac3cf7bedd6da20677a355ec84c7b0832f523a5bb9
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download pinned Pleb bootstrap binary and build HEAD compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/pleb-docs"
+          mkdir -p "$work/seed" "$work/src"
+          curl --fail --location --retry 3 "$PLEB_BOOTSTRAP_URL" -o "$work/seed/pleb.tar.gz"
+          echo "$PLEB_BOOTSTRAP_SHA256  $work/seed/pleb.tar.gz" | sha256sum -c -
+          tar -xzf "$work/seed/pleb.tar.gz" -C "$work/seed"
+          chmod +x "$work/seed/pleb"
+          cp -R compiler std "$work/src/"
+          (cd "$work/src" && /usr/bin/env -i "$work/seed/pleb" linux-x86_64 compiler/main_linux.pleb "$work/pleb")
+          chmod +x "$work/pleb"
+          "$work/pleb" --version
+          echo "PLEB_DOCS_BIN=$work/pleb" >> "$GITHUB_ENV"
+
+      - name: Verify docs, LLM token budgets, and compiled code fences
+        run: python3 scripts/check-docs.py "$PLEB_DOCS_BIN"
+
+      - name: Generate static docs site
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 docs-site/generate.py --pleb "$PLEB_DOCS_BIN" --out docs-site/dist
+          touch docs-site/dist/.nojekyll
+
+      - name: Setup Pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs-site/dist
+
+  deploy:
+    name: deploy
+    if: github.event_name != 'pull_request'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

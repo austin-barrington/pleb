@@ -15,30 +15,69 @@ Pleb is a **self-hosted** compiled systems language with:
 
 ## Quick Start
 
-### Install (Linux & macOS)
+### Install
 
+**Linux & macOS:**
 ```sh
 curl -fsSL https://raw.githubusercontent.com/pleblang/pleb/main/install.sh | sh
 ```
 
-Windows binaries (`pleb-windows-x86_64.zip`) and source tarballs (`pleb-src.tar.gz`) are published on [GitHub Releases](https://github.com/pleblang/pleb/releases) with `SHA256SUMS`.
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/pleblang/pleb/main/install.ps1 | iex
+```
 
-### Hello, Pleb
+Both installers automatically resolve the latest published release (including pre-releases), verify `SHA256SUMS`, and check `pleb --version`. Manual archives are published on [GitHub Releases](https://github.com/pleblang/pleb/releases).
+
+### Write a function, state a law, prove it
+
+Save as `clamp.pleb`:
 
 ```pleb
 import std/io
 
+func clamp_nonneg(x: int) int {
+    if x < 0 { return 0 }
+    return x
+}
+
+law clamp_nonneg_ge_zero(x: int) {
+    clamp_nonneg(x) >= 0
+}
+
+func test_clamp() err {
+    if clamp_nonneg(-5) != 0 { return error("expected 0") }
+    return noerr
+}
+
 func main() err {
-    return io::print("Hello, world.")
+    return io::print("ok " + clamp_nonneg(-5).to_str())
 }
 ```
 
 ```sh
-pleb run hello.pleb
-pleb build -O2 hello.pleb -o hello
-pleb check --lint hello.pleb
-pleb fmt hello.pleb
+pleb test clamp.pleb
+# PROVED  clamp_nonneg_ge_zero
+# PASS  test_clamp
+# 1 laws proved, 1 passed, 0 failed
+
+pleb run clamp.pleb
+# ok 0
+
+pleb build -O2 clamp.pleb -o clamp
+pleb check --lint clamp.pleb
+pleb fmt clamp.pleb
 ```
+
+## Scope & Trade-offs
+
+Pleb optimizes for predictability, decidable verification, and zero-dependency static builds. Current explicit constraints:
+
+- **No recursion (`E106`)** — call graphs are strictly acyclic to guarantee termination of S3 checks and straightforward inlining; use `for` loops instead.
+- **No user-defined generics** — built-in typed containers cover `list<T>`, `map<K, V>`, `opt<T>`, `channel<T>`, and `handle<T>`.
+- **No foreign-function interface (FFI)** — binaries emit direct OS syscalls and self-contained native code with zero external library dependencies.
+- **Loop-free laws (`E209`)** — `law` specifications cover pure, loop-free core functions (factor stateful shells behind `func test_*()`).
+- **Tier 2 OS backends** — `linux-aarch64`, `windows-x86_64`, and `macos-{aarch64,x86_64}` emit verified native binaries, while OS-specific socket/`epoll`/X11 hooks return S4 `err` stubs on Windows and macOS until `v1.1`.
 
 ## Batteries-Included Standard Library & Tooling
 
@@ -48,14 +87,20 @@ pleb fmt hello.pleb
 
 ## Flagship Examples (`linux-x86_64`)
 
-- **[`examples/web-server/`](examples/web-server/main.pleb):** Zero-dependency concurrent Linux `epoll`-driven HTTP/1.1 + JSON + SSE + gzip + persistent store server with 12 Lean-replayed router/rate-limiter laws — **26,313 req/s** across 100,000 concurrent keep-alive requests (`0` errors, flat `21.9 → 21.9 MiB` RSS), **256 simultaneous keep-alive connections on a single `epoll` loop** (`2,560` reqs, `0` errors, `7.6 → 7.8 MiB` RSS), and 10,000 `checked_storage = 1` requests (`20,094 req/s`, `0` faults).
+- **[`examples/web-server/`](examples/web-server/main.pleb):** Zero-dependency concurrent Linux `epoll`-driven HTTP/1.1 + JSON + SSE + gzip + persistent store server with 12 Lean-replayed router/rate-limiter laws — **26,313 req/s** across 100,000 concurrent keep-alive requests (`0` errors, flat `21.9 → 21.9 MiB` RSS), **256 simultaneous keep-alive connections on a single `epoll` loop** (`2,560` reqs, `0` errors, `7.6 → 7.8 MiB` RSS), and 10,000 `checked_storage = 1` requests (`20,094 req/s`, `0` faults). Ships a minimal **`FROM scratch`** container build in [`examples/web-server/Dockerfile`](examples/web-server/Dockerfile):
+
+  ```sh
+  docker build -f examples/web-server/Dockerfile -t pleb-web-server .
+  docker run --rm -p 8080:8080 pleb-web-server
+  ```
+
 - **[`examples/2d-game/`](examples/2d-game/main.pleb):** Real-time 2D arena game over native X11 (`std/window`) or `--headless` RGBA framebuffer (`std/image`, `std/image/png`) with 15 Lean-replayed AABB/grid laws — **558 FPS** (`1.630 ms` median, `4.815 ms` p99 `< 8 ms`), passing both Xvfb X11 and 10,000-frame `checked_storage = 1` runs (`434 FPS`, `5.877 ms` p99).
 
 ## Platform Support Tiers
 
 | Tier | Targets | Status |
 |---|---|---|
-| **Tier 1 (Full Native)** | `linux-x86_64` | Full reproducible `Stage 2 == Stage 3` self-hosting, full native syscalls (`net`, Linux `epoll`, `http`, TLS 1.3, X11 `window`), `-O2`, packed `list<byte>`, `O(1)` tombstone `map::delete`, `25.8 ms` cache, full 15-gate CI & flagship stress suites |
+| **Tier 1 (Full Native)** | `linux-x86_64` | Full reproducible `Stage 2 == Stage 3` self-hosting, full native syscalls (`net`, Linux `epoll`, `http`, TLS 1.3, X11 `window`), `-O2`, packed `list<byte>`, `O(1)` tombstone `map::delete`, `25.8 ms` cache, full public CI & flagship stress suites |
 | **Tier 2 (Cross-Compiled / Core)** | `linux-aarch64`, `windows-x86_64`, `macos-aarch64`, `macos-x86_64` | Per-function native ELF64 / PE32+ / Mach-O64 codegen (`verify-binary-format.py` green; native Windows 11 `Stage 2 == Stage 3` verified); OS-specific socket/`epoll`/X11 hooks return S4 `err` stubs on Windows/macOS until `v1.1` |
 
 ## Documentation & Benchmarks
@@ -68,10 +113,23 @@ pleb fmt hello.pleb
 | [guide/ERRORS.md](guide/ERRORS.md) | All 41 compiler error codes (`E001–E306`) and 5 lint warnings (`W101–W105`) |
 | [guide/FMT.md](guide/FMT.md) | Canonical formatting rules (`pleb fmt`) |
 | [GRAMMAR.md](GRAMMAR.md) | Full EBNF grammar and operator precedence |
-| [SPEC.md](SPEC.md) | Formal soundness and decidability guarantees (`S1–S7`) |
+| [SPEC.md](SPEC.md) | Formal soundness and decidability guarantees (`S1–S8`) |
 | [docs/V1.md](docs/V1.md) | Full `v1.0` launch verification report (bootstrap SHA-256, 15 CI gates, benchmarks, ablation, flagship apps) |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Measured `linux-x86_64` benchmarks, flagship app stress numbers, and safety-vs.-speed ablation |
 | [hardening/AUDIT.md](hardening/AUDIT.md) | Trust perimeter, Lean/Bend proofs, citation lock, ownership oracle, and fuzzing audit |
+
+## Ecosystem & Community
+
+| Repository | Purpose |
+| --- | --- |
+| [`pleblang/tree-sitter-pleb`](https://github.com/pleblang/tree-sitter-pleb) | Tree-sitter grammar and editor highlight queries |
+| [`pleblang/pleb-vscode`](https://github.com/pleblang/pleb-vscode) | Official extension for VS Code, Cursor, and OpenVSX |
+| [`pleblang/pleb-mcp`](https://github.com/pleblang/pleb-mcp) | Official Model Context Protocol (MCP) server and Agent Skill |
+| [`pleblang/pleb-playground`](https://github.com/pleblang/pleb-playground) | Interactive web playground and sandboxed runner |
+
+- Discussions & Q&A: [GitHub Discussions](https://github.com/pleblang/pleb/discussions)
+- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Security & soundness reporting: [SECURITY.md](SECURITY.md)
 
 ## Roadmap (`v1.1`, Non-Breaking Upgrades)
 

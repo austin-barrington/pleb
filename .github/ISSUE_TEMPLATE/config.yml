@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions
+    url: https://github.com/pleblang/pleb/discussions
+    about: Ask questions, share projects, or discuss design proposals before opening an issue.
+  - name: Security & Soundness Advisories (private)
+    url: https://github.com/pleblang/pleb/security/advisories/new
+    about: Privately report security vulnerabilities or S1–S8 soundness bugs.
