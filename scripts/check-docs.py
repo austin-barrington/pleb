@@ -77,6 +77,7 @@ def main() -> int:
         for rel in (
             "index.html",
             "docs/index.html",
+            "docs/quickstart/index.html",
             "docs/guide/index.html",
             "docs/laws/index.html",
             "docs/spec/index.html",
@@ -118,6 +119,7 @@ def main() -> int:
         # 3. Compile/check EVERY ```pleb fence across GUIDE.md, /llm/lang-brief.md, and generated HTML
         checked = 0
         for label, path in [
+            ("guide/QUICKSTART.md", ROOT / "guide" / "QUICKSTART.md"),
             ("guide/GUIDE.md", ROOT / "guide" / "GUIDE.md"),
             ("guide/LAWS.md", ROOT / "guide" / "LAWS.md"),
             ("llm/lang-brief.md", dist / "llm" / "lang-brief.md"),

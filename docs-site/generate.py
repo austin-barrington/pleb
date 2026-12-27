@@ -7,6 +7,7 @@ Generates:
   Human site (dark slate/indigo theme):
     /index.html, /docs/index.html     - Language hub, Getting Started, Guide, Soundness & Benchmarks
     /docs/errors/index.html           - Interactive searchable error/warning matrix (E001-E306, W101-W105)
+    /docs/quickstart/index.html       - Rendered QUICKSTART.md
     /docs/guide/index.html            - Rendered GUIDE.md
     /docs/spec/index.html             - Rendered SPEC.md + GRAMMAR.md + FMT.md
     /docs/benchmarks/index.html       - Rendered docs/BENCHMARKS.md
@@ -232,6 +233,7 @@ def page_shell(title: str, root_rel: str, body: str, active_nav: str = "") -> st
   <a class="brand" href="{root_rel}index.html">Pleb</a>
   <nav>
     {nav_link("docs/index.html", "Docs", "docs")}
+    {nav_link("docs/quickstart/index.html", "Quickstart", "quickstart")}
     {nav_link("docs/guide/index.html", "Guide", "guide")}
     {nav_link("docs/laws/index.html", "Laws", "laws")}
     {nav_link("pkg/index.html", "Packages", "pkg")}
@@ -488,7 +490,7 @@ def main() -> int:
 
     if out.exists():
         shutil.rmtree(out)
-    for sub in ("docs", "docs/guide", "docs/laws", "docs/spec", "docs/errors", "docs/benchmarks", "pkg", "llm", "llm/pkg"):
+    for sub in ("docs", "docs/quickstart", "docs/guide", "docs/laws", "docs/spec", "docs/errors", "docs/benchmarks", "pkg", "llm", "llm/pkg"):
         (out / sub).mkdir(parents=True, exist_ok=True)
 
     total_laws = sum(len(m["laws"]) for m in modules)
@@ -511,14 +513,17 @@ def main() -> int:
 func main() err {{
     return io::print("hello from Pleb!")
 }}</code></pre>
+  <p><a href="{{rel}}docs/quickstart/index.html">Follow the 5-minute Quickstart →</a> &middot; <a href="https://github.com/pleblang/pleb-examples">Browse 6 Runnable Example Tracks →</a></p>
   <h2>Documentation Map</h2>
   <ul>
+    <li><a href="{{rel}}docs/quickstart/index.html">Quickstart</a> — install, first project, auto-proved law, S4 errors, JSON CLI, and editor setup</li>
     <li><a href="{{rel}}docs/guide/index.html">Language Guide</a> — types, ownership, S4 errors, laws, concurrency, and package manager</li>
     <li><a href="{{rel}}docs/laws/index.html">Laws &amp; Proofs Guide</a> — writing human-readable laws instead of tests, every tactic, and Lean 4.34.0 replay</li>
     <li><a href="{{rel}}pkg/index.html">Standard Library Portal (/pkg/)</a> — 3-column browser with Verified Law Badges</li>
     <li><a href="{{rel}}docs/errors/index.html">Error & Warning Reference</a> — all {len(errors_list)} codes (E001–E306, W101–W105)</li>
     <li><a href="{{rel}}docs/spec/index.html">SPEC, GRAMMAR & FMT</a> — formal guarantees S1–S7</li>
     <li><a href="{{rel}}docs/benchmarks/index.html">Benchmarks &amp; Safety-vs-Speed Ablation</a></li>
+    <li><a href="https://github.com/pleblang/pleb-examples">Runnable Examples</a> — 6 progressive tracks with Lean 4.34.0 replay, ownership pairs, CLI, and HTTP server</li>
     <li><a href="https://github.com/pleblang/pleb-playground">Interactive Playground</a> — run Pleb, verify laws, and inspect diagnostics in a sandboxed container</li>
     <li><a href="https://github.com/pleblang/tree-sitter-pleb">Tree-sitter Grammar</a> &middot; <a href="https://github.com/pleblang/pleb-vscode">VS Code / Cursor Extension</a> &middot; <a href="https://github.com/pleblang/pleb-mcp">Official MCP Server &amp; Skill</a></li>
   </ul>
@@ -527,6 +532,10 @@ func main() err {{
     (out / "docs" / "index.html").write_text(page_shell("Docs", "../", hub_body.replace("{rel}", "../"), "docs"), encoding="utf-8")
 
     # 2. Rendered markdown docs pages
+    qs_path = ROOT / "guide" / "QUICKSTART.md"
+    qs_html = '<div class="container">' + md_to_html(qs_path.read_text(encoding="utf-8") if qs_path.exists() else "# Quickstart") + "</div>"
+    (out / "docs" / "quickstart" / "index.html").write_text(page_shell("Quickstart", "../../", qs_html, "quickstart"), encoding="utf-8")
+
     guide_html = '<div class="container">' + md_to_html((ROOT / "guide" / "GUIDE.md").read_text(encoding="utf-8")) + "</div>"
     (out / "docs" / "guide" / "index.html").write_text(page_shell("Language Guide", "../../", guide_html, "guide"), encoding="utf-8")
 

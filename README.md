@@ -109,6 +109,7 @@ Pleb optimizes for predictability, decidable verification, and zero-dependency s
 | Resource | Contents |
 |---|---|
 | [Online Docs & `/llms.txt`](https://pleblang.github.io/pleb/) | Static `/docs/` hub, 3-column `/pkg/` portal with Verified Law Badges, and LLM briefs |
+| [guide/QUICKSTART.md](guide/QUICKSTART.md) | 5-minute Quickstart: install, first law, `pleb test`, S4 errors, JSON CLI, and editor setup |
 | [guide/GUIDE.md](guide/GUIDE.md) | Complete language guide: types, ownership, errors, laws, concurrency, package manager |
 | [guide/LAWS.md](guide/LAWS.md) | Comprehensive guide to writing & reading `law` / `proof` blocks (Human + LLM workflow + Lean replay) |
 | [guide/ERRORS.md](guide/ERRORS.md) | All 41 compiler error codes (`E001–E306`) and 5 lint warnings (`W101–W105`) |
@@ -123,6 +124,7 @@ Pleb optimizes for predictability, decidable verification, and zero-dependency s
 
 | Repository | Purpose |
 | --- | --- |
+| [`pleblang/pleb-examples`](https://github.com/pleblang/pleb-examples) | 6 progressive runnable example tracks (incl. Lean `4.34.0` replay CI) |
 | [`pleblang/tree-sitter-pleb`](https://github.com/pleblang/tree-sitter-pleb) | Tree-sitter grammar and editor highlight queries |
 | [`pleblang/pleb-vscode`](https://github.com/pleblang/pleb-vscode) | Official extension for VS Code, Cursor, and OpenVSX |
 | [`pleblang/pleb-mcp`](https://github.com/pleblang/pleb-mcp) | Official Model Context Protocol (MCP) server and Agent Skill |
