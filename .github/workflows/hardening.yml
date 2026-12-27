@@ -70,6 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           tar -czf "$RUNNER_TEMP/pleb-src.tar.gz" compiler std
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           compiler/check-linux-release.sh "$PLEB_STAGE2" "$RUNNER_TEMP/pleb-src.tar.gz" linux-x86_64
 
       - name: Flagship examples stress checks

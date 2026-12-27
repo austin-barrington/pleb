@@ -77,6 +77,7 @@ jobs:
           fi
           grep -Fx "target: $PLEB_PLATFORM" <<< "$version"
           grep -Fx "source revision: $GITHUB_SHA" <<< "$version"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           compiler/check-linux-release.sh "$PLEB_RELEASE_BIN" "$RUNNER_TEMP/pleb-src.tar.gz" "$PLEB_PLATFORM"
 
       - name: Run verification gates before packaging
