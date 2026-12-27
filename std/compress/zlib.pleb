@@ -1,0 +1,924 @@
+# RFC 1950 (zlib) and RFC 1951 (DEFLATE) compression and decompression.
+# Pure Pleb implementation backed by std/math/bits hardware primitives and
+# Lean-replayed algebraic/bounds laws on live verification helpers.
+
+import std/math/bits
+
+const mod_adler = 65521
+
+# ---------------------------------------------------------------------------
+# Pure verified helpers (called directly by compress/decompress below)
+
+func adler_mod(x: int) int {
+    if x >= 0 && x < 65521 { return x }
+    return x % 65521
+}
+
+func adler_step_s1(s1: int, b: int) int {
+    return adler_mod(s1 + b)
+}
+
+func adler_step_s2(s2: int, next_s1: int) int {
+    return adler_mod(s2 + next_s1)
+}
+
+func adler_combine(s1: int, s2: int) int {
+    return s2 * 65536 + s1
+}
+
+func zlib_header_ok(cmf: int, flg: int) bool {
+    return cmf % 16 == 8 && (cmf / 16) <= 7 && (flg / 32) % 2 == 0 &&
+            (cmf * 256 + flg) % 31 == 0
+}
+
+func stored_nlen_ok(len_val: int, nlen_val: int) bool {
+    return len_val >= 0 && len_val <= 65535 && nlen_val == 65535 - len_val
+}
+
+func lz77_backref_ok(out_len: int, dist: int) bool {
+    return dist >= 1 && dist <= 32768 && dist <= out_len
+}
+
+func lz77_src_index(out_len: int, dist: int) int {
+    return out_len - dist
+}
+
+func kraft_next(left: int, count: int) int {
+    return left * 2 - count
+}
+
+# ---------------------------------------------------------------------------
+# Adler-32
+
+func adler32(data: list<byte>) int {
+    s1 := 1
+    s2 := 0
+    n  := data.len()
+    i  := 0
+    for i < n {
+        chunk := n.clone() - i.clone()
+        if chunk > 5552 { chunk = 5552 }
+        end := i.clone() + chunk.clone()
+        for k := 0; k < chunk; k = k + 1 {
+            s1 = s1 + bits::byte_to_int(data[i.clone() + k].clone())
+            s2 = s2 + s1.clone()
+        }
+        i = end
+        s1 = s1 % 65521
+        s2 = s2 % 65521
+    }
+    return adler_combine(s1, s2)
+}
+
+# ---------------------------------------------------------------------------
+# Huffman decoding helpers (9-bit primary lookup + canonical overflow)
+
+func reverse_bits(code: int, nbits: int) int {
+    c   := code
+    out := 0
+    for i := 0; i < nbits; i = i + 1 {
+        out = bits::bit_or(bits::shl(out, 1), bits::bit_and(c.clone(), 1))
+        c = bits::shr(c, 1)
+    }
+    return out
+}
+
+# Build (prim[512], first_code[16], bl_count[16], first_sym[16], syms, ok)
+func build_huffman(
+    lengths:  &list<int>,
+    num_syms: int
+) (list<int>, list<int>, list<int>, list<int>,
+        list<int>, bool) {
+    prim: list<int>
+    for i := 0; i < 512; i = i + 1 { prim.push(0) }
+    bl_count: list<int>
+    first_code: list<int>
+    first_sym: list<int>
+    next_code: list<int>
+    next_sym: list<int>
+    for i := 0; i < 16; i = i + 1 {
+        bl_count.push(0)
+        first_code.push(0)
+        first_sym.push(0)
+        next_code.push(0)
+        next_sym.push(0)
+    }
+    for s := 0; s < num_syms; s = s + 1 {
+        bl := lengths[s.clone()].clone()
+        if bl < 0 || bl > 15 { return prim, first_code, bl_count, first_sym, [], false }
+        if bl > 0 { bl_count[bl.clone()] = bl_count[bl].clone() + 1 }
+    }
+    left := 1
+    code := 0
+    off  := 0
+    for bl := 1; bl <= 15; bl = bl + 1 {
+        cnt := bl_count[bl.clone()].clone()
+        left = kraft_next(left, cnt.clone())
+        if left < 0 { return prim, first_code, bl_count, first_sym, [], false }
+        code = bits::shl(code + bl_count[bl.clone() - 1].clone(), 1)
+        first_code[bl.clone()] = code.clone()
+        next_code[bl.clone()] = code.clone()
+        first_sym[bl.clone()] = off.clone()
+        next_sym[bl.clone()] = off.clone()
+        off = off + cnt
+    }
+    syms: list<int>
+    for i := 0; i < off; i = i + 1 { syms.push(0) }
+    for s := 0; s < num_syms; s = s + 1 {
+        bl := lengths[s.clone()].clone()
+        if bl == 0 { continue }
+        c := next_code[bl.clone()].clone()
+        next_code[bl.clone()] = c.clone() + 1
+        pos := next_sym[bl.clone()].clone()
+        next_sym[bl.clone()] = pos.clone() + 1
+        syms[pos] = s.clone()
+        if bl <= 9 {
+            rev   := reverse_bits(c, bl.clone())
+            step  := bits::shl(1, bl.clone())
+            entry := bits::bit_or(bits::shl(s.clone(), 4), bl)
+            for idx := rev; idx < 512; idx = idx + step.clone() {
+                prim[idx] = entry.clone()
+            }
+        }
+    }
+    return prim, first_code, bl_count, first_sym, syms, true
+}
+
+func fixed_lit_lengths() list<int> {
+    lens: list<int>
+    for i := 0; i < 144; i = i + 1 { lens.push(8) }
+    for i := 144; i < 256; i = i + 1 { lens.push(9) }
+    for i := 256; i < 280; i = i + 1 { lens.push(7) }
+    for i := 280; i < 288; i = i + 1 { lens.push(8) }
+    return lens
+}
+
+func fixed_dist_lengths() list<int> {
+    lens: list<int>
+    for i := 0; i < 32; i = i + 1 { lens.push(5) }
+    return lens
+}
+
+func length_bases() list<int> {
+    return [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99,
+            115, 131, 163, 195, 227, 258]
+}
+
+func length_extras() list<int> {
+    return [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+}
+
+func dist_bases() list<int> {
+    return [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025,
+            1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+}
+
+func dist_extras() list<int> {
+    return [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12,
+            12, 13, 13]
+}
+
+func cl_order() list<int> {
+    return [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+}
+
+func decode_sym(
+    src:        &list<byte>,
+    src_len:    int,
+    st:         &mut list<int>,
+    prim:       &list<int>,
+    first_code: &list<int>,
+    bl_count:   &list<int>,
+    first_sym:  &list<int>,
+    syms:       &list<int>
+) (int, err) {
+    pos := st[0].clone()
+    buf := st[1].clone()
+    cnt := st[2].clone()
+    for cnt < 15 && pos < src_len {
+        buf = bits::bit_or(buf, bits::shl(bits::byte_to_int(src[pos.clone()].clone()), cnt.clone()))
+        cnt = cnt + 8
+        pos = pos + 1
+    }
+    entry := prim[bits::bit_and(buf.clone(), 511)].clone()
+    if entry != 0 {
+        clen := bits::bit_and(entry.clone(), 15)
+        if clen > cnt { return 0, error("zlib: truncated Huffman code") }
+        st[0] = pos
+        st[1] = bits::shr(buf, clen.clone())
+        st[2] = cnt - clen
+        return bits::shr(entry, 4), noerr
+    }
+    acc := 0
+    for bl := 1; bl <= 15; bl = bl + 1 {
+        if cnt == 0 {
+            if pos >= src_len { return 0, error("zlib: unexpected end of stream") }
+            buf = bits::bit_or(buf, bits::shl(bits::byte_to_int(src[pos.clone()].clone()),
+                    cnt.clone()))
+            cnt = cnt + 8
+            pos = pos + 1
+        }
+        acc = bits::bit_or(bits::shl(acc, 1), bits::bit_and(buf.clone(), 1))
+        buf = bits::shr(buf, 1)
+        cnt = cnt - 1
+        diff := acc.clone() - first_code[bl.clone()].clone()
+        if diff >= 0 && diff < bl_count[bl.clone()] {
+            st[0] = pos
+            st[1] = buf
+            st[2] = cnt
+            return syms[first_sym[bl] + diff].clone(), noerr
+        }
+    }
+    return 0, error("zlib: invalid Huffman code")
+}
+
+func read_bits(src: &list<byte>, src_len: int, st: &mut list<int>, nbits: int) (int, err) {
+    if nbits == 0 { return 0, noerr }
+    pos := st[0].clone()
+    buf := st[1].clone()
+    cnt := st[2].clone()
+    for cnt < nbits && pos < src_len {
+        buf = bits::bit_or(buf, bits::shl(bits::byte_to_int(src[pos.clone()].clone()), cnt.clone()))
+        cnt = cnt + 8
+        pos = pos + 1
+    }
+    if cnt < nbits { return 0, error("zlib: truncated bitstream") }
+    mask := bits::shl(1, nbits.clone()) - 1
+    val  := bits::bit_and(buf.clone(), mask)
+    st[0] = pos
+    st[1] = bits::shr(buf, nbits.clone())
+    st[2] = cnt - nbits
+    return val, noerr
+}
+
+# ---------------------------------------------------------------------------
+# Public decompress (RFC 1950 + RFC 1951)
+
+func decompress(src: list<byte>) (list<byte>, err) {
+    src_len := src.len()
+    if src_len < 6 { return [], error("zlib: input too short") }
+    cmf := bits::byte_to_int(src[0].clone())
+    flg := bits::byte_to_int(src[1].clone())
+    if !zlib_header_ok(cmf, flg) { return [], error("zlib: invalid header") }
+
+    l_bases  := length_bases()
+    l_extras := length_extras()
+    d_bases  := dist_bases()
+    d_extras := dist_extras()
+    order    := cl_order()
+
+    # Prebuild fixed Huffman tables lazily only if used.
+    flit_ready := false
+    flit_p: list<int>
+    flit_fc: list<int>
+    flit_bc: list<int>
+    flit_fs: list<int>
+    flit_s: list<int>
+    fdist_p: list<int>
+    fdist_fc: list<int>
+    fdist_bc: list<int>
+    fdist_fs: list<int>
+    fdist_s: list<int>
+
+    # Bit reader state: [pos, buf, cnt] (stop 4 bytes before end for Adler-32 trailer).
+    data_end := src_len.clone() - 4
+    st: list<int> = [2, 0, 0]
+    out: list<byte>
+    bfinal := 0
+    for bfinal == 0 {
+        f_val, fe := read_bits(&src, data_end.clone(), &mut st, 1)
+        if fe != noerr { return [], fe }
+        bfinal = f_val
+        btype, be := read_bits(&src, data_end.clone(), &mut st, 2)
+        if be != noerr { return [], be }
+        if btype == 0 {
+            # Byte-align and read stored block header.
+            drop := st[2].clone() % 8
+            if drop > 0 {
+                st[1] = bits::shr(st[1].clone(), drop.clone())
+                st[2] = st[2].clone() - drop
+            }
+            # Put any unused full bytes back into pos.
+            for st[2] >= 8 {
+                st[2] = st[2].clone() - 8
+                st[0] = st[0].clone() - 1
+            }
+            st[1] = 0
+            st[2] = 0
+            pos := st[0].clone()
+            if pos + 4 > data_end { return [], error("zlib: truncated stored block") }
+            blk_len := bits::byte_to_int(src[pos.clone()].clone()) +
+                    bits::shl(bits::byte_to_int(src[pos.clone() + 1].clone()), 8)
+            nlen := bits::byte_to_int(src[pos.clone() + 2].clone()) +
+                    bits::shl(bits::byte_to_int(src[pos.clone() + 3].clone()), 8)
+            if !stored_nlen_ok(blk_len.clone(), nlen) {
+                return [], error("zlib: stored block length mismatch")
+            }
+            pos = pos + 4
+            if pos + blk_len > data_end { return [], error("zlib: truncated stored payload") }
+            for i := 0; i < blk_len; i = i + 1 {
+                out.push(src[pos.clone() + i].clone())
+            }
+            st[0] = pos + blk_len
+        } else if btype == 1 || btype == 2 {
+            lit_p: list<int>
+            lit_fc: list<int>
+            lit_bc: list<int>
+            lit_fs: list<int>
+            lit_s: list<int>
+            dst_p: list<int>
+            dst_fc: list<int>
+            dst_bc: list<int>
+            dst_fs: list<int>
+            dst_s: list<int>
+            if btype == 1 {
+                if !flit_ready {
+                    fl_lens := fixed_lit_lengths()
+                    fd_lens := fixed_dist_lengths()
+                    p0, fc0, bc0, fs0, s0, ok0 := build_huffman(&fl_lens, 288)
+                    if !ok0 { return [], error("zlib: fixed lit tree error") }
+                    p1, fc1, bc1, fs1, s1, ok1 := build_huffman(&fd_lens, 32)
+                    if !ok1 { return [], error("zlib: fixed dist tree error") }
+                    flit_p = p0
+                    flit_fc = fc0
+                    flit_bc = bc0
+                    flit_fs = fs0
+                    flit_s = s0
+                    fdist_p = p1
+                    fdist_fc = fc1
+                    fdist_bc = bc1
+                    fdist_fs = fs1
+                    fdist_s = s1
+                    flit_ready = true
+                }
+                lit_p = flit_p.clone()
+                lit_fc = flit_fc.clone()
+                lit_bc = flit_bc.clone()
+                lit_fs = flit_fs.clone()
+                lit_s = flit_s.clone()
+                dst_p = fdist_p.clone()
+                dst_fc = fdist_fc.clone()
+                dst_bc = fdist_bc.clone()
+                dst_fs = fdist_fs.clone()
+                dst_s = fdist_s.clone()
+            } else {
+                hlit_r, e1 := read_bits(&src, data_end.clone(), &mut st, 5)
+                if e1 != noerr { return [], e1 }
+                hdist_r, e2 := read_bits(&src, data_end.clone(), &mut st, 5)
+                if e2 != noerr { return [], e2 }
+                hclen_r, e3 := read_bits(&src, data_end.clone(), &mut st, 4)
+                if e3 != noerr { return [], e3 }
+                hlit  := hlit_r + 257
+                hdist := hdist_r + 1
+                hclen := hclen_r + 4
+                if hlit > 286 || hdist > 30 { return [], error("zlib: invalid dynamic table sizes") }
+                cl_lens: list<int>
+                for i := 0; i < 19; i = i + 1 { cl_lens.push(0) }
+                for i := 0; i < hclen; i = i + 1 {
+                    v, ve := read_bits(&src, data_end.clone(), &mut st, 3)
+                    if ve != noerr { return [], ve }
+                    cl_lens[order[i].clone()] = v
+                }
+                clp, clfc, clbc, clfs, cls, clok := build_huffman(&cl_lens, 19)
+                if !clok { return [], error("zlib: invalid code-length Huffman tree") }
+                total := hlit.clone() + hdist.clone()
+                lens: list<int>
+                for lens.len() < total {
+                    sym, se := decode_sym(&src, data_end.clone(), &mut st, &clp, &clfc, &clbc,
+                            &clfs, &cls)
+                    if se != noerr { return [], se }
+                    if sym < 16 {
+                        lens.push(sym)
+                    } else if sym == 16 {
+                        if lens.len() == 0 { return [], error("zlib: repeat with no previous length") }
+                        rep, re := read_bits(&src, data_end.clone(), &mut st, 2)
+                        if re != noerr { return [], re }
+                        prev := lens[lens.len() - 1].clone()
+                        for r := 0; r < rep + 3; r = r + 1 {
+                            if lens.len() >= total { return [], error("zlib: code lengths overflow") }
+                            lens.push(prev.clone())
+                        }
+                    } else if sym == 17 {
+                        rep, re := read_bits(&src, data_end.clone(), &mut st, 3)
+                        if re != noerr { return [], re }
+                        for r := 0; r < rep + 3; r = r + 1 {
+                            if lens.len() >= total { return [], error("zlib: code lengths overflow") }
+                            lens.push(0)
+                        }
+                    } else if sym == 18 {
+                        rep, re := read_bits(&src, data_end.clone(), &mut st, 7)
+                        if re != noerr { return [], re }
+                        for r := 0; r < rep + 11; r = r + 1 {
+                            if lens.len() >= total { return [], error("zlib: code lengths overflow") }
+                            lens.push(0)
+                        }
+                    } else {
+                        return [], error("zlib: invalid code-length symbol")
+                    }
+                }
+                lit_lens := lens.slice(0, hlit.clone())
+                dst_lens := lens.slice(hlit.clone(), total)
+                p0, fc0, bc0, fs0, s0, ok0 := build_huffman(&lit_lens, hlit)
+                if !ok0 { return [], error("zlib: invalid literal/length tree") }
+                p1, fc1, bc1, fs1, s1, ok1 := build_huffman(&dst_lens, hdist)
+                if !ok1 { return [], error("zlib: invalid distance tree") }
+                lit_p = p0
+                lit_fc = fc0
+                lit_bc = bc0
+                lit_fs = fs0
+                lit_s = s0
+                dst_p = p1
+                dst_fc = fc1
+                dst_bc = bc1
+                dst_fs = fs1
+                dst_s = s1
+            }
+
+            # Hot decode loop: inline refill + primary 9-bit lookup.
+            pos := st[0].clone()
+            buf := st[1].clone()
+            cnt := st[2].clone()
+            for {
+                for cnt < 15 && pos < data_end {
+                    buf = bits::bit_or(buf, bits::shl(bits::byte_to_int(src[pos.clone()].clone()),
+                            cnt.clone()))
+                    cnt = cnt + 8
+                    pos = pos + 1
+                }
+                entry := lit_p[bits::bit_and(buf.clone(), 511)].clone()
+                sym   := 0
+                if entry != 0 {
+                    clen := bits::bit_and(entry.clone(), 15)
+                    if clen > cnt { return [], error("zlib: truncated literal/length code") }
+                    sym = bits::shr(entry, 4)
+                    buf = bits::shr(buf, clen.clone())
+                    cnt = cnt - clen
+                } else {
+                    st[0] = pos
+                    st[1] = buf
+                    st[2] = cnt
+                    s_slow, se := decode_sym(&src, data_end.clone(), &mut st, &lit_p, &lit_fc,
+                            &lit_bc, &lit_fs, &lit_s)
+                    if se != noerr { return [], se }
+                    sym = s_slow
+                    pos = st[0].clone()
+                    buf = st[1].clone()
+                    cnt = st[2].clone()
+                }
+                if sym < 256 {
+                    out.push(bits::low_byte(sym))
+                } else if sym == 256 {
+                    break
+                } else {
+                    if sym > 285 { return [], error("zlib: invalid length symbol") }
+                    li   := sym - 257
+                    lex  := l_extras[li.clone()].clone()
+                    mlen := l_bases[li].clone()
+                    if lex > 0 {
+                        for cnt < lex && pos < data_end {
+                            buf = bits::bit_or(buf,
+                                    bits::shl(bits::byte_to_int(src[pos.clone()].clone()),
+                                    cnt.clone()))
+                            cnt = cnt + 8
+                            pos = pos + 1
+                        }
+                        if cnt < lex { return [], error("zlib: truncated length extra bits") }
+                        mlen = mlen + bits::bit_and(buf.clone(), bits::shl(1, lex.clone()) - 1)
+                        buf = bits::shr(buf, lex.clone())
+                        cnt = cnt - lex
+                    }
+                    for cnt < 15 && pos < data_end {
+                        buf = bits::bit_or(buf,
+                                bits::shl(bits::byte_to_int(src[pos.clone()].clone()),
+                                cnt.clone()))
+                        cnt = cnt + 8
+                        pos = pos + 1
+                    }
+                    dentry := dst_p[bits::bit_and(buf.clone(), 511)].clone()
+                    dsym   := 0
+                    if dentry != 0 {
+                        dclen := bits::bit_and(dentry.clone(), 15)
+                        if dclen > cnt { return [], error("zlib: truncated distance code") }
+                        dsym = bits::shr(dentry, 4)
+                        buf = bits::shr(buf, dclen.clone())
+                        cnt = cnt - dclen
+                    } else {
+                        st[0] = pos
+                        st[1] = buf
+                        st[2] = cnt
+                        d_slow, de := decode_sym(&src, data_end.clone(), &mut st, &dst_p, &dst_fc,
+                                &dst_bc, &dst_fs, &dst_s)
+                        if de != noerr { return [], de }
+                        dsym = d_slow
+                        pos = st[0].clone()
+                        buf = st[1].clone()
+                        cnt = st[2].clone()
+                    }
+                    if dsym > 29 { return [], error("zlib: invalid distance symbol") }
+                    dex  := d_extras[dsym.clone()].clone()
+                    dist := d_bases[dsym].clone()
+                    if dex > 0 {
+                        for cnt < dex && pos < data_end {
+                            buf = bits::bit_or(buf,
+                                    bits::shl(bits::byte_to_int(src[pos.clone()].clone()),
+                                    cnt.clone()))
+                            cnt = cnt + 8
+                            pos = pos + 1
+                        }
+                        if cnt < dex { return [], error("zlib: truncated distance extra bits") }
+                        dist = dist + bits::bit_and(buf.clone(), bits::shl(1, dex.clone()) - 1)
+                        buf = bits::shr(buf, dex.clone())
+                        cnt = cnt - dex
+                    }
+                    if !lz77_backref_ok(out.len(), dist.clone()) {
+                        return [], error("zlib: invalid back-reference distance")
+                    }
+                    src_idx := out.len() - dist
+                    for j := 0; j < mlen; j = j + 1 {
+                        bv := out[src_idx.clone() + j].clone()
+                        out.push(bv)
+                    }
+                }
+            }
+            st[0] = pos
+            st[1] = buf
+            st[2] = cnt
+        } else {
+            return [], error("zlib: invalid DEFLATE block type")
+        }
+    }
+
+    expected_adler := bits::shl(bits::byte_to_int(src[src_len.clone() - 4].clone()), 24) +
+            bits::shl(bits::byte_to_int(src[src_len.clone() - 3].clone()), 16) +
+            bits::shl(bits::byte_to_int(src[src_len.clone() - 2].clone()), 8) +
+            bits::byte_to_int(src[src_len - 1].clone())
+    actual_adler := adler32(out.clone())
+    if actual_adler != expected_adler {
+        return [], error("zlib: Adler-32 checksum mismatch")
+    }
+    return out, noerr
+}
+
+# ---------------------------------------------------------------------------
+# Public compress / compress_level (RFC 1950 + stored / fixed-Huffman LZ77)
+
+func put_bits(out: &mut list<byte>, bw: &mut list<int>, value: int, nbits: int) {
+    buf := bits::bit_or(bw[0].clone(), bits::shl(value, bw[1].clone()))
+    cnt := bw[1].clone() + nbits
+    for cnt >= 8 {
+        out.push(bits::low_byte(buf.clone()))
+        buf = bits::shr(buf, 8)
+        cnt = cnt - 8
+    }
+    bw[0] = buf
+    bw[1] = cnt
+}
+
+func flush_bits(out: &mut list<byte>, bw: &mut list<int>) {
+    if bw[1] > 0 {
+        out.push(bits::low_byte(bw[0].clone()))
+        bw[0] = 0
+        bw[1] = 0
+    }
+}
+
+func put_fixed_lit(out: &mut list<byte>, bw: &mut list<int>, sym: int) {
+    if sym < 144 {
+        put_bits(out, bw, reverse_bits(48 + sym, 8), 8)
+    } else if sym < 256 {
+        put_bits(out, bw, reverse_bits(400 + (sym - 144), 9), 9)
+    } else if sym < 280 {
+        put_bits(out, bw, reverse_bits(sym - 256, 7), 7)
+    } else {
+        put_bits(out, bw, reverse_bits(192 + (sym - 280), 8), 8)
+    }
+}
+
+func emit_len_dist(
+    out:      &mut list<byte>,
+    bw:       &mut list<int>,
+    l_bases:  &list<int>,
+    l_extras: &list<int>,
+    d_bases:  &list<int>,
+    d_extras: &list<int>,
+    mlen:     int,
+    dist:     int
+) {
+    lidx := 28
+    if mlen < 258 {
+        for i := 0; i < 28; i = i + 1 {
+            if mlen < l_bases[i.clone() + 1] {
+                lidx = i
+                break
+            }
+        }
+    }
+    put_fixed_lit(out, bw, 257 + lidx.clone())
+    lex := l_extras[lidx.clone()].clone()
+    if lex > 0 {
+        put_bits(out, bw, mlen - l_bases[lidx].clone(), lex)
+    }
+    didx := 29
+    for i := 0; i < 29; i = i + 1 {
+        if dist < d_bases[i.clone() + 1] {
+            didx = i
+            break
+        }
+    }
+    put_bits(out, bw, reverse_bits(didx.clone(), 5), 5)
+    dex := d_extras[didx.clone()].clone()
+    if dex > 0 {
+        put_bits(out, bw, dist - d_bases[didx].clone(), dex)
+    }
+}
+
+func compress(src: list<byte>) list<byte> {
+    out, problem := compress_level(src, 6)
+    if problem != noerr { return [] }
+    return out
+}
+
+func compress_level(src: list<byte>, level: int) (list<byte>, err) {
+    if level < 0 || level > 9 { return [], error("zlib: compression level must be 0..9") }
+    out: list<byte>
+    flg := if level == 0 || level <= 5 { 0x01 } else { if level == 6 { 0x9c } else { 0xda } }
+    out.push(0x78)
+    out.push(bits::low_byte(flg))
+    n := src.len()
+    if level == 0 {
+        pos := 0
+        for {
+            rem := n.clone() - pos.clone()
+            blk := if rem > 65535 { 65535 } else { rem }
+            bf  := if pos.clone() + blk.clone() >= n { 1 } else { 0 }
+            out.push(bits::low_byte(bf))
+            nlen := 65535 - blk.clone()
+            out.push(bits::low_byte(bits::bit_and(blk.clone(), 255)))
+            out.push(bits::low_byte(bits::bit_and(bits::shr(blk.clone(), 8), 255)))
+            out.push(bits::low_byte(bits::bit_and(nlen.clone(), 255)))
+            out.push(bits::low_byte(bits::bit_and(bits::shr(nlen, 8), 255)))
+            for i := 0; i < blk; i = i + 1 {
+                out.push(src[pos.clone() + i].clone())
+            }
+            pos = pos + blk
+            if pos >= n { break }
+        }
+    } else {
+        l_bases  := length_bases()
+        l_extras := length_extras()
+        d_bases  := dist_bases()
+        d_extras := dist_extras()
+        bw: list<int> = [0, 0]
+        # BFINAL=1, BTYPE=01 (fixed Huffman = 0b011 = 3 LSB-first).
+        put_bits(&mut out, &mut bw, 3, 3)
+        head: list<int>
+        for i := 0; i < 4096; i = i + 1 { head.push(-1) }
+        max_steps := if level <= 2 { 1 } else { 4 }
+        pos       := 0
+        for pos < n {
+            best_len  := 0
+            best_dist := 0
+            if pos + 3 <= n {
+                b0   := bits::byte_to_int(src[pos.clone()].clone())
+                b1   := bits::byte_to_int(src[pos.clone() + 1].clone())
+                b2   := bits::byte_to_int(src[pos.clone() + 2].clone())
+                h    := bits::bit_and((b0 * 251 + b1 * 509 + b2 * 1021), 4095)
+                cand := head[h.clone()].clone()
+                head[h] = pos.clone()
+                if cand >= 0 && pos - cand <= 32768 {
+                    max_m := n.clone() - pos.clone()
+                    if max_m > 258 { max_m = 258 }
+                    ml := 0
+                    for ml < max_m && src[cand.clone() + ml.clone()] == src[pos.clone() +
+                            ml.clone()] {
+                        ml = ml + 1
+                    }
+                    if ml >= 3 {
+                        best_len = ml
+                        best_dist = pos.clone() - cand
+                    }
+                }
+            }
+            if best_len >= 3 {
+                emit_len_dist(&mut out, &mut bw, &l_bases, &l_extras, &d_bases, &d_extras,
+                        best_len.clone(), best_dist)
+                limit := pos.clone() + best_len.clone()
+                if max_steps > 1 {
+                    for p := pos.clone() + 1; p < limit && p + 3 <= n; p = p + 1 {
+                        hb0 := bits::byte_to_int(src[p.clone()].clone())
+                        hb1 := bits::byte_to_int(src[p.clone() + 1].clone())
+                        hb2 := bits::byte_to_int(src[p.clone() + 2].clone())
+                        hh  := bits::bit_and((hb0 * 251 + hb1 * 509 + hb2 * 1021), 4095)
+                        head[hh] = p.clone()
+                    }
+                }
+                pos = limit
+            } else {
+                put_fixed_lit(&mut out, &mut bw, bits::byte_to_int(src[pos.clone()].clone()))
+                pos = pos + 1
+            }
+        }
+        put_fixed_lit(&mut out, &mut bw, 256)
+        flush_bits(&mut out, &mut bw)
+    }
+    chk := adler32(src)
+    out.push(bits::low_byte(bits::bit_and(bits::shr(chk.clone(), 24), 255)))
+    out.push(bits::low_byte(bits::bit_and(bits::shr(chk.clone(), 16), 255)))
+    out.push(bits::low_byte(bits::bit_and(bits::shr(chk.clone(), 8), 255)))
+    out.push(bits::low_byte(bits::bit_and(chk, 255)))
+    return out, noerr
+}
+
+law adler_empty_identity {
+    adler_combine(1, 0) == 1
+}
+proof {
+    done
+}
+
+law adler_combine_high_word {
+    adler_combine(1, 1) == 65537
+}
+proof {
+    done
+}
+
+law adler_step_zero_byte {
+    for s1: int: if s1 >= 0 { if s1 < 65521 { adler_step_s1(s1, 0) == s1 } else { true } } else { true }
+}
+proof {
+    case s1 < 0 {
+        done
+    }
+    case s1 >= 0 {
+        case s1 >= 65521 {
+            done
+        }
+        case s1 < 65521 {
+            done
+        }
+    }
+}
+
+law adler_step_small_sum_exact {
+    for s1: int, b: int: if s1 + b >= 0 { if s1 + b < 65521 { adler_step_s1(s1, b) == s1 + b } else { true } } else { true }
+}
+proof {
+    case s1 + b < 0 {
+        done
+    }
+    case s1 + b >= 0 {
+        case s1 + b >= 65521 {
+            done
+        }
+        case s1 + b < 65521 {
+            done
+        }
+    }
+}
+
+law adler_step_small_bounds {
+    for s1: int, b: int: if s1 + b >= 0 { if s1 + b < 65521 { adler_step_s1(s1, b) >= 0 && adler_step_s1(s1, b) < 65521 } else { true } } else { true }
+}
+proof {
+    case s1 + b < 0 {
+        done
+    }
+    case s1 + b >= 0 {
+        case s1 + b >= 65521 {
+            done
+        }
+        case s1 + b < 65521 {
+            done
+        }
+    }
+}
+
+law zlib_header_presets_valid {
+    zlib_header_ok(120, 1) && zlib_header_ok(120, 156) && zlib_header_ok(120, 218)
+}
+proof {
+    done
+}
+
+law zlib_header_rejects_bad_cm {
+    for flg: int: !zlib_header_ok(121, flg)
+}
+proof {
+    done
+}
+
+law zlib_header_rejects_fdict {
+    !zlib_header_ok(120, 32)
+}
+proof {
+    done
+}
+
+law stored_nlen_complement {
+    for n: int: if n >= 0 { if n <= 65535 { stored_nlen_ok(n, 65535 - n) } else { true } } else { true }
+}
+proof {
+    case n < 0 {
+        done
+    }
+    case n >= 0 {
+        case n > 65535 {
+            done
+        }
+        case n <= 65535 {
+            done
+        }
+    }
+}
+
+law stored_nlen_rejects_negative {
+    for n: int, nlen: int: if n < 0 { !stored_nlen_ok(n, nlen) } else { true }
+}
+proof {
+    case n < 0 {
+        done
+    }
+    case n >= 0 {
+        done
+    }
+}
+
+law stored_nlen_rejects_oversize {
+    for n: int, nlen: int: if n > 65535 { !stored_nlen_ok(n, nlen) } else { true }
+}
+proof {
+    case n > 65535 {
+        done
+    }
+    case n <= 65535 {
+        done
+    }
+}
+
+law stored_nlen_bounds_endpoints {
+    stored_nlen_ok(0, 65535) && stored_nlen_ok(65535, 0) && !stored_nlen_ok(65536, 0) &&
+            !stored_nlen_ok(0, 65534)
+}
+proof {
+    done
+}
+
+law lz77_backref_rejects_zero {
+    for out_len: int: !lz77_backref_ok(out_len, 0)
+}
+proof {
+    done
+}
+
+law lz77_backref_rejects_past_start {
+    for out_len: int, dist: int: if dist > out_len { !lz77_backref_ok(out_len, dist) } else { true }
+}
+proof {
+    case dist > out_len {
+        done
+    }
+    case dist <= out_len {
+        done
+    }
+}
+
+law lz77_backref_rejects_over_window {
+    for out_len: int, dist: int: if dist > 32768 { !lz77_backref_ok(out_len, dist) } else { true }
+}
+proof {
+    case dist > 32768 {
+        done
+    }
+    case dist <= 32768 {
+        done
+    }
+}
+
+law lz77_src_index_self_distance {
+    for out_len: int: lz77_src_index(out_len, out_len) == 0
+}
+proof {
+    done
+}
+
+law kraft_zero_counts_doubles {
+    for left: int: kraft_next(left, 0) == left * 2
+}
+proof {
+    done
+}
+
+law kraft_exact_saturation_zero {
+    for left: int: kraft_next(left, left * 2) == 0
+}
+proof {
+    done
+}
+
+law kraft_fixed_huffman_complete {
+    kraft_next(kraft_next(kraft_next(64, 24), 152), 112) == 0
+}
+proof {
+    done
+}

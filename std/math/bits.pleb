@@ -1,0 +1,272 @@
+# Bitwise operations, fixed-width masking, rotations, and bit counting.
+
+import host/bits
+
+# Converts a byte to an integer in 0..255.
+func byte_to_int(b: byte) int { return bits::byte_to_int(b) }
+
+# Extracts the low 8 bits of v as a byte.
+func low_byte(v: int) byte { return bits::low_byte(v) }
+
+# Bitwise AND of two integers (64-bit machine word).
+func bit_and(a: int, b: int) int { return bits::bit_and(a, b) }
+
+# Bitwise OR of two integers (64-bit machine word).
+func bit_or(a: int, b: int) int { return bits::bit_or(a, b) }
+
+# Bitwise XOR of two integers (64-bit machine word).
+func bit_xor(a: int, b: int) int { return bits::bit_xor(a, b) }
+
+# Logical left shift of a by shift bits.
+func shl(a: int, shift: int) int { return bits::shl(a, shift) }
+
+# Logical right shift of a by shift bits.
+func shr(a: int, shift: int) int { return bits::shr(a, shift) }
+
+# Masks v to an unsigned 8-bit integer (0..255).
+func mask8(v: int) int { return bits::bit_and(v, 255) }
+
+# Masks v to an unsigned 16-bit integer (0..65535).
+func mask16(v: int) int { return bits::bit_and(v, 65535) }
+
+# Masks v to an unsigned 32-bit integer (0..4294967295).
+func mask32(v: int) int { return bits::bit_and(v, 4294967295) }
+
+# Bitwise NOT of an unsigned 32-bit value.
+func not32(v: int) int { return bits::bit_xor(bits::bit_and(v, 4294967295), 4294967295) }
+
+# Pure helper: reduces a 32-bit rotation count into 0..31.
+func rot32_norm(k: int) int {
+    r := k % 32
+    if r < 0 { return r + 32 }
+    return r
+}
+
+# Pure helper: reduces a 64-bit rotation count into 0..63.
+func rot64_norm(k: int) int {
+    r := k % 64
+    if r < 0 { return r + 64 }
+    return r
+}
+
+# Pure helper: wraps an integer into unsigned 8-bit arithmetic mod 256.
+func wrap8(v: int) int {
+    r := v % 256
+    if r < 0 { return r + 256 }
+    return r
+}
+
+# Pure helper: wraps an integer into unsigned 16-bit arithmetic mod 65536.
+func wrap16(v: int) int {
+    r := v % 65536
+    if r < 0 { return r + 65536 }
+    return r
+}
+
+# Pure helper: wraps an integer into unsigned 32-bit arithmetic mod 2^32.
+func wrap32(v: int) int {
+    r := v % 4294967296
+    if r < 0 { return r + 4294967296 }
+    return r
+}
+
+# Pure helper: 2-byte big-endian pack/unpack.
+func pack_u16_be(b0: int, b1: int) int { return b0 * 256 + b1 }
+func u16_hi(v: int) int { return v / 256 }
+func u16_lo(v: int) int { return v % 256 }
+
+# Pure helper: 1-byte swap identity for 16-bit values.
+func swap16_val(v: int) int {
+    return (v.clone() % 256) * 256 + (v / 256) % 256
+}
+
+# Rotates unsigned 32-bit value x left by k bits.
+func rotl32(x: int, k: int) int {
+    v := bits::bit_and(x, 4294967295)
+    s := rot32_norm(k)
+    if s == 0 { return v }
+    lo := bits::bit_and(bits::shl(v.clone(), s.clone()), 4294967295)
+    hi := bits::shr(v, 32 - s)
+    return bits::bit_or(lo, hi)
+}
+
+# Rotates unsigned 32-bit value x right by k bits.
+func rotr32(x: int, k: int) int {
+    v := bits::bit_and(x, 4294967295)
+    s := rot32_norm(k)
+    if s == 0 { return v }
+    lo := bits::shr(v.clone(), s.clone())
+    hi := bits::bit_and(bits::shl(v, 32 - s), 4294967295)
+    return bits::bit_or(lo, hi)
+}
+
+# Rotates 64-bit word x left by k bits (raw 64-bit bit pattern).
+func rotl64(x: int, k: int) int {
+    s := rot64_norm(k)
+    if s == 0 { return x }
+    return bits::bit_or(bits::shl(x.clone(), s.clone()), bits::shr(x, 64 - s))
+}
+
+# Rotates 64-bit word x right by k bits (raw 64-bit bit pattern).
+func rotr64(x: int, k: int) int {
+    s := rot64_norm(k)
+    if s == 0 { return x }
+    return bits::bit_or(bits::shr(x.clone(), s.clone()), bits::shl(x, 64 - s))
+}
+
+# Returns the number of 1 bits in the low 32 bits of x.
+func ones_count32(x: int) int {
+    v     := bits::bit_and(x, 4294967295)
+    count := 0
+    for i := 0; i < 32; i = i + 1 {
+        count = count + bits::bit_and(bits::shr(v.clone(), i.clone()), 1)
+    }
+    return count
+}
+
+# Returns the number of leading zero bits in the low 32 bits of x (0..32).
+func leading_zeros32(x: int) int {
+    v := bits::bit_and(x, 4294967295)
+    if v == 0 { return 32 }
+    n := 0
+    for i := 31; i >= 0; i = i - 1 {
+        if bits::bit_and(bits::shr(v.clone(), i.clone()), 1) != 0 { return n }
+        n = n + 1
+    }
+    return 32
+}
+
+# Returns the number of trailing zero bits in the low 32 bits of x (0..32).
+func trailing_zeros32(x: int) int {
+    v := bits::bit_and(x, 4294967295)
+    if v == 0 { return 32 }
+    n := 0
+    for i := 0; i < 32; i = i + 1 {
+        if bits::bit_and(bits::shr(v.clone(), i.clone()), 1) != 0 { return n }
+        n = n + 1
+    }
+    return 32
+}
+
+# Returns the minimum number of bits needed to represent non-negative 32-bit x.
+func len32(x: int) int {
+    return 32 - leading_zeros32(x)
+}
+
+# Reverses the byte order of an unsigned 32-bit value.
+func reverse_bytes32(x: int) int {
+    b0 := bits::bit_and(x.clone(), 255)
+    b1 := bits::bit_and(bits::shr(x.clone(), 8), 255)
+    b2 := bits::bit_and(bits::shr(x.clone(), 16), 255)
+    b3 := bits::bit_and(bits::shr(x, 24), 255)
+    return bits::bit_or(bits::bit_or(bits::shl(b0, 24), bits::shl(b1, 16)),
+            bits::bit_or(bits::shl(b2, 8), b3))
+}
+
+# Reverses the byte order of a 64-bit word.
+func reverse_bytes64(x: int) int {
+    lo := reverse_bytes32(bits::bit_and(x.clone(), 4294967295))
+    hi := reverse_bytes32(bits::bit_and(bits::shr(x, 32), 4294967295))
+    return bits::bit_or(bits::shl(lo, 32), hi)
+}
+
+law rot32_norm_bounds {
+    rot32_norm(0) == 0 && rot32_norm(1) == 1 && rot32_norm(31) == 31 &&
+            rot32_norm(32) == 0 && rot32_norm(-1) == 31 && rot32_norm(-32) == 0
+}
+proof {
+    done
+}
+
+law rot32_norm_nonneg_case {
+    for k: int: if k % 32 >= 0 { rot32_norm(k) == k % 32 } else { rot32_norm(k) == k % 32 + 32 }
+}
+proof {
+    case k % 32 < 0 {
+        done
+    }
+    case k % 32 >= 0 {
+        done
+    }
+}
+
+law rot64_norm_cases {
+    for k: int: if k % 64 >= 0 { rot64_norm(k) == k % 64 } else { rot64_norm(k) == k % 64 + 64 }
+}
+proof {
+    case k % 64 < 0 {
+        done
+    }
+    case k % 64 >= 0 {
+        done
+    }
+}
+
+law wrap8_cases {
+    for v: int: if v % 256 >= 0 { wrap8(v) == v % 256 } else { wrap8(v) == v % 256 + 256 }
+}
+proof {
+    case v % 256 < 0 {
+        done
+    }
+    case v % 256 >= 0 {
+        done
+    }
+}
+
+law wrap8_boundary_samples {
+    wrap8(0) == 0 && wrap8(255) == 255 && wrap8(256) == 0 && wrap8(-1) == 255
+}
+proof {
+    done
+}
+
+law wrap16_cases {
+    for v: int: if v % 65536 >= 0 { wrap16(v) == v % 65536 } else { wrap16(v) == v % 65536 + 65536 }
+}
+proof {
+    case v % 65536 < 0 {
+        done
+    }
+    case v % 65536 >= 0 {
+        done
+    }
+}
+
+law wrap32_cases {
+    for v: int: if v % 4294967296 >= 0 { wrap32(v) == v % 4294967296 } else {
+        wrap32(v) ==
+                v % 4294967296 + 4294967296
+    }
+}
+proof {
+    case v % 4294967296 < 0 {
+        done
+    }
+    case v % 4294967296 >= 0 {
+        done
+    }
+}
+
+law pack_u16_be_samples {
+    u16_hi(pack_u16_be(0, 0)) == 0 && u16_lo(pack_u16_be(0, 0)) == 0 &&
+            u16_hi(pack_u16_be(18, 52)) == 18 && u16_lo(pack_u16_be(18, 52)) == 52 &&
+            u16_hi(pack_u16_be(255, 255)) == 255 && u16_lo(pack_u16_be(255, 255)) == 255
+}
+proof {
+    done
+}
+
+law swap16_samples {
+    swap16_val(swap16_val(4660)) == 4660 && swap16_val(256) == 1 && swap16_val(1) == 256
+}
+proof {
+    done
+}
+
+law rot32_norm_zero_and_period {
+    rot32_norm(0) == 0 && rot32_norm(32) == 0 && rot32_norm(-1) == 31
+}
+proof {
+    done
+}

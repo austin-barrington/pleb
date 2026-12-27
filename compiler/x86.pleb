@@ -1,0 +1,338 @@
+# x86-64 instruction encoding for the per-function backend.
+#
+# Registers are numbered as in the ISA: rax 0, rcx 1, rdx 2, rbx 3, rsp 4,
+# rbp 5, rsi 6, rdi 7, r8..r15 8..15. Memory operands always use a 32-bit
+# displacement. Instructions that refer to a label are appended through
+# `branch`, `call` or `lea_label`, which record an x86-rel32 fixup for
+# machine::link. An Asm value collects named blocks; `label` starts a new
+# block, so every jump target is a block name.
+
+type Block = (str, list<byte>, list<(str, int, str)>)
+
+# Finished blocks, the current block's name, bytes and fixups.
+type Asm = (list<Block>, str, list<byte>, list<(str, int, str)>)
+
+const rax = 0
+const rcx = 1
+const rdx = 2
+const rbx = 3
+const rsp = 4
+const rbp = 5
+const rsi = 6
+const rdi = 7
+const r8  = 8
+const r9  = 9
+const r10 = 10
+const r11 = 11
+const r12 = 12
+const r13 = 13
+const r14 = 14
+const r15 = 15
+
+# Condition codes for jcc and setcc.
+const cc_o  = 0
+const cc_b  = 2
+const cc_ae = 3
+const cc_e  = 4
+const cc_ne = 5
+const cc_be = 6
+const cc_a  = 7
+const cc_s  = 8
+const cc_p  = 10
+const cc_np = 11
+const cc_l  = 12
+const cc_ge = 13
+const cc_le = 14
+const cc_g  = 15
+
+func start(name: str) Asm {
+    blocks: list<Block>
+    code: list<byte>
+    fixups: list<(str, int, str)>
+    return (blocks, name, code, fixups)
+}
+
+# Close the current block and start a new one with the given name.
+func label(asm: &mut Asm, name: str) {
+    asm.0.push((asm.1.clone(), asm.2.clone(), asm.3.clone()))
+    asm.1 = name
+    asm.2 = empty_code()
+    asm.3 = empty_fixups()
+}
+
+func finish(asm: &mut Asm) list<Block> {
+    asm.0.push((asm.1.clone(), asm.2.clone(), asm.3.clone()))
+    asm.2 = empty_code()
+    asm.3 = empty_fixups()
+    return asm.0.clone()
+}
+
+func append(asm: &mut Asm, bytes: list<byte>) {
+    for octet in bytes { asm.2.push(octet) }
+}
+
+# Append an instruction whose last four bytes are a rel32 to `target`.
+func append_rel(asm: &mut Asm, bytes: list<byte>, target: str) {
+    offset := asm.2.len() + bytes.len() - 4
+    for octet in bytes { asm.2.push(octet) }
+    asm.3.push(("x86-rel32", offset, target))
+}
+
+func octet(value: int) byte {
+    low := value % 256
+    if low < 0 { low = low + 256 }
+    converted := low.to_byte()
+    if converted.is_some { return converted.value }
+    return 0x00
+}
+
+# Little-endian two's complement bytes of a signed value.
+func le(value: int, width: int) list<byte> {
+    bytes: list<byte>
+    remaining := value
+    for index := 0; index < width; index = index + 1 {
+        low := remaining % 256
+        if low < 0 { low = low + 256 }
+        bytes.push(octet(low.clone()))
+        remaining = (remaining - low) / 256
+    }
+    return bytes
+}
+
+func rex(wide: bool, reg: int, base: int) byte {
+    value := 0x40
+    if wide { value = value + 8 }
+    if reg >= 8 { value = value + 4 }
+    if base >= 8 { value = value + 1 }
+    return octet(value)
+}
+
+# ModRM with mod 10 and a 32-bit displacement from `base`.
+func memory(reg: int, base: int, disp: int) list<byte> {
+    bytes: list<byte> = [octet(0x80 + (reg % 8) * 8 + base % 8)]
+    if base % 8 == 4 { bytes.push(0x24) }
+    return bytes + le(disp, 4)
+}
+
+func direct(reg: int, rm: int) byte {
+    return octet(0xc0 + (reg % 8) * 8 + rm % 8)
+}
+
+# mov reg, [base + disp]
+func load(asm: &mut Asm, reg: int, base: int, disp: int) {
+    append(asm, [rex(true, reg.clone(), base.clone()), 0x8b] + memory(reg, base, disp))
+}
+
+# mov [base + disp], reg
+func store(asm: &mut Asm, base: int, disp: int, reg: int) {
+    append(asm, [rex(true, reg.clone(), base.clone()), 0x89] + memory(reg, base, disp))
+}
+
+# movzx reg, byte [base + disp]
+func load_byte(asm: &mut Asm, reg: int, base: int, disp: int) {
+    append(asm, [rex(true, reg.clone(), base.clone()), 0x0f, 0xb6] + memory(reg, base, disp))
+}
+
+# mov byte [base + disp], reg8. The REX prefix selects sil/dil, not ah/dh.
+func store_byte(asm: &mut Asm, base: int, disp: int, reg: int) {
+    append(asm, [rex(false, reg.clone(), base.clone()), 0x88] + memory(reg, base, disp))
+}
+
+# lea reg, [base + disp]
+func lea(asm: &mut Asm, reg: int, base: int, disp: int) {
+    append(asm, [rex(true, reg.clone(), base.clone()), 0x8d] + memory(reg, base, disp))
+}
+
+# lea reg, [rip + label]
+func lea_label(asm: &mut Asm, reg: int, target: str) {
+    append_rel(asm, [rex(true, reg.clone(), 0), 0x8d, octet(0x05 + (reg % 8) * 8), 0x00, 0x00, 0x00, 0x00], target)
+}
+
+# mov dst, src
+func move(asm: &mut Asm, dst: int, src: int) {
+    append(asm, [rex(true, src.clone(), dst.clone()), 0x89, direct(src, dst)])
+}
+
+# Two-register ALU form `op dst, src` for add 0x01, or 0x09, and 0x21,
+# sub 0x29, xor 0x31 and cmp 0x39.
+func alu(asm: &mut Asm, opcode: int, dst: int, src: int) {
+    append(asm, [rex(true, src.clone(), dst.clone()), octet(opcode), direct(src, dst)])
+}
+
+func add(asm: &mut Asm, dst: int, src: int) { alu(asm, 0x01, dst, src) }
+func bit_or(asm: &mut Asm, dst: int, src: int) { alu(asm, 0x09, dst, src) }
+func bit_and(asm: &mut Asm, dst: int, src: int) { alu(asm, 0x21, dst, src) }
+func sub(asm: &mut Asm, dst: int, src: int) { alu(asm, 0x29, dst, src) }
+func cmp(asm: &mut Asm, dst: int, src: int) { alu(asm, 0x39, dst, src) }
+func test(asm: &mut Asm, dst: int, src: int) { alu(asm, 0x85, dst, src) }
+func xor(asm: &mut Asm, dst: int, src: int) { alu(asm, 0x31, dst, src) }
+
+# imul dst, src
+func imul(asm: &mut Asm, dst: int, src: int) {
+    append(asm, [rex(true, dst.clone(), src.clone()), 0x0f, 0xaf, direct(dst, src)])
+}
+
+# Group 3 on a register: not 2, neg 3, mul 4, div 6, idiv 7.
+func group3(asm: &mut Asm, extension: int, reg: int) {
+    append(asm, [rex(true, 0, reg.clone()), 0xf7, direct(extension, reg)])
+}
+
+# Group 1 with a signed 32-bit immediate: add 0, or 1, and 4, sub 5, cmp 7.
+func immediate_op(asm: &mut Asm, extension: int, reg: int, value: int) {
+    append(asm, [rex(true, 0, reg.clone()), 0x81, direct(extension, reg)] + le(value, 4))
+}
+
+func add_imm(asm: &mut Asm, reg: int, value: int) { immediate_op(asm, 0, reg, value) }
+func sub_imm(asm: &mut Asm, reg: int, value: int) { immediate_op(asm, 5, reg, value) }
+func and_imm(asm: &mut Asm, reg: int, value: int) { immediate_op(asm, 4, reg, value) }
+func cmp_imm(asm: &mut Asm, reg: int, value: int) { immediate_op(asm, 7, reg, value) }
+
+# mov reg, value using the shortest exact form.
+func set(asm: &mut Asm, reg: int, value: int) {
+    if value >= 0 && value <= 2147483647 {
+        prefix: list<byte>
+        if reg >= 8 { prefix.push(0x41) }
+        append(asm, prefix + [octet(0xb8 + reg % 8)] + le(value, 4))
+    } else if value < 0 && value >= -2147483648 {
+        append(asm, [rex(true, 0, reg.clone()), 0xc7, direct(0, reg)] + le(value, 4))
+    } else {
+        append(asm, [rex(true, 0, reg.clone()), octet(0xb8 + reg % 8)] + le(value, 8))
+    }
+}
+
+# setcc on rax's low byte, then zero-extend into rax.
+func set_flag(asm: &mut Asm, condition: int) {
+    append(asm, [0x0f, octet(0x90 + condition), 0xc0, 0x48, 0x0f, 0xb6, 0xc0])
+}
+
+func cqo(asm: &mut Asm) { append(asm, [0x48, 0x99]) }
+func syscall(asm: &mut Asm) { append(asm, [0x0f, 0x05]) }
+func ret(asm: &mut Asm) { append(asm, [0xc3]) }
+
+# rep movsb copies rcx bytes from [rsi] to [rdi].
+func copy_bytes(asm: &mut Asm) { append(asm, [0xf3, 0xa4]) }
+
+func push(asm: &mut Asm, reg: int) {
+    if reg >= 8 { append(asm, [0x41, octet(0x50 + reg % 8)]) } else { append(asm, [octet(0x50 + reg)]) }
+}
+
+func pop(asm: &mut Asm, reg: int) {
+    if reg >= 8 { append(asm, [0x41, octet(0x58 + reg % 8)]) } else { append(asm, [octet(0x58 + reg)]) }
+}
+
+func jump(asm: &mut Asm, target: str) { append_rel(asm, [0xe9, 0x00, 0x00, 0x00, 0x00], target) }
+func call(asm: &mut Asm, target: str) { append_rel(asm, [0xe8, 0x00, 0x00, 0x00, 0x00], target) }
+
+# call qword ptr [rip + target]
+func call_rip(asm: &mut Asm, target: str) {
+    append_rel(asm, [0xff, 0x15, 0x00, 0x00, 0x00, 0x00], target)
+}
+
+# mov reg, qword ptr [rip + target]
+func load_rip(asm: &mut Asm, reg: int, target: str) {
+    append_rel(asm, [rex(true, reg.clone(), 0), 0x8b, octet(0x05 + (reg % 8) * 8), 0x00, 0x00, 0x00, 0x00], target)
+}
+
+# mov qword ptr [rip + target], reg
+func store_rip(asm: &mut Asm, target: str, reg: int) {
+    append_rel(asm, [rex(true, reg.clone(), 0), 0x89, octet(0x05 + (reg % 8) * 8), 0x00, 0x00, 0x00, 0x00], target)
+}
+
+# call reg (indirect near call).
+func call_reg(asm: &mut Asm, reg: int) {
+    if reg >= 8 { append(asm, [0x41, 0xff, direct(2, reg)]) } else { append(asm, [0xff, direct(2, reg)]) }
+}
+
+# Scalar double-precision SSE2 helpers (xmm0..xmm7).
+func movq_to_xmm(asm: &mut Asm, xmm: int, gpr: int) {
+    append(asm, [0x66, rex(true, xmm.clone(), gpr.clone()), 0x0f, 0x6e, direct(xmm, gpr)])
+}
+
+func movq_from_xmm(asm: &mut Asm, gpr: int, xmm: int) {
+    append(asm, [0x66, rex(true, xmm.clone(), gpr.clone()), 0x0f, 0x7e, direct(xmm, gpr)])
+}
+
+func sse_sd(asm: &mut Asm, opcode: int, dst: int, src: int) {
+    append(asm, [0xf2, 0x0f, octet(opcode), direct(dst, src)])
+}
+
+func addsd(asm: &mut Asm, dst: int, src: int) { sse_sd(asm, 0x58, dst, src) }
+func subsd(asm: &mut Asm, dst: int, src: int) { sse_sd(asm, 0x5c, dst, src) }
+func mulsd(asm: &mut Asm, dst: int, src: int) { sse_sd(asm, 0x59, dst, src) }
+func divsd(asm: &mut Asm, dst: int, src: int) { sse_sd(asm, 0x5e, dst, src) }
+
+func ucomisd(asm: &mut Asm, lhs: int, rhs: int) {
+    append(asm, [0x66, 0x0f, 0x2e, direct(lhs, rhs)])
+}
+
+# movsd xmm, [base + disp] (xmm0..xmm7, base rbp/rsp/rax..rdi).
+func load_sd(asm: &mut Asm, xmm: int, base: int, disp: int) {
+    append(asm, [0xf2, 0x0f, 0x10] + memory(xmm, base, disp))
+}
+
+# movsd [base + disp], xmm (xmm0..xmm7, base rbp/rsp/rax..rdi).
+func store_sd(asm: &mut Asm, base: int, disp: int, xmm: int) {
+    append(asm, [0xf2, 0x0f, 0x11] + memory(xmm, base, disp))
+}
+
+# movsd xmm_dst, xmm_src (xmm0..xmm7).
+func movsd_reg(asm: &mut Asm, dst: int, src: int) {
+    append(asm, [0xf2, 0x0f, 0x10, direct(dst, src)])
+}
+
+func branch(asm: &mut Asm, condition: int, target: str) {
+    append_rel(asm, [0x0f, octet(0x80 + condition), 0x00, 0x00, 0x00, 0x00], target)
+}
+
+func empty_code() list<byte> {
+    code: list<byte>
+    return code
+}
+
+func empty_fixups() list<(str, int, str)> {
+    fixups: list<(str, int, str)>
+    return fixups
+}
+
+# bsr dst, src: index of the highest set bit.
+func bsr(asm: &mut Asm, dst: int, src: int) {
+    append(asm, [rex(true, dst.clone(), src.clone()), 0x0f, 0xbd, direct(dst, src)])
+}
+
+# shl reg, cl
+func shift_left(asm: &mut Asm, reg: int) {
+    append(asm, [rex(true, 0, reg.clone()), 0xd3, direct(4, reg)])
+}
+
+# shr reg, cl (logical)
+func shift_right(asm: &mut Asm, reg: int) {
+    append(asm, [rex(true, 0, reg.clone()), 0xd3, direct(5, reg)])
+}
+
+# rep stosq stores rax into rcx words at [rdi].
+func fill_words(asm: &mut Asm) { append(asm, [0xf3, 0x48, 0xab]) }
+
+# repe cmpsb compares rcx bytes at [rsi] and [rdi].
+func compare_bytes(asm: &mut Asm) { append(asm, [0xf3, 0xa6]) }
+
+# shl reg, count
+func shift_left_imm(asm: &mut Asm, reg: int, count: int) {
+    append(asm, [rex(true, 0, reg.clone()), 0xc1, direct(4, reg), octet(count)])
+}
+
+# shr reg, count (logical)
+func shift_right_imm(asm: &mut Asm, reg: int, count: int) {
+    append(asm, [rex(true, 0, reg.clone()), 0xc1, direct(5, reg), octet(count)])
+}
+
+# xchg reg, [base + disp] (implicit hardware LOCK on memory operand).
+func xchg_mem(asm: &mut Asm, reg: int, base: int, disp: int) {
+    append(asm, [rex(true, reg.clone(), base.clone()), 0x87] + memory(reg, base, disp))
+}
+
+# lock xadd [base + disp], reg (adds reg to memory, returns previous value in reg).
+func lock_xadd(asm: &mut Asm, base: int, disp: int, reg: int) {
+    append(asm, [0xf0, rex(true, reg.clone(), base.clone()), 0x0f, 0xc1] + memory(reg, base, disp))
+}
+
+func pause(asm: &mut Asm) { append(asm, [0xf3, 0x90]) }

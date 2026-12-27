@@ -1,0 +1,211 @@
+import std/str
+
+import host/json
+
+struct JsonToken {
+    kind:  int,
+    value: json,
+}
+
+struct JsonFrame {
+    kind:     int,
+    state:    int,
+    elements: list<json>,
+    entries:  map<str, json>,
+    key:      str,
+}
+
+choice JsonWork {
+    value(json),
+    text (str),
+}
+
+struct JsonPieces {
+    prefix: str,
+    work:   list<JsonWork>,
+}
+
+# Token kinds are scalar, [, ], {, }, :, and comma, numbered from zero.
+# Frame states distinguish the separators from the keys and values they precede.
+func push_value(frame: JsonFrame, value: json) (JsonFrame, err) {
+    if frame.kind == 1 {
+        if frame.state == 1 {
+            return frame, error("expected ',' or ']'")
+        }
+        frame.elements.push(value)
+        frame.state = 1
+        return frame, noerr
+    }
+    if frame.state == 2 {
+        frame.entries.put(frame.key.clone(), value)
+        frame.state = 3
+        return frame, noerr
+    }
+    if frame.state == 0 || frame.state == 4 {
+        key: opt<str> = case value{
+                jnull => opt.none,
+                jbool(flag) => opt.none,
+                jnum(number) => opt.none,
+                jstr(text) => opt.some(text),
+                jarr(values) => opt.none,
+                jobj(entries) => opt.none,
+        }
+        if key.is_some {
+            frame.key = key.value
+            frame.state = 1
+            return frame, noerr
+        }
+        return frame, error("expected a string object key")
+    }
+    return frame, error("unexpected JSON value")
+}
+
+func punctuation(frame: JsonFrame, kind: int) (JsonFrame, err) {
+    if kind == 5 && frame.kind == 3 && frame.state == 1 {
+        frame.state = 2
+        return frame, noerr
+    }
+    if kind == 6 && frame.kind == 1 && frame.state == 1 {
+        frame.state = 2
+        return frame, noerr
+    }
+    if kind == 6 && frame.kind == 3 && frame.state == 3 {
+        frame.state = 4
+        return frame, noerr
+    }
+    return frame, error("unexpected JSON punctuation")
+}
+
+func finish(frame: JsonFrame, kind: int) (json, err) {
+    if kind == 2 && frame.kind == 1 && frame.state != 2 {
+        return json.jarr(frame.elements), noerr
+    }
+    if kind == 4 && frame.kind == 3 && (frame.state == 0 || frame.state == 3) {
+        return json.jobj(frame.entries), noerr
+    }
+    return json.jnull, error("unexpected closing JSON delimiter")
+}
+
+func parse(text: str) (json, err) {
+    tokens, problem := json::tokens(text)
+    if problem != noerr { return json.jnull, problem }
+    stack: list<JsonFrame>
+    result   := json.jnull
+    complete := false
+    for token in tokens {
+        if complete && stack.len() == 0 {
+            return json.jnull, error("unexpected trailing JSON text")
+        }
+        if token.kind == 1 || token.kind == 3 {
+            if stack.len() >= 256 { return json.jnull, error("JSON nesting limit exceeded") }
+            stack.push(JsonFrame{
+                    kind: token.kind,
+                    state: 0,
+                    elements: [],
+                    entries: map<str, json>{},
+                    key: "",
+                    })
+            continue
+        }
+        value := token.value
+        if token.kind == 2 || token.kind == 4 {
+            current := stack.pop()
+            if current.is_some {
+                closed, close_error := finish(current.value, token.kind.clone())
+                if close_error != noerr { return json.jnull, close_error }
+                value = closed
+            } else {
+                return json.jnull, error("unexpected closing JSON delimiter")
+            }
+        }
+        if token.kind == 5 || token.kind == 6 {
+            current := stack.pop()
+            if current.is_some {
+                updated, punctuation_error := punctuation(current.value, token.kind)
+                if punctuation_error != noerr { return json.jnull, punctuation_error }
+                stack.push(updated)
+            } else {
+                return json.jnull, error("unexpected JSON punctuation")
+            }
+            continue
+        }
+        current := stack.pop()
+        if current.is_some {
+            updated, value_error := push_value(current.value, value)
+            if value_error != noerr { return json.jnull, value_error }
+            stack.push(updated)
+        } else {
+            result = value
+            complete = true
+        }
+    }
+    if !complete || stack.len() != 0 {
+        return json.jnull, error("incomplete JSON document")
+    }
+    return result, noerr
+}
+
+func array_pieces(values: list<json>) (JsonPieces, err) {
+    work: list<JsonWork>
+    for value, index in values {
+        if index != 0 { work.push(JsonWork.text(",")) }
+        work.push(JsonWork.value(value))
+    }
+    work.push(JsonWork.text("]"))
+    return JsonPieces{prefix: "[", work: work}, noerr
+}
+
+func object_pieces(entries: map<str, json>) (JsonPieces, err) {
+    work: list<JsonWork>
+    for key, value in entries {
+        if work.len() != 0 { work.push(JsonWork.text(",")) }
+        label, encode_error := json::scalar_text(json.jstr(key))
+        if encode_error != noerr { return JsonPieces{prefix: "", work: []}, encode_error }
+        work.push(JsonWork.text(label))
+        work.push(JsonWork.text(":"))
+        work.push(JsonWork.value(value))
+    }
+    work.push(JsonWork.text("}"))
+    return JsonPieces{prefix: "{", work: work}, noerr
+}
+
+func scalar_pieces(value: json) (JsonPieces, err) {
+    text, encode_error := json::scalar_text(value)
+    return JsonPieces{prefix: text, work: []}, encode_error
+}
+
+func value_pieces(value: json) (JsonPieces, err) {
+    return case value{
+            jnull => scalar_pieces(json.jnull),
+            jbool(flag) => scalar_pieces(json.jbool(flag)),
+            jnum(number) => scalar_pieces(json.jnum(number)),
+            jstr(text) => scalar_pieces(json.jstr(text)),
+            jarr(values) => array_pieces(values),
+            jobj(entries) => object_pieces(entries),
+    }
+}
+
+func expand(work: JsonWork) (JsonPieces, err) {
+    return case work{
+            value(value) => value_pieces(value),
+            text(text) => (JsonPieces{prefix: text, work: []}, noerr),
+    }
+}
+
+func stringify(value: json) (str, err) {
+    stack := [JsonWork.value(value)]
+    chunks: list<str>
+    for stack.len() != 0 {
+        next := stack.pop()
+        if next.is_some {
+            parts, problem := expand(next.value)
+            if problem != noerr { return "", problem }
+            chunks.push(parts.prefix)
+            parts.work.reverse()
+            for work in parts.work {
+                stack.push(work)
+            }
+        }
+    }
+    return str::join("", chunks), noerr
+}

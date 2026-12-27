@@ -1,0 +1,2278 @@
+# Linux OS backend for the per-function runtime (x86-64 and AArch64).
+# Concatenated directly after compiler/runtime/core_common.pleb by embed.py
+# (shares `import raw` and core constants/helpers from core_common.pleb).
+#
+# OS Boundary Contract (implemented identically by os_windows.pleb / os_macos.pleb in Phase 3):
+#   Errors:       errno_text, os_error
+#   Files/Dirs:   read_file, write_file, append_file, create_bytes, create_executable,
+#                 remove, rename, exists, canonical_file, create_dir, remove_dir,
+#                 kind, list_dir, input
+#   Process/Env:  current_dir, exit, run, output, args, paths, executable_hash
+#   Time/Entropy: now, now_ns, sleep, hash_seed
+#   Sync/Threads: futex_wait, futex_wake_all, os_alloc_stack, os_free_stack
+
+const futex_wait_private = 128
+const futex_wake_private = 129
+
+func errno_text(code: int) str {
+    if code == 1 { return "Operation not permitted" }
+    if code == 2 { return "No such file or directory" }
+    if code == 5 { return "Input/output error" }
+    if code == 9 { return "Bad file descriptor" }
+    if code == 11 { return "Resource temporarily unavailable" }
+    if code == 12 { return "Cannot allocate memory" }
+    if code == 13 { return "Permission denied" }
+    if code == 17 { return "File exists" }
+    if code == 20 { return "Not a directory" }
+    if code == 21 { return "Is a directory" }
+    if code == 22 { return "Invalid argument" }
+    if code == 23 { return "Too many open files in system" }
+    if code == 24 { return "Too many open files" }
+    if code == 26 { return "Text file busy" }
+    if code == 27 { return "File too large" }
+    if code == 28 { return "No space left on device" }
+    if code == 30 { return "Read-only file system" }
+    if code == 32 { return "Broken pipe" }
+    if code == 36 { return "File name too long" }
+    if code == 40 { return "Too many levels of symbolic links" }
+    if code == 98 { return "Address already in use" }
+    if code == 99 { return "Cannot assign requested address" }
+    if code == 104 { return "Connection reset by peer" }
+    if code == 110 { return "Connection timed out" }
+    if code == 111 { return "Connection refused" }
+    if code == 122 { return "Disk quota exceeded" }
+    return ""
+}
+
+# The message object of a failed system call's negative result.
+func os_error(result: int) int {
+    code  := 0 - result
+    block := builder()
+    text  := errno_text(code.clone())
+    if text == "" {
+        add_text(block.clone(), "Unknown error ")
+        add_int(block.clone(), code.clone())
+    } else {
+        add_text(block.clone(), text)
+    }
+    add_text(block.clone(), " (os error ")
+    add_int(block.clone(), code)
+    add_text(block.clone(), ")")
+    return finish(block)
+}
+
+# Architecture-specific Linux syscall numbers and struct/flag constants.
+# raw::arch() is 0 on x86-64 and 1 on AArch64.
+func sys_read() int {
+    if raw::arch() == 1 { return 63 }
+    return 0
+}
+
+func sys_write() int {
+    if raw::arch() == 1 { return 64 }
+    return 1
+}
+
+func sys_close() int {
+    if raw::arch() == 1 { return 57 }
+    return 3
+}
+
+func sys_openat() int {
+    if raw::arch() == 1 { return 56 }
+    return 257
+}
+
+func sys_newfstatat() int {
+    if raw::arch() == 1 { return 79 }
+    return 262
+}
+
+func sys_fstat() int {
+    if raw::arch() == 1 { return 80 }
+    return 5
+}
+
+func sys_ppoll() int {
+    if raw::arch() == 1 { return 73 }
+    return 271
+}
+
+func sys_dup3() int {
+    if raw::arch() == 1 { return 24 }
+    return 292
+}
+
+func sys_clone() int {
+    if raw::arch() == 1 { return 220 }
+    return 56
+}
+
+func sys_execve() int {
+    if raw::arch() == 1 { return 221 }
+    return 59
+}
+
+func sys_wait4() int {
+    if raw::arch() == 1 { return 260 }
+    return 61
+}
+
+func sys_getcwd() int {
+    if raw::arch() == 1 { return 17 }
+    return 79
+}
+
+func sys_mkdirat() int {
+    if raw::arch() == 1 { return 34 }
+    return 258
+}
+
+func sys_unlinkat() int {
+    if raw::arch() == 1 { return 35 }
+    return 263
+}
+
+func sys_renameat2() int {
+    if raw::arch() == 1 { return 276 }
+    return 316
+}
+
+func sys_readlinkat() int {
+    if raw::arch() == 1 { return 78 }
+    return 267
+}
+
+func sys_fchmod() int {
+    if raw::arch() == 1 { return 52 }
+    return 91
+}
+
+func sys_getdents64() int {
+    if raw::arch() == 1 { return 61 }
+    return 217
+}
+
+func sys_exit_group() int {
+    if raw::arch() == 1 { return 94 }
+    return 231
+}
+
+func sys_pipe2() int {
+    if raw::arch() == 1 { return 59 }
+    return 293
+}
+
+func sys_clock_gettime() int {
+    if raw::arch() == 1 { return 113 }
+    return 228
+}
+
+func sys_nanosleep() int {
+    if raw::arch() == 1 { return 101 }
+    return 35
+}
+
+func sys_getrandom() int {
+    if raw::arch() == 1 { return 278 }
+    return 318
+}
+
+func sys_futex() int {
+    if raw::arch() == 1 { return 98 }
+    return 202
+}
+
+func sys_mmap() int {
+    if raw::arch() == 1 { return 222 }
+    return 9
+}
+
+func sys_munmap() int {
+    if raw::arch() == 1 { return 215 }
+    return 11
+}
+
+func sys_lseek() int {
+    if raw::arch() == 1 { return 62 }
+    return 8
+}
+
+func sys_getpid() int {
+    if raw::arch() == 1 { return 172 }
+    return 39
+}
+
+func sys_chdir() int {
+    if raw::arch() == 1 { return 49 }
+    return 80
+}
+
+func sys_socket() int {
+    if raw::arch() == 1 { return 198 }
+    return 41
+}
+
+func sys_connect() int {
+    if raw::arch() == 1 { return 203 }
+    return 42
+}
+
+func sys_sendto() int {
+    if raw::arch() == 1 { return 206 }
+    return 44
+}
+
+func sys_recvfrom() int {
+    if raw::arch() == 1 { return 207 }
+    return 45
+}
+
+func sys_shutdown() int {
+    if raw::arch() == 1 { return 210 }
+    return 48
+}
+
+func sys_bind() int {
+    if raw::arch() == 1 { return 200 }
+    return 49
+}
+
+func sys_listen() int {
+    if raw::arch() == 1 { return 201 }
+    return 50
+}
+
+func sys_getsockname() int {
+    if raw::arch() == 1 { return 204 }
+    return 51
+}
+
+func sys_setsockopt() int {
+    if raw::arch() == 1 { return 208 }
+    return 54
+}
+
+func sys_accept4() int {
+    if raw::arch() == 1 { return 242 }
+    return 288
+}
+
+func sys_fcntl() int {
+    if raw::arch() == 1 { return 25 }
+    return 72
+}
+
+func sys_epoll_create1() int {
+    if raw::arch() == 1 { return 20 }
+    return 291
+}
+
+func sys_epoll_ctl() int {
+    if raw::arch() == 1 { return 21 }
+    return 233
+}
+
+func sys_epoll_pwait() int {
+    if raw::arch() == 1 { return 22 }
+    return 281
+}
+
+func epoll_event_stride() int {
+    if raw::arch() == 1 { return 16 }
+    return 12
+}
+
+func epoll_event_data_off() int {
+    if raw::arch() == 1 { return 8 }
+    return 4
+}
+
+func stat_mode_offset() int {
+    if raw::arch() == 1 { return 16 }
+    return 24
+}
+
+func o_directory() int {
+    if raw::arch() == 1 { return 16384 }
+    return 65536
+}
+
+# A system call retried after EINTR.
+func call(number: int, a: int, b: int, c: int, d: int) int {
+    for {
+        result := raw::syscall(number.clone(), a.clone(), b.clone(), c.clone(), d.clone(), 0, 0)
+        if result != -4 { return result }
+    }
+}
+
+# A five-argument system call retried after EINTR.
+func call5(number: int, a: int, b: int, c: int, d: int, e: int) int {
+    for {
+        result := raw::syscall(number.clone(), a.clone(), b.clone(), c.clone(), d.clone(),
+                e.clone(), 0)
+        if result != -4 { return result }
+    }
+}
+
+# A six-argument system call retried after EINTR.
+func call6(number: int, a: int, b: int, c: int, d: int, e: int, f: int) int {
+    for {
+        result := raw::syscall(number.clone(), a.clone(), b.clone(), c.clone(), d.clone(),
+                e.clone(), f.clone())
+        if result != -4 { return result }
+    }
+}
+
+func dup_fd(old_fd: int, new_fd: int) {
+    if old_fd != new_fd { call(sys_dup3(), old_fd, new_fd, 0, 0) }
+}
+
+func read_file(path_tag: int, path: int) (int, int, int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_str, new_str(0), tag_err, message("file name contained an unexpected NUL byte") }
+    descriptor := call(sys_openat(), -100, name.clone(), 524288, 0)
+    free_cstr(name, path)
+    if descriptor < 0 { return tag_str, new_str(0), tag_err, os_error(descriptor) }
+    block := builder()
+    reserve(block.clone(), 65536)
+    for {
+        length   := raw::load(block.clone(), 8)
+        capacity := raw::load(block.clone(), 16)
+        if capacity - length < 4096 {
+            reserve(block.clone(), capacity.clone())
+            capacity = raw::load(block.clone(), 16)
+        }
+        count := call(sys_read(), descriptor.clone(), raw::load(block.clone(), 0) + length,
+                capacity - length, 0)
+        if count < 0 {
+            call(sys_close(), descriptor.clone(), 0, 0, 0)
+            raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+            raw::free(block, 24)
+            return tag_str, new_str(0), tag_err, os_error(count)
+        }
+        if count == 0 { break }
+        raw::store(block.clone(), 8, length + count)
+    }
+    call(sys_close(), descriptor, 0, 0, 0)
+    if !valid_utf8(raw::load(block.clone(), 0), raw::load(block.clone(), 8)) {
+        raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        return tag_str, new_str(0), tag_err, message("stream did not contain valid UTF-8")
+    }
+    return tag_str, finish(block), tag_err, 0
+}
+
+func read_bytes(path_tag: int, path: int) (int, int, int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_list, new_byte_list(0), tag_err, message("file name contained an unexpected NUL byte") }
+    descriptor := call(sys_openat(), -100, name.clone(), 524288, 0)
+    free_cstr(name, path)
+    if descriptor < 0 { return tag_list, new_byte_list(0), tag_err, os_error(descriptor) }
+    block := builder()
+    reserve(block.clone(), 65536)
+    for {
+        length   := raw::load(block.clone(), 8)
+        capacity := raw::load(block.clone(), 16)
+        if capacity - length < 4096 {
+            reserve(block.clone(), capacity.clone())
+            capacity = raw::load(block.clone(), 16)
+        }
+        count := call(sys_read(), descriptor.clone(), raw::load(block.clone(), 0) + length,
+                capacity - length, 0)
+        if count < 0 {
+            call(sys_close(), descriptor.clone(), 0, 0, 0)
+            raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+            raw::free(block, 24)
+            return tag_list, new_byte_list(0), tag_err, os_error(count)
+        }
+        if count == 0 { break }
+        raw::store(block.clone(), 8, length + count)
+    }
+    call(sys_close(), descriptor, 0, 0, 0)
+    length := raw::load(block.clone(), 8)
+    buffer := raw::load(block.clone(), 0)
+    cap    := raw::load(block.clone(), 16)
+    out    := byte_list_from_raw(buffer.clone(), length)
+    raw::free(buffer, cap)
+    raw::free(block, 24)
+    return tag_list, out, tag_err, 0
+}
+
+# The mode of an open descriptor, or a negative error.
+func descriptor_mode(descriptor: int) int {
+    status := raw::alloc(144)
+    result := call(sys_fstat(), descriptor, status.clone(), 0, 0)
+    mode   := load_u32(status.clone(), stat_mode_offset())
+    raw::free(status, 144)
+    if result < 0 { return result }
+    return mode
+}
+
+func canonical_file(path_tag: int, path: int) (int, int, int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_opt, 0, tag_err, message("file name contained an unexpected NUL byte") }
+    # O_PATH | O_CLOEXEC opens the file itself, following links.
+    descriptor := call(sys_openat(), -100, name.clone(), 2621440, 0)
+    free_cstr(name, path)
+    if descriptor == -2 || descriptor == -20 { return tag_opt, 0, tag_err, 0 }
+    if descriptor < 0 { return tag_opt, 0, tag_err, os_error(descriptor) }
+    mode := descriptor_mode(descriptor.clone())
+    if mode < 0 {
+        call(sys_close(), descriptor.clone(), 0, 0, 0)
+        return tag_opt, 0, tag_err, os_error(mode)
+    }
+    if mode / 4096 % 16 != 8 {
+        call(sys_close(), descriptor.clone(), 0, 0, 0)
+        return tag_opt, 0, tag_err, 0
+    }
+    block := builder()
+    add_text(block.clone(), "/proc/self/fd/")
+    add_int(block.clone(), descriptor.clone())
+    add_byte(block.clone(), 0)
+    link   := finish(block)
+    target := raw::alloc(4096)
+    length := call(sys_readlinkat(), -100, link.clone() + 16, target.clone(), 4096)
+    raw::release(tag_str, link)
+    call(sys_close(), descriptor, 0, 0, 0)
+    if length < 0 {
+        raw::free(target, 4096)
+        return tag_opt, 0, tag_err, os_error(length)
+    }
+    if length >= 4096 {
+        raw::free(target, 4096)
+        return tag_opt, 0, tag_err, os_error(-36)
+    }
+    if !valid_utf8(target.clone(), length.clone()) {
+        raw::free(target, 4096)
+        return tag_opt, 0, tag_err, message("canonical path is not valid UTF-8")
+    }
+    result := str_from(target.clone(), length)
+    raw::free(target, 4096)
+    return tag_opt, new_opt(tag_str, result), tag_err, 0
+}
+
+func exists(path_tag: int, path: int) (int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_bool, 0 }
+    status := raw::alloc(144)
+    result := call(sys_newfstatat(), -100, name.clone(), status.clone(), 0)
+    raw::free(status, 144)
+    free_cstr(name, path)
+    if result < 0 { return tag_bool, 0 }
+    return tag_bool, 1
+}
+
+# io::create_bytes and io::create_executable: create a new file holding the
+# bytes; an executable also gets the owner's execute bit.
+func create(path: int, list: int, executable: bool) (int, int) {
+    length := raw::load(list.clone(), 8)
+    buffer := list.clone() + 32
+    owned  := 0
+    if !is_packed_list(list.clone()) {
+        owned = 1
+        buffer = raw::alloc(length + 1)
+        offset := 32
+        for index := 0; index < length; index = index + 1 {
+            if raw::load(list.clone(), offset.clone()) != tag_byte {
+                raw::free(buffer, length + 1)
+                raw::fault("create_bytes requires byte elements")
+            }
+            raw::store_byte(buffer.clone(), index.clone(), raw::load(list.clone(), offset.clone() +
+                    8))
+            offset = offset + 16
+        }
+    }
+    name := cstr(path.clone())
+    if name == 0 {
+        if owned == 1 { raw::free(buffer, length + 1) }
+        return tag_err, message("file name contained an unexpected NUL byte")
+    }
+    # O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode 0666.
+    descriptor := call(sys_openat(), -100, name.clone(), 524481, 438)
+    free_cstr(name, path)
+    if descriptor < 0 {
+        if owned == 1 { raw::free(buffer, length + 1) }
+        return tag_err, os_error(descriptor)
+    }
+    written := 0
+    problem := 0
+    for written < length {
+        count := call(sys_write(), descriptor.clone(), buffer + written, length - written, 0)
+        if count < 0 {
+            problem = os_error(count)
+            break
+        }
+        if count == 0 {
+            problem = message("failed to write whole buffer")
+            break
+        }
+        written = written + count
+    }
+    if owned == 1 { raw::free(buffer, length + 1) }
+    if problem == 0 && executable {
+        mode := descriptor_mode(descriptor.clone())
+        if mode < 0 {
+            problem = os_error(mode)
+        } else {
+            permissions := mode % 4096
+            if permissions / 64 % 2 == 0 { permissions = permissions + 64 }
+            changed := call(sys_fchmod(), descriptor.clone(), permissions, 0, 0)
+            if changed < 0 { problem = os_error(changed) }
+        }
+    }
+    call(sys_close(), descriptor, 0, 0, 0)
+    return tag_err, problem
+}
+
+func create_bytes(path_tag: int, path: int, list_tag: int, list: int) (int, int) {
+    return create(path, list, false)
+}
+
+func create_executable(path_tag: int, path: int, list_tag: int, list: int) (int, int) {
+    return create(path, list, true)
+}
+
+# io::remove: delete a file.
+func remove(path_tag: int, path: int) (int, int) {
+    return path_call(sys_unlinkat(), path, 0)
+}
+
+# io::rename: atomically replace `to` with `from` on the same filesystem.
+func rename(from_tag: int, from: int, to_tag: int, to: int) (int, int) {
+    src := cstr(from.clone())
+    if src == 0 { return tag_err, message("file name contained an unexpected NUL byte") }
+    dst := cstr(to.clone())
+    if dst == 0 {
+        free_cstr(src, from)
+        return tag_err, message("file name contained an unexpected NUL byte")
+    }
+    result := call5(sys_renameat2(), -100, src.clone(), -100, dst.clone(), 0)
+    free_cstr(src, from)
+    free_cstr(dst, to)
+    if result < 0 { return tag_err, os_error(result) }
+    return tag_err, 0
+}
+
+# io::create_dir and io::remove_dir: make or delete one directory.
+func create_dir(path_tag: int, path: int) (int, int) {
+    return path_call(sys_mkdirat(), path, 511)
+}
+
+func remove_dir(path_tag: int, path: int) (int, int) {
+    return path_call(sys_unlinkat(), path, 512)
+}
+
+# A system call on AT_FDCWD, a path and one more argument, as an err.
+func path_call(number: int, path: int, argument: int) (int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_err, message("file name contained an unexpected NUL byte") }
+    result := call(number, -100, name.clone(), argument, 0)
+    free_cstr(name, path)
+    if result < 0 { return tag_err, os_error(result) }
+    return tag_err, 0
+}
+
+# io::kind: "file", "dir", "link", "other", or "" when nothing is there.
+func kind(path_tag: int, path: int, follow_tag: int, follow: int) (int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_str, new_str(0) }
+    status := raw::alloc(144)
+    flags  := if follow == 1 { 0 } else { 256 }
+    result := call(sys_newfstatat(), -100, name.clone(), status.clone(), flags)
+    mode   := load_u32(status.clone(), stat_mode_offset())
+    raw::free(status, 144)
+    free_cstr(name, path)
+    if result < 0 { return tag_str, new_str(0) }
+    format := mode / 4096 % 16
+    if format == 8 { return tag_str, message("file") }
+    if format == 4 { return tag_str, message("dir") }
+    if format == 10 { return tag_str, message("link") }
+    return tag_str, message("other")
+}
+
+# io::list_dir: the names in a directory, sorted by their bytes.
+func list_dir(path_tag: int, path: int) (int, int, int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_list, new_list(0), tag_err, message("file name contained an unexpected NUL byte") }
+    # O_RDONLY | O_DIRECTORY | O_CLOEXEC
+    descriptor := call(sys_openat(), -100, name.clone(), 524288 + o_directory(), 0)
+    free_cstr(name, path)
+    if descriptor < 0 { return tag_list, new_list(0), tag_err, os_error(descriptor) }
+    buffer  := raw::alloc(32768)
+    result  := new_list(8)
+    problem := 0
+    for problem == 0 {
+        count := call(sys_getdents64(), descriptor.clone(), buffer.clone(), 32768, 0)
+        if count < 0 {
+            problem = os_error(count)
+            break
+        }
+        if count == 0 { break }
+        offset := 0
+        for offset < count {
+            record := raw::load_byte(buffer.clone(), offset + 16) + 256 *
+                    raw::load_byte(buffer.clone(), offset + 17)
+            entry := buffer + offset + 19
+            size  := cstr_len(entry.clone())
+            offset = offset + record
+            dot := raw::load_byte(entry.clone(), 0) == 46
+            if dot && (size == 1 || (size == 2 && raw::load_byte(entry.clone(), 1) == 46)) { continue }
+            if !valid_utf8(entry.clone(), size.clone()) {
+                problem = message("file name is not valid UTF-8")
+                break
+            }
+            result = list_add(result, tag_str, str_from(entry, size))
+        }
+    }
+    call(sys_close(), descriptor, 0, 0, 0)
+    raw::free(buffer, 32768)
+    if problem != 0 {
+        raw::release(tag_list, result)
+        return tag_list, new_list(0), tag_err, problem
+    }
+    length := raw::load(result.clone(), 8)
+    for index := 1; index < length; index = index + 1 {
+        for position := index.clone(); position > 0; position = position - 1 {
+            left  := raw::load(result.clone(), 24 + 16 * position)
+            right := raw::load(result.clone(), 40 + 16 * position)
+            if str_order(left.clone(), right.clone()) <= 0 { break }
+            raw::store(result.clone(), 24 + 16 * position, right)
+            raw::store(result.clone(), 40 + 16 * position, left)
+        }
+    }
+    return tag_list, result, tag_err, 0
+}
+
+# process::current_dir: the absolute working directory.
+func current_dir() (int, int, int, int) {
+    buffer := raw::alloc(4096)
+    result := call(sys_getcwd(), buffer.clone(), 4096, 0, 0)
+    if result < 0 {
+        raw::free(buffer, 4096)
+        return tag_str, new_str(0), tag_err, os_error(result)
+    }
+    length := cstr_len(buffer.clone())
+    if !valid_utf8(buffer.clone(), length.clone()) {
+        raw::free(buffer, 4096)
+        return tag_str, new_str(0), tag_err, message("current directory is not valid UTF-8")
+    }
+    text := str_from(buffer.clone(), length)
+    raw::free(buffer, 4096)
+    return tag_str, text, tag_err, 0
+}
+
+# process::exit: end the process. Output is unbuffered, so nothing is lost.
+func exit(code_tag: int, code: int) (int, int) {
+    if code_tag == tag_big || code < 0 || code > 255 { return tag_err, message("exit status must be between 0 and 255") }
+    call(sys_exit_group(), code, 0, 0, 0)
+    return tag_err, 0
+}
+
+# process::run: run a program with the same standard streams and wait.
+func run(path_tag: int, path: int, list_tag: int, list: int) (int, int, int, int) {
+    process := spawn(path, list, false)
+    pid     := raw::load(process.clone(), 0)
+    problem := raw::load(process.clone(), 8)
+    raw::free(process, 32)
+    if problem != 0 { return tag_int, 0, tag_err, problem }
+    return tag_int, wait_status(pid), tag_err, 0
+}
+
+# process::output: run a program with empty input and collect its output.
+func output(
+    path_tag: int,
+    path:     int,
+    list_tag: int,
+    list:     int
+) (int, int, int, int, int, int, int, int) {
+    process := spawn(path, list, true)
+    pid     := raw::load(process.clone(), 0)
+    problem := raw::load(process.clone(), 8)
+    out     := raw::load(process.clone(), 16)
+    errors  := raw::load(process.clone(), 24)
+    raw::free(process, 32)
+    if problem != 0 { return tag_int, 0, tag_str, new_str(0), tag_str, new_str(0), tag_err, problem }
+    out_block := builder()
+    err_block := builder()
+    # Two pollfd records: descriptor, then POLLIN in the events half-word.
+    polls := raw::alloc(16)
+    raw::store(polls.clone(), 0, out.clone() + 4294967296)
+    raw::store(polls.clone(), 8, errors.clone() + 4294967296)
+    open := 2
+    for open > 0 {
+        ready := call5(sys_ppoll(), polls.clone(), 2, 0, 0, 8)
+        if ready < 0 { break }
+        for index := 0; index < 2; index = index + 1 {
+            descriptor := raw::load(polls.clone(), 8 * index) % 4294967296
+            events     := raw::load(polls.clone(), 8 * index) / 281474976710656
+            if descriptor == 4294967295 || events == 0 { continue }
+            block := if index == 0 { out_block.clone() } else { err_block.clone() }
+            reserve(block.clone(), 65536)
+            length := raw::load(block.clone(), 8)
+            count  := call(sys_read(), descriptor.clone(), raw::load(block.clone(), 0) + length,
+                    65536, 0)
+            if count <= 0 {
+                call(sys_close(), descriptor, 0, 0, 0)
+                raw::store(polls.clone(), 8 * index, 4294967295 + 4294967296)
+                open = open - 1
+            } else {
+                raw::store(block, 8, length + count)
+            }
+        }
+    }
+    raw::free(polls, 16)
+    status := wait_status(pid)
+    return tag_int, status, tag_str, drain(out_block), tag_str, drain(err_block), tag_err, 0
+}
+
+# A builder's bytes as lossy text. The builder is freed.
+func drain(block: int) int {
+    text := lossy(raw::load(block.clone(), 0), raw::load(block.clone(), 8))
+    raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+    raw::free(block, 24)
+    return text
+}
+
+# Wait for a child: its exit code, or 128 plus the signal that ended it.
+func wait_status(pid: int) int {
+    buffer := raw::alloc(8)
+    raw::store(buffer.clone(), 0, 0)
+    call(sys_wait4(), pid, buffer.clone(), 0, 0)
+    status := raw::load(buffer.clone(), 0) % 4294967296
+    raw::free(buffer, 8)
+    if status % 128 == 0 { return status / 256 % 256 }
+    return 128 + status % 128
+}
+
+# Start a program. Returns a four-word block: the pid, an error message or
+# 0, and with capture the read ends of the stdout and stderr pipes. A path
+# without a slash is searched for in PATH, or /bin and /usr/bin.
+func spawn(path: int, list: int, capture: bool) int {
+    result := raw::alloc(32)
+    raw::store(result.clone(), 0, 0)
+    raw::store(result.clone(), 8, 0)
+    count := raw::load(list.clone(), 8)
+    argv  := raw::alloc(8 * count + 16)
+    raw::store(argv.clone(), 8 * count + 8, 0)
+    valid := true
+    for index := 0; index <= count; index = index + 1 {
+        text := if index == 0 { path.clone() } else { raw::load(list.clone(), 24 + 16 * index) }
+        copy := cstr(text)
+        if copy == 0 { valid = false }
+        raw::store(argv.clone(), 8 * index, copy)
+    }
+    candidates := new_list(4)
+    if valid {
+        slash := false
+        for index := 0; index < str_len(path.clone()); index = index + 1 {
+            if str_byte(path.clone(), index.clone()) == 47 { slash = true }
+        }
+        if slash {
+            candidates = list_add(candidates, tag_int, cstr(path.clone()))
+        } else {
+            variable := message("PATH")
+            tag, directories, error_tag, problem := paths(tag_str, variable.clone())
+            raw::release(tag_str, variable)
+            if problem != 0 { raw::release(tag_str, problem) }
+            if raw::load(directories.clone(), 8) == 0 {
+                directories = list_add(directories, tag_str, message("/bin"))
+                directories = list_add(directories, tag_str, message("/usr/bin"))
+            }
+            for index := 0; index < raw::load(directories.clone(), 8); index = index + 1 {
+                block := builder()
+                add_str(block.clone(), raw::load(directories.clone(), 40 + 16 * index))
+                add_byte(block.clone(), 47)
+                add_str(block.clone(), path.clone())
+                joined := finish(block)
+                candidates = list_add(candidates, tag_int, cstr(joined.clone()))
+                raw::release(tag_str, joined)
+            }
+            raw::release(tag_list, directories)
+        }
+    }
+    if !valid {
+        raw::store(result.clone(), 8, message("file name contained an unexpected NUL byte"))
+    } else {
+        top         := raw::stack()
+        environment := top + 8 * raw::load(top.clone(), 0) + 16
+        # Pipes: exec failure report, stdout, stderr; all close-on-exec.
+        pipes := raw::alloc(24)
+        call(sys_pipe2(), pipes.clone(), 524288, 0, 0)
+        failed_read  := raw::load(pipes.clone(), 0) % 4294967296
+        failed_write := raw::load(pipes.clone(), 0) / 4294967296
+        out_read     := -1
+        out_write    := -1
+        err_read     := -1
+        err_write    := -1
+        null         := -1
+        if capture {
+            call(sys_pipe2(), pipes + 8, 524288, 0, 0)
+            call(sys_pipe2(), pipes + 16, 524288, 0, 0)
+            out_read = raw::load(pipes.clone(), 8) % 4294967296
+            out_write = raw::load(pipes.clone(), 8) / 4294967296
+            err_read = raw::load(pipes.clone(), 16) % 4294967296
+            err_write = raw::load(pipes.clone(), 16) / 4294967296
+            device      := message("/dev/null")
+            device_name := cstr(device.clone())
+            null = call(sys_openat(), -100, device_name.clone(), 524288, 0)
+            free_cstr(device_name, device.clone())
+            raw::release(tag_str, device)
+        }
+        report := raw::alloc(8)
+        pid    := call5(sys_clone(), 17, 0, 0, 0, 0)
+        if pid == 0 {
+            if capture {
+                dup_fd(null.clone(), 0)
+                dup_fd(out_write.clone(), 1)
+                dup_fd(err_write.clone(), 2)
+            }
+            failure := -2
+            for index := 0; index < raw::load(candidates.clone(), 8); index = index + 1 {
+                attempt := raw::syscall(sys_execve(), raw::load(candidates.clone(), 40 + 16 *
+                        index), argv.clone(), environment.clone(), 0, 0, 0)
+                if attempt != -2 && attempt != -20 && failure == -2 { failure = attempt }
+            }
+            raw::store(report.clone(), 0, 0 - failure)
+            call(sys_write(), failed_write.clone(), report.clone(), 8, 0)
+            call(sys_exit_group(), 127, 0, 0, 0)
+        }
+        call(sys_close(), failed_write, 0, 0, 0)
+        if capture {
+            call(sys_close(), out_write, 0, 0, 0)
+            call(sys_close(), err_write, 0, 0, 0)
+            call(sys_close(), null, 0, 0, 0)
+        }
+        if pid < 0 {
+            raw::store(result.clone(), 8, os_error(pid))
+        } else {
+            raw::store(report.clone(), 0, 0)
+            got := call(sys_read(), failed_read.clone(), report.clone(), 8, 0)
+            if got == 8 {
+                wait_status(pid.clone())
+                raw::store(result.clone(), 8, os_error(0 - raw::load(report.clone(), 0)))
+            }
+            raw::store(result.clone(), 0, pid)
+        }
+        call(sys_close(), failed_read, 0, 0, 0)
+        if raw::load(result.clone(), 8) != 0 && capture {
+            call(sys_close(), out_read.clone(), 0, 0, 0)
+            call(sys_close(), err_read.clone(), 0, 0, 0)
+        }
+        raw::store(result.clone(), 16, out_read)
+        raw::store(result.clone(), 24, err_read)
+        raw::free(report, 8)
+        raw::free(pipes, 24)
+    }
+    for index := 0; index <= count; index = index + 1 {
+        copy := raw::load(argv.clone(), 8 * index)
+        if copy != 0 {
+            raw::free(copy.clone(), cstr_len(copy) + 1)
+        }
+    }
+    raw::free(argv, 8 * count + 16)
+    for index := 0; index < raw::load(candidates.clone(), 8); index = index + 1 {
+        copy := raw::load(candidates.clone(), 40 + 16 * index)
+        raw::free(copy.clone(), cstr_len(copy) + 1)
+    }
+    raw::release(tag_list, candidates)
+    return result
+}
+
+# The arguments after the program name.
+func args() (int, int, int, int) {
+    top    := raw::stack()
+    count  := raw::load(top.clone(), 0)
+    result := new_list(count.clone())
+    for index := 1; index < count; index = index + 1 {
+        address := raw::load(top.clone(), 8 + 8 * index)
+        length  := cstr_len(address.clone())
+        if !valid_utf8(address.clone(), length.clone()) {
+            raw::release(tag_list, result)
+            return tag_list, new_list(0), tag_err, message("argument is not valid UTF-8")
+        }
+        result = list_add(result, tag_str, str_from(address, length))
+    }
+    return tag_list, result, tag_err, 0
+}
+
+# The non-empty components of a colon-separated environment variable.
+func paths(name_tag: int, name: int) (int, int, int, int) {
+    top    := raw::stack()
+    count  := raw::load(top.clone(), 0)
+    size   := str_len(name.clone())
+    result := new_list(4)
+    for index := count + 2; raw::load(top.clone(), 8 * index) != 0; index = index + 1 {
+        entry := raw::load(top.clone(), 8 * index)
+        if raw::same_bytes(entry.clone(), name.clone() + 16, size.clone()) != 1 { continue }
+        if raw::load_byte(entry.clone(), size.clone()) != 61 { continue }
+        value  := entry + size + 1
+        length := cstr_len(value.clone())
+        start  := 0
+        for position := 0; position <= length; position = position + 1 {
+            if position < length && raw::load_byte(value.clone(), position.clone()) != 58 { continue }
+            if position > start {
+                if !valid_utf8(value + start, position - start) {
+                    raw::release(tag_list, result)
+                    return tag_list, new_list(0), tag_err, message("search path is not valid UTF-8")
+                }
+                result = list_add(result, tag_str, str_from(value + start, position - start))
+            }
+            start = position + 1
+        }
+        break
+    }
+    return tag_list, result, tag_err, 0
+}
+
+func executable_hash() (int, int) {
+    g      := raw::globals()
+    cached := raw::load(g.clone(), 56)
+    if cached != 0 {
+        raw::retain(tag_str, cached.clone())
+        return tag_str, cached
+    }
+    path := raw::word("/proc/self/exe")
+    text := cstr(path.clone())
+    fd   := call(sys_openat(), -100, text.clone(), 0, 0)
+    free_cstr(text, path)
+    if fd < 0 { return tag_str, new_str(0) }
+    buf   := raw::alloc(65536)
+    state := raw::alloc(32)
+    raw::store(state.clone(), 0, 1732584193)
+    raw::store(state.clone(), 8, 4023233417)
+    raw::store(state.clone(), 16, 2562383102)
+    raw::store(state.clone(), 24, 271733878)
+    total := 0
+    for {
+        count := call(sys_read(), fd.clone(), buf.clone(), 65536, 0)
+        if count == -4 { continue }
+        if count <= 0 { break }
+        total = total + count.clone()
+        raw::hash_buf256(buf.clone(), count, state.clone())
+    }
+    raw::free(buf, 65536)
+    call(sys_close(), fd, 0, 0, 0)
+    mask := 4294967295
+    s0   := raw::load(state.clone(), 0)
+    s1   := raw::load(state.clone(), 8)
+    s2   := raw::load(state.clone(), 16)
+    s3   := raw::load(state.clone(), 24)
+    raw::free(state, 32)
+    h0    := raw::bit_and(raw::bit_xor(s0.clone(), total.clone()), mask.clone())
+    h1    := raw::bit_and(raw::bit_shr(s0, 32), mask.clone())
+    h2    := raw::bit_and(raw::bit_xor(s1.clone(), total.clone()), mask.clone())
+    h3    := raw::bit_and(raw::bit_shr(s1, 32), mask.clone())
+    h4    := raw::bit_and(raw::bit_xor(s2.clone(), total.clone()), mask.clone())
+    h5    := raw::bit_and(raw::bit_shr(s2, 32), mask.clone())
+    h6    := raw::bit_and(raw::bit_xor(s3.clone(), total), mask.clone())
+    h7    := raw::bit_and(raw::bit_shr(s3, 32), mask)
+    block := builder()
+    add_hex_u32(block.clone(), h0)
+    add_hex_u32(block.clone(), h1)
+    add_hex_u32(block.clone(), h2)
+    add_hex_u32(block.clone(), h3)
+    add_hex_u32(block.clone(), h4)
+    add_hex_u32(block.clone(), h5)
+    add_hex_u32(block.clone(), h6)
+    add_hex_u32(block.clone(), h7)
+    res := finish(block)
+    raw::retain(tag_str, res.clone())
+    raw::store(g, 56, res.clone())
+    return tag_str, res
+}
+
+func write_all_fd(fd: int, address: int, length: int) int {
+    written := 0
+    for written < length {
+        count := call(sys_write(), fd.clone(), address.clone() + written.clone(), length -
+                written.clone(), 0)
+        if count <= 0 { return count }
+        written = written + count
+    }
+    return 0
+}
+
+func write_file_mode(path: int, content: int, flags: int) (int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_err, message("file name contained an unexpected NUL byte") }
+    fd := call(sys_openat(), -100, name.clone(), flags, 438)
+    free_cstr(name, path)
+    if fd < 0 { return tag_err, os_error(fd) }
+    problem := 0
+    res     := write_all_fd(fd.clone(), content.clone() + 16, str_len(content))
+    if res < 0 { problem = os_error(res) }
+    call(sys_close(), fd, 0, 0, 0)
+    return tag_err, problem
+}
+
+func write_file(path_tag: int, path: int, content_tag: int, content: int) (int, int) {
+    # O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC = 1 | 64 | 512 | 524288
+    return write_file_mode(path, content, 524865)
+}
+
+func append_file(path_tag: int, path: int, content_tag: int, content: int) (int, int) {
+    # O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC = 1 | 64 | 1024 | 524288
+    return write_file_mode(path, content, 525377)
+}
+
+func input() (int, int, int, int) {
+    block    := builder()
+    byte_buf := raw::alloc(8)
+    saw_any  := false
+    problem  := 0
+    for {
+        count := call(sys_read(), 0, byte_buf.clone(), 1, 0)
+        if count < 0 {
+            problem = os_error(count)
+            break
+        }
+        if count == 0 { break }
+        saw_any = true
+        b := raw::load_byte(byte_buf.clone(), 0)
+        if b == 10 { break }
+        add_byte(block.clone(), b)
+    }
+    raw::free(byte_buf, 8)
+    if problem != 0 {
+        raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        return tag_str, new_str(0), tag_err, problem
+    }
+    if !saw_any {
+        raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        return tag_str, new_str(0), tag_err, message("end of input")
+    }
+    length := raw::load(block.clone(), 8)
+    buffer := raw::load(block.clone(), 0)
+    if length > 0 && raw::load_byte(buffer.clone(), length - 1) == 13 {
+        raw::store(block.clone(), 8, length - 1)
+    }
+    length = raw::load(block.clone(), 8)
+    if !valid_utf8(buffer.clone(), length) {
+        raw::free(buffer, raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        return tag_str, new_str(0), tag_err, message("stream did not contain valid UTF-8")
+    }
+    return tag_str, finish(block), tag_err, 0
+}
+
+func now() (int, int, int, int) {
+    ts  := raw::alloc(16)
+    res := call(sys_clock_gettime(), 0, ts.clone(), 0, 0)
+    if res < 0 {
+        raw::free(ts, 16)
+        return tag_int, 0, tag_err, os_error(res)
+    }
+    secs := raw::load(ts.clone(), 0)
+    raw::free(ts, 16)
+    return tag_int, secs, tag_err, 0
+}
+
+func now_ns() (int, int, int, int) {
+    ts  := raw::alloc(16)
+    res := call(sys_clock_gettime(), 0, ts.clone(), 0, 0)
+    if res < 0 {
+        raw::free(ts, 16)
+        return tag_int, 0, tag_err, os_error(res)
+    }
+    secs  := raw::load(ts.clone(), 0)
+    nsecs := raw::load(ts.clone(), 8)
+    raw::free(ts, 16)
+    t1, v1 := big_mul(tag_int, secs, tag_int, 1000000000)
+    t2, v2 := big_add(t1, v1, tag_int, nsecs)
+    return t2, v2, tag_err, 0
+}
+
+func sleep(dur_tag: int, dur: int) (int, int) {
+    ns_tag := value_tag(dur.clone(), 32)
+    ns_val := value_payload(dur, 32)
+    if ns_tag == tag_int && ns_val < 0 {
+        return tag_err, message("duration must be nonnegative and fit in the host timer")
+    }
+    if ns_tag == tag_big && negative_big(ns_val.clone()) {
+        return tag_err, message("duration must be nonnegative and fit in the host timer")
+    }
+    sec_tag := tag_int
+    sec_val := 0
+    rem_val := 0
+    if ns_tag == tag_int {
+        sec_val = ns_val.clone() / 1000000000
+        rem_val = ns_val % 1000000000
+    } else {
+        q, r := big_divide(ns_tag, ns_val, tag_int, 1000000000)
+        qt, qv := big_result(q)
+        rt, rv := big_result(r)
+        if qt != tag_int || qv < 0 {
+            return tag_err, message("duration must be nonnegative and fit in the host timer")
+        }
+        sec_tag = qt
+        sec_val = qv
+        rem_val = rv
+    }
+    req := raw::alloc(16)
+    rem := raw::alloc(16)
+    raw::store(req.clone(), 0, sec_val)
+    raw::store(req.clone(), 8, rem_val)
+    for {
+        res := raw::syscall(sys_nanosleep(), req.clone(), rem.clone(), 0, 0, 0, 0)
+        if res == -4 {
+            raw::store(req.clone(), 0, raw::load(rem.clone(), 0))
+            raw::store(req.clone(), 8, raw::load(rem.clone(), 8))
+            continue
+        }
+        raw::free(req, 16)
+        raw::free(rem, 16)
+        if res < 0 { return tag_err, os_error(res) }
+        return tag_err, 0
+    }
+    raw::free(req, 16)
+    raw::free(rem, 16)
+    return tag_err, 0
+}
+
+# Per-process random seed stored at [globals + 32/+40], initialized flag at [globals + 48].
+func hash_seed() (int, int) {
+    g := raw::globals()
+    if raw::load(g.clone(), 48) == 0 {
+        call(sys_getrandom(), g.clone() + 32, 16, 0, 0)
+        raw::store(g.clone(), 48, 1)
+    }
+    s0 := raw::load(g.clone(), 32)
+    s1 := raw::load(g, 40)
+    if s0 < 0 { s0 = 0 - (s0 + 1) }
+    if s1 < 0 { s1 = 0 - (s1 + 1) }
+    return s0 % 4294967291, s1 % 4294967279
+}
+
+func futex_wait(address: int, expected: int) {
+    raw::syscall(sys_futex(), address, futex_wait_private, expected, 0, 0, 0)
+}
+
+func futex_wake_all(address: int) {
+    raw::syscall(sys_futex(), address, futex_wake_private, 2147483647, 0, 0, 0)
+}
+
+func os_alloc_stack(size: int) int {
+    return raw::syscall(sys_mmap(), 0, size, 3, 34, -1, 0)
+}
+
+func os_free_stack(address: int, size: int) {
+    raw::syscall(sys_munmap(), address, size, 0, 0, 0, 0)
+}
+
+func slice_str(
+    data_tag:  int,
+    data:      int,
+    start_tag: int,
+    start:     int,
+    len_tag:   int,
+    length:    int
+) (int, int, int, int) {
+    list := data
+    if data_tag == tag_ref { list = raw::load(list, 8) }
+    total := raw::load(list.clone(), 8)
+    if start < 0 || length < 0 || start + length > total {
+        return tag_str, new_str(0), tag_bool, 0
+    }
+    if is_packed_list(list.clone()) {
+        if !valid_utf8(list.clone() + 32 + start.clone(), length.clone()) {
+            return tag_str, new_str(0), tag_bool, 0
+        }
+        return tag_str, str_from(list + 32 + start, length), tag_bool, 1
+    }
+    out := new_str(length.clone())
+    off := 40 + 16 * start
+    for i := 0; i < length; i = i + 1 {
+        raw::store_byte(out.clone(), 16 + i.clone(), raw::load(list.clone(), off.clone()))
+        off = off + 16
+    }
+    if !valid_utf8(out.clone() + 16, length) {
+        raw::release(tag_str, out)
+        return tag_str, new_str(0), tag_bool, 0
+    }
+    return tag_str, out, tag_bool, 1
+}
+
+func emit_patched_elf(
+    prefix_tag:  int,
+    prefix_path: int,
+    hdr_tag:     int,
+    hdr_list:    int,
+    entry_tag:   int,
+    entry_list:  int,
+    offs_tag:    int,
+    offs_list:   int,
+    words_tag:   int,
+    words_list:  int,
+    out_tag:     int,
+    out_path:    int
+) (int, int) {
+    pname := cstr(prefix_path.clone())
+    if pname == 0 { return tag_err, message("file name contained an unexpected NUL byte") }
+    pfd := call(sys_openat(), -100, pname.clone(), 524288, 0)
+    free_cstr(pname, prefix_path)
+    if pfd < 0 { return tag_err, os_error(pfd) }
+    st   := raw::alloc(144)
+    sres := call(sys_fstat(), pfd.clone(), st.clone(), 0, 0)
+    if sres < 0 {
+        raw::free(st, 144)
+        call(sys_close(), pfd, 0, 0, 0)
+        return tag_err, os_error(sres)
+    }
+    # struct stat.st_size is at offset 48 on both linux-x86_64 and linux-aarch64.
+    plen := raw::load(st.clone(), 48)
+    raw::free(st, 144)
+    hlen  := raw::load(hdr_list.clone(), 8)
+    elen  := raw::load(entry_list.clone(), 8)
+    total := hlen.clone() + plen.clone() + elen.clone()
+    buf   := raw::alloc(total.clone() + 1)
+    bytes_copy_out(hdr_list, buf.clone(), hlen.clone())
+    read_pos := 0
+    for read_pos < plen {
+        got := call(sys_read(), pfd.clone(), buf.clone() + hlen.clone() + read_pos.clone(),
+                plen.clone() - read_pos.clone(), 0)
+        if got < 0 {
+            call(sys_close(), pfd, 0, 0, 0)
+            raw::free(buf, total + 1)
+            return tag_err, os_error(got)
+        }
+        if got == 0 { break }
+        read_pos = read_pos + got
+    }
+    call(sys_close(), pfd, 0, 0, 0)
+    if read_pos != plen {
+        raw::free(buf, total + 1)
+        return tag_err, message("short read on incremental prefix cache")
+    }
+    base := hlen.clone() + plen.clone()
+    bytes_copy_out(entry_list, buf.clone() + base, elen)
+    pcount := raw::load(offs_list.clone(), 8)
+    poff   := 40
+    for i := 0; i < pcount; i = i + 1 {
+        place := raw::load(offs_list.clone(), poff.clone())
+        w     := raw::load(words_list.clone(), poff.clone())
+        at    := hlen.clone() + place
+        raw::store_byte(buf.clone(), at.clone(), raw::bit_and(w.clone(), 255))
+        raw::store_byte(buf.clone(), at.clone() + 1, raw::bit_and(raw::bit_shr(w.clone(), 8), 255))
+        raw::store_byte(buf.clone(), at.clone() + 2, raw::bit_and(raw::bit_shr(w.clone(), 16), 255))
+        raw::store_byte(buf.clone(), at + 3, raw::bit_and(raw::bit_shr(w, 24), 255))
+        poff = poff + 16
+    }
+    oname := cstr(out_path.clone())
+    if oname == 0 {
+        raw::free(buf, total + 1)
+        return tag_err, message("file name contained an unexpected NUL byte")
+    }
+    ofd := call(sys_openat(), -100, oname.clone(), 524481, 493)
+    free_cstr(oname, out_path)
+    if ofd < 0 {
+        raw::free(buf, total + 1)
+        return tag_err, os_error(ofd)
+    }
+    written := 0
+    problem := 0
+    for written < total {
+        n := call(sys_write(), ofd.clone(), buf.clone() + written.clone(), total.clone() -
+                written.clone(), 0)
+        if n < 0 {
+            problem = os_error(n)
+            break
+        }
+        if n == 0 {
+            problem = message("failed to write whole buffer")
+            break
+        }
+        written = written + n
+    }
+    raw::free(buf, total + 1)
+    if problem == 0 {
+        mode := descriptor_mode(ofd.clone())
+        if mode < 0 {
+            problem = os_error(mode)
+        } else {
+            permissions := mode % 4096
+            if permissions / 64 % 2 == 0 { permissions = permissions + 64 }
+            changed := call(sys_fchmod(), ofd.clone(), permissions, 0, 0)
+            if changed < 0 { problem = os_error(changed) }
+        }
+    }
+    call(sys_close(), ofd, 0, 0, 0)
+    return tag_err, problem
+}
+
+# ---------------------------------------------------------------------------
+# Phase 5: monotonic clock, host/os, host/net, host/rand, and host/math.
+
+func monotonic_ns() (int, int, int, int) {
+    ts  := raw::alloc(16)
+    res := call(sys_clock_gettime(), 1, ts.clone(), 0, 0)
+    if res < 0 {
+        raw::free(ts, 16)
+        return tag_int, 0, tag_err, os_error(res)
+    }
+    secs  := raw::load(ts.clone(), 0)
+    nsecs := raw::load(ts.clone(), 8)
+    raw::free(ts, 16)
+    t1, v1 := big_mul(tag_int, secs, tag_int, 1000000000)
+    t2, v2 := big_add(t1, v1, tag_int, nsecs)
+    return t2, v2, tag_err, 0
+}
+
+func env_get(name_tag: int, name: int) (int, int, int, int) {
+    top   := raw::stack()
+    count := raw::load(top.clone(), 0)
+    size  := str_len(name.clone())
+    if size == 0 { return tag_opt, 0, tag_err, 0 }
+    for index := count + 2; raw::load(top.clone(), 8 * index) != 0; index = index + 1 {
+        entry := raw::load(top.clone(), 8 * index)
+        if raw::same_bytes(entry.clone(), name.clone() + 16, size.clone()) != 1 { continue }
+        if raw::load_byte(entry.clone(), size.clone()) != 61 { continue }
+        value  := entry + size + 1
+        length := cstr_len(value.clone())
+        if !valid_utf8(value.clone(), length.clone()) {
+            return tag_opt, 0, tag_err, message("environment variable is not valid UTF-8")
+        }
+        return tag_opt, new_opt(tag_str, str_from(value, length)), tag_err, 0
+    }
+    return tag_opt, 0, tag_err, 0
+}
+
+func env_list() (int, int, int, int) {
+    top    := raw::stack()
+    count  := raw::load(top.clone(), 0)
+    result := new_list(8)
+    for index := count + 2; raw::load(top.clone(), 8 * index) != 0; index = index + 1 {
+        entry  := raw::load(top.clone(), 8 * index)
+        length := cstr_len(entry.clone())
+        if !valid_utf8(entry.clone(), length.clone()) {
+            raw::release(tag_list, result)
+            return tag_list, new_list(0), tag_err,
+                    message("environment variable is not valid UTF-8")
+        }
+        result = list_add(result, tag_str, str_from(entry, length))
+    }
+    return tag_list, result, tag_err, 0
+}
+
+func fd_open(
+    path_tag:  int,
+    path:      int,
+    flags_tag: int,
+    flags:     int,
+    mode_tag:  int,
+    mode:      int
+) (int, int, int, int) {
+    if flags_tag == tag_big || mode_tag == tag_big {
+        return tag_int, -1, tag_err, message("invalid open flags or mode")
+    }
+    name := cstr(path.clone())
+    if name == 0 { return tag_int, -1, tag_err, message("file name contained an unexpected NUL byte") }
+    access   := raw::bit_and(flags.clone(), 3)
+    os_flags := 524288
+    if access == 2 {
+        os_flags = os_flags + 1
+    } else if access == 3 {
+        os_flags = os_flags + 2
+    }
+    if raw::bit_and(flags.clone(), 4) != 0 { os_flags = os_flags + 64 }
+    if raw::bit_and(flags.clone(), 8) != 0 { os_flags = os_flags + 512 }
+    if raw::bit_and(flags.clone(), 16) != 0 { os_flags = os_flags + 1024 }
+    if raw::bit_and(flags, 32) != 0 { os_flags = os_flags + 128 }
+    fd := call(sys_openat(), -100, name.clone(), os_flags, mode)
+    free_cstr(name, path)
+    if fd < 0 { return tag_int, -1, tag_err, os_error(fd) }
+    return tag_int, fd, tag_err, 0
+}
+
+func bytes_list_from_buf(buf: int, length: int) int {
+    return byte_list_from_raw(buf, length)
+}
+
+func buf_from_bytes_list(list: int) (int, int) {
+    length := raw::load(list.clone(), 8)
+    buf    := raw::alloc(length.clone() + 1)
+    bytes_copy_out(list, buf.clone(), length.clone())
+    return buf, length
+}
+
+func fd_read(fd_tag: int, fd: int, max_tag: int, max_len: int) (int, int, int, int) {
+    if fd_tag == tag_big || max_tag == tag_big || max_len < 0 {
+        return tag_list, new_byte_list(0), tag_err, message("invalid read length")
+    }
+    want := max_len
+    if want == 0 { return tag_list, new_byte_list(0), tag_err, 0 }
+    if want > 1048576 { want = 1048576 }
+    buf   := raw::alloc(want.clone() + 1)
+    count := call(sys_read(), fd, buf.clone(), want.clone(), 0)
+    if count < 0 {
+        raw::free(buf, want + 1)
+        return tag_list, new_byte_list(0), tag_err, os_error(count)
+    }
+    out := bytes_list_from_buf(buf.clone(), count)
+    raw::free(buf, want + 1)
+    return tag_list, out, tag_err, 0
+}
+
+func fd_write(fd_tag: int, fd: int, data_tag: int, data: int) (int, int, int, int) {
+    if fd_tag == tag_big { return tag_int, 0, tag_err, message("invalid file descriptor") }
+    buf, length, owned := bytes_ptr_or_buf(data)
+    if length == 0 {
+        if owned == 1 { raw::free(buf, 1) }
+        return tag_int, 0, tag_err, 0
+    }
+    count := call(sys_write(), fd, buf.clone(), length.clone(), 0)
+    if owned == 1 { raw::free(buf, length + 1) }
+    if count < 0 { return tag_int, 0, tag_err, os_error(count) }
+    return tag_int, count, tag_err, 0
+}
+
+func fd_seek(
+    fd_tag:  int,
+    fd:      int,
+    off_tag: int,
+    off:     int,
+    wh_tag:  int,
+    whence:  int
+) (int, int, int, int) {
+    if fd_tag == tag_big || off_tag == tag_big || wh_tag == tag_big || whence < 0 || whence > 2 {
+        return tag_int, 0, tag_err, message("invalid seek arguments")
+    }
+    pos := call(sys_lseek(), fd, off, whence, 0)
+    if pos < 0 { return tag_int, 0, tag_err, os_error(pos) }
+    return tag_int, pos, tag_err, 0
+}
+
+func fd_close(fd_tag: int, fd: int) (int, int) {
+    if fd_tag == tag_big || fd < 0 { return tag_err, message("invalid file descriptor") }
+    res := call(sys_close(), fd, 0, 0, 0)
+    if res < 0 { return tag_err, os_error(res) }
+    return tag_err, 0
+}
+
+func fd_stat_size(fd_tag: int, fd: int) (int, int, int, int) {
+    if fd_tag == tag_big || fd < 0 { return tag_int, 0, tag_err, message("invalid file descriptor") }
+    st  := raw::alloc(144)
+    res := call(sys_fstat(), fd, st.clone(), 0, 0)
+    sz  := raw::load(st.clone(), 48)
+    raw::free(st, 144)
+    if res < 0 { return tag_int, 0, tag_err, os_error(res) }
+    return tag_int, sz, tag_err, 0
+}
+
+func file_size(path_tag: int, path: int) (int, int, int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_int, 0, tag_err, message("file name contained an unexpected NUL byte") }
+    st  := raw::alloc(144)
+    res := call(sys_newfstatat(), -100, name.clone(), st.clone(), 0)
+    sz  := raw::load(st.clone(), 48)
+    raw::free(st, 144)
+    free_cstr(name, path)
+    if res < 0 { return tag_int, 0, tag_err, os_error(res) }
+    return tag_int, sz, tag_err, 0
+}
+
+func chdir(path_tag: int, path: int) (int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_err, message("file name contained an unexpected NUL byte") }
+    res := call(sys_chdir(), name.clone(), 0, 0, 0)
+    free_cstr(name, path)
+    if res < 0 { return tag_err, os_error(res) }
+    return tag_err, 0
+}
+
+func pid() (int, int) {
+    return tag_int, raw::syscall(sys_getpid(), 0, 0, 0, 0, 0, 0)
+}
+
+func write_bytes(path_tag: int, path: int, data_tag: int, data: int) (int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_err, message("file name contained an unexpected NUL byte") }
+    # O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC = 524865
+    fd := call(sys_openat(), -100, name.clone(), 524865, 438)
+    free_cstr(name, path)
+    if fd < 0 { return tag_err, os_error(fd) }
+    buf, length, owned := bytes_ptr_or_buf(data)
+    written := 0
+    problem := 0
+    for written < length {
+        count := call(sys_write(), fd.clone(), buf.clone() + written.clone(),
+                length.clone() - written.clone(), 0)
+        if count < 0 {
+            problem = os_error(count)
+            break
+        }
+        if count == 0 {
+            problem = message("failed to write whole buffer")
+            break
+        }
+        written = written + count
+    }
+    if owned == 1 { raw::free(buf, length + 1) }
+    call(sys_close(), fd, 0, 0, 0)
+    return tag_err, problem
+}
+
+# Parse IPv4 address ("a.b.c.d", "" -> 0.0.0.0, "localhost" -> 127.0.0.1) into 4 bytes at dst.
+func parse_ipv4(text: int, dst: int) bool {
+    len := str_len(text.clone())
+    if len == 0 {
+        raw::store_byte(dst.clone(), 0, 0)
+        raw::store_byte(dst.clone(), 1, 0)
+        raw::store_byte(dst.clone(), 2, 0)
+        raw::store_byte(dst, 3, 0)
+        return true
+    }
+    lh := raw::word("localhost")
+    if len == 9 && raw::same_bytes(text.clone() + 16, lh + 16, 9) == 1 {
+        raw::store_byte(dst.clone(), 0, 127)
+        raw::store_byte(dst.clone(), 1, 0)
+        raw::store_byte(dst.clone(), 2, 0)
+        raw::store_byte(dst, 3, 1)
+        return true
+    }
+    part   := 0
+    val    := 0
+    digits := 0
+    for i := 0; i < len; i = i + 1 {
+        b := str_byte(text.clone(), i)
+        if b == 46 {
+            if digits == 0 || part >= 3 { return false }
+            raw::store_byte(dst.clone(), part.clone(), val)
+            part = part + 1
+            val = 0
+            digits = 0
+        } else if b >= 48 && b <= 57 {
+            val = val * 10 + (b - 48)
+            digits = digits + 1
+            if val > 255 || digits > 3 { return false }
+        } else {
+            return false
+        }
+    }
+    if part != 3 || digits == 0 { return false }
+    raw::store_byte(dst, 3, val)
+    return true
+}
+
+func format_ipv4(addr: int) int {
+    block := builder()
+    add_int(block.clone(), raw::load_byte(addr.clone(), 0))
+    add_byte(block.clone(), 46)
+    add_int(block.clone(), raw::load_byte(addr.clone(), 1))
+    add_byte(block.clone(), 46)
+    add_int(block.clone(), raw::load_byte(addr.clone(), 2))
+    add_byte(block.clone(), 46)
+    add_int(block.clone(), raw::load_byte(addr, 3))
+    return finish(block)
+}
+
+func fill_sockaddr_in(sa: int, ip: int, port: int) bool {
+    raw::store(sa.clone(), 0, 0)
+    raw::store(sa.clone(), 8, 0)
+    raw::store_byte(sa.clone(), 0, 2)
+    raw::store_byte(sa.clone(), 1, 0)
+    raw::store_byte(sa.clone(), 2, raw::bit_and(raw::bit_shr(port.clone(), 8), 255))
+    raw::store_byte(sa.clone(), 3, raw::bit_and(port, 255))
+    return parse_ipv4(ip, sa + 4)
+}
+
+func set_sockopt_int(fd: int, level: int, optname: int, val: int) {
+    buf := raw::alloc(8)
+    raw::store(buf.clone(), 0, val)
+    call5(sys_setsockopt(), fd, level, optname, buf.clone(), 4)
+    raw::free(buf, 8)
+}
+
+func tcp_listen(
+    ip_tag:   int,
+    ip:       int,
+    port_tag: int,
+    port:     int,
+    back_tag: int,
+    backlog:  int
+) (int, int, int, int, int, int) {
+    if port_tag == tag_big || port < 0 || port > 65535 {
+        return tag_int, -1, tag_int, 0, tag_err, message("port must be between 0 and 65535")
+    }
+    sa := raw::alloc(16)
+    if !fill_sockaddr_in(sa.clone(), ip, port) {
+        raw::free(sa, 16)
+        return tag_int, -1, tag_int, 0, tag_err, message("invalid IPv4 address")
+    }
+    # AF_INET (2), SOCK_STREAM (1) | SOCK_CLOEXEC (524288), protocol 0
+    fd := call(sys_socket(), 2, 524289, 0, 0)
+    if fd < 0 {
+        raw::free(sa, 16)
+        return tag_int, -1, tag_int, 0, tag_err, os_error(fd)
+    }
+    # SOL_SOCKET (1), SO_REUSEADDR (2)
+    set_sockopt_int(fd.clone(), 1, 2, 1)
+    bres := call(sys_bind(), fd.clone(), sa.clone(), 16, 0)
+    if bres < 0 {
+        call(sys_close(), fd, 0, 0, 0)
+        raw::free(sa, 16)
+        return tag_int, -1, tag_int, 0, tag_err, os_error(bres)
+    }
+    qlen := if back_tag == tag_big || backlog <= 0 { 128 } else { backlog }
+    lres := call(sys_listen(), fd.clone(), qlen, 0, 0)
+    if lres < 0 {
+        call(sys_close(), fd, 0, 0, 0)
+        raw::free(sa, 16)
+        return tag_int, -1, tag_int, 0, tag_err, os_error(lres)
+    }
+    len_buf := raw::alloc(8)
+    raw::store(len_buf.clone(), 0, 16)
+    gres       := call(sys_getsockname(), fd.clone(), sa.clone(), len_buf.clone(), 0)
+    bound_port := raw::load_byte(sa.clone(), 2) * 256 + raw::load_byte(sa.clone(), 3)
+    raw::free(len_buf, 8)
+    raw::free(sa, 16)
+    if gres < 0 {
+        call(sys_close(), fd, 0, 0, 0)
+        return tag_int, -1, tag_int, 0, tag_err, os_error(gres)
+    }
+    return tag_int, fd, tag_int, bound_port, tag_err, 0
+}
+
+func tcp_accept(fd_tag: int, fd: int) (int, int, int, int, int, int, int, int) {
+    if fd_tag == tag_big || fd < 0 {
+        return tag_int, -1, tag_str, new_str(0), tag_int, 0, tag_err,
+                message("invalid listener descriptor")
+    }
+    sa      := raw::alloc(16)
+    len_buf := raw::alloc(8)
+    raw::store(sa.clone(), 0, 0)
+    raw::store(sa.clone(), 8, 0)
+    raw::store(len_buf.clone(), 0, 16)
+    cfd := call(sys_accept4(), fd, sa.clone(), len_buf.clone(), 524288)
+    raw::free(len_buf, 8)
+    if cfd < 0 {
+        raw::free(sa, 16)
+        return tag_int, -1, tag_str, new_str(0), tag_int, 0, tag_err, os_error(cfd)
+    }
+    # IPPROTO_TCP (6), TCP_NODELAY (1)
+    set_sockopt_int(cfd.clone(), 6, 1, 1)
+    peer_ip   := format_ipv4(sa.clone() + 4)
+    peer_port := raw::load_byte(sa.clone(), 2) * 256 + raw::load_byte(sa.clone(), 3)
+    raw::free(sa, 16)
+    return tag_int, cfd, tag_str, peer_ip, tag_int, peer_port, tag_err, 0
+}
+
+func tcp_connect(ip_tag: int, ip: int, port_tag: int, port: int) (int, int, int, int) {
+    if port_tag == tag_big || port <= 0 || port > 65535 {
+        return tag_int, -1, tag_err, message("port must be between 1 and 65535")
+    }
+    sa := raw::alloc(16)
+    if !fill_sockaddr_in(sa.clone(), ip, port) {
+        raw::free(sa, 16)
+        return tag_int, -1, tag_err, message("invalid IPv4 address")
+    }
+    fd := call(sys_socket(), 2, 524289, 0, 0)
+    if fd < 0 {
+        raw::free(sa, 16)
+        return tag_int, -1, tag_err, os_error(fd)
+    }
+    cres := call(sys_connect(), fd.clone(), sa.clone(), 16, 0)
+    raw::free(sa, 16)
+    if cres < 0 {
+        call(sys_close(), fd, 0, 0, 0)
+        return tag_int, -1, tag_err, os_error(cres)
+    }
+    set_sockopt_int(fd.clone(), 6, 1, 1)
+    return tag_int, fd, tag_err, 0
+}
+
+func udp_bind(ip_tag: int, ip: int, port_tag: int, port: int) (int, int, int, int, int, int) {
+    if port_tag == tag_big || port < 0 || port > 65535 {
+        return tag_int, -1, tag_int, 0, tag_err, message("port must be between 0 and 65535")
+    }
+    sa := raw::alloc(16)
+    if !fill_sockaddr_in(sa.clone(), ip, port) {
+        raw::free(sa, 16)
+        return tag_int, -1, tag_int, 0, tag_err, message("invalid IPv4 address")
+    }
+    # AF_INET (2), SOCK_DGRAM (2) | SOCK_CLOEXEC (524288)
+    fd := call(sys_socket(), 2, 524290, 0, 0)
+    if fd < 0 {
+        raw::free(sa, 16)
+        return tag_int, -1, tag_int, 0, tag_err, os_error(fd)
+    }
+    set_sockopt_int(fd.clone(), 1, 2, 1)
+    bres := call(sys_bind(), fd.clone(), sa.clone(), 16, 0)
+    if bres < 0 {
+        call(sys_close(), fd, 0, 0, 0)
+        raw::free(sa, 16)
+        return tag_int, -1, tag_int, 0, tag_err, os_error(bres)
+    }
+    len_buf := raw::alloc(8)
+    raw::store(len_buf.clone(), 0, 16)
+    gres       := call(sys_getsockname(), fd.clone(), sa.clone(), len_buf.clone(), 0)
+    bound_port := raw::load_byte(sa.clone(), 2) * 256 + raw::load_byte(sa.clone(), 3)
+    raw::free(len_buf, 8)
+    raw::free(sa, 16)
+    if gres < 0 {
+        call(sys_close(), fd, 0, 0, 0)
+        return tag_int, -1, tag_int, 0, tag_err, os_error(gres)
+    }
+    return tag_int, fd, tag_int, bound_port, tag_err, 0
+}
+
+func udp_send_to(
+    fd_tag:   int,
+    fd:       int,
+    ip_tag:   int,
+    ip:       int,
+    port_tag: int,
+    port:     int,
+    data_tag: int,
+    data:     int
+) (int, int, int, int) {
+    if fd_tag == tag_big || port_tag == tag_big || port <= 0 || port > 65535 {
+        return tag_int, 0, tag_err, message("invalid UDP send arguments")
+    }
+    sa := raw::alloc(16)
+    if !fill_sockaddr_in(sa.clone(), ip, port) {
+        raw::free(sa, 16)
+        return tag_int, 0, tag_err, message("invalid IPv4 address")
+    }
+    buf, length, owned := bytes_ptr_or_buf(data)
+    sent := call6(sys_sendto(), fd, buf.clone(), length.clone(), 16384, sa.clone(), 16)
+    if owned == 1 { raw::free(buf, length + 1) }
+    raw::free(sa, 16)
+    if sent < 0 { return tag_int, 0, tag_err, os_error(sent) }
+    return tag_int, sent, tag_err, 0
+}
+
+func udp_recv_from(
+    fd_tag:  int,
+    fd:      int,
+    max_tag: int,
+    max_len: int
+) (int, int, int, int, int, int, int, int) {
+    if fd_tag == tag_big || max_tag == tag_big || max_len <= 0 {
+        return tag_list, new_byte_list(0), tag_str, new_str(0), tag_int, 0, tag_err,
+                message("invalid UDP receive length")
+    }
+    want := max_len
+    if want > 65536 { want = 65536 }
+    buf     := raw::alloc(want.clone() + 1)
+    sa      := raw::alloc(16)
+    len_buf := raw::alloc(8)
+    raw::store(sa.clone(), 0, 0)
+    raw::store(sa.clone(), 8, 0)
+    raw::store(len_buf.clone(), 0, 16)
+    got := call6(sys_recvfrom(), fd, buf.clone(), want.clone(), 0, sa.clone(), len_buf.clone())
+    raw::free(len_buf, 8)
+    if got < 0 {
+        raw::free(buf, want + 1)
+        raw::free(sa, 16)
+        return tag_list, new_byte_list(0), tag_str, new_str(0), tag_int, 0, tag_err, os_error(got)
+    }
+    out       := bytes_list_from_buf(buf.clone(), got)
+    peer_ip   := format_ipv4(sa.clone() + 4)
+    peer_port := raw::load_byte(sa.clone(), 2) * 256 + raw::load_byte(sa.clone(), 3)
+    raw::free(buf, want + 1)
+    raw::free(sa, 16)
+    return tag_list, out, tag_str, peer_ip, tag_int, peer_port, tag_err, 0
+}
+
+func unix_connect(path_tag: int, path: int) (int, int, int, int) {
+    plen := str_len(path.clone())
+    if plen == 0 || plen > 107 {
+        return tag_int, -1, tag_err, message("unix socket path length invalid")
+    }
+    sa := raw::alloc(112)
+    for i := 0; i < 112; i = i + 8 { raw::store(sa.clone(), i, 0) }
+    raw::store_byte(sa.clone(), 0, 1)
+    raw::store_byte(sa.clone(), 1, 0)
+    addrlen := 0
+    if str_byte(path.clone(), 0) == 64 {
+        # Linux abstract namespace socket ("@name" -> "\0name").
+        raw::store_byte(sa.clone(), 2, 0)
+        for i := 1; i < plen; i = i + 1 {
+            raw::store_byte(sa.clone(), 2 + i.clone(), str_byte(path.clone(), i))
+        }
+        addrlen = 2 + plen
+    } else {
+        for i := 0; i < plen; i = i + 1 {
+            b := str_byte(path.clone(), i.clone())
+            if b == 0 {
+                raw::free(sa, 112)
+                return tag_int, -1, tag_err, message("unix socket path contained NUL byte")
+            }
+            raw::store_byte(sa.clone(), 2 + i, b)
+        }
+        raw::store_byte(sa.clone(), 2 + plen.clone(), 0)
+        addrlen = 2 + plen + 1
+    }
+    # AF_UNIX (1), SOCK_STREAM (1) | SOCK_CLOEXEC (524288)
+    fd := call(sys_socket(), 1, 524289, 0, 0)
+    if fd < 0 {
+        raw::free(sa, 112)
+        return tag_int, -1, tag_err, os_error(fd)
+    }
+    cres := call(sys_connect(), fd.clone(), sa.clone(), addrlen, 0)
+    raw::free(sa, 112)
+    if cres < 0 {
+        call(sys_close(), fd, 0, 0, 0)
+        return tag_int, -1, tag_err, os_error(cres)
+    }
+    return tag_int, fd, tag_err, 0
+}
+
+func sock_read(fd_tag: int, fd: int, max_tag: int, max_len: int) (int, int, int, int) {
+    if fd_tag == tag_big || max_tag == tag_big || max_len < 0 {
+        return tag_list, new_byte_list(0), tag_err, message("invalid socket read length")
+    }
+    want := max_len
+    if want == 0 { return tag_list, new_byte_list(0), tag_err, 0 }
+    if want > 1048576 { want = 1048576 }
+    buf := raw::alloc(want.clone() + 1)
+    got := call6(sys_recvfrom(), fd, buf.clone(), want.clone(), 0, 0, 0)
+    if got < 0 {
+        raw::free(buf, want + 1)
+        return tag_list, new_byte_list(0), tag_err, os_error(got)
+    }
+    out := bytes_list_from_buf(buf.clone(), got)
+    raw::free(buf, want + 1)
+    return tag_list, out, tag_err, 0
+}
+
+func sock_write(fd_tag: int, fd: int, data_tag: int, data: int) (int, int, int, int) {
+    if fd_tag == tag_big { return tag_int, 0, tag_err, message("invalid socket descriptor") }
+    buf, length, owned := bytes_ptr_or_buf(data)
+    if length == 0 {
+        if owned == 1 { raw::free(buf, 1) }
+        return tag_int, 0, tag_err, 0
+    }
+    # MSG_NOSIGNAL = 16384 prevents SIGPIPE process termination on closed peer.
+    sent := call6(sys_sendto(), fd, buf.clone(), length.clone(), 16384, 0, 0)
+    if owned == 1 { raw::free(buf, length + 1) }
+    if sent < 0 { return tag_int, 0, tag_err, os_error(sent) }
+    return tag_int, sent, tag_err, 0
+}
+
+func sock_poll(
+    fd_tag:  int,
+    fd:      int,
+    ev_tag:  int,
+    events:  int,
+    to_tag:  int,
+    timeout: int
+) (int, int, int, int) {
+    if fd_tag == tag_big || ev_tag == tag_big || to_tag == tag_big {
+        return tag_int, 0, tag_err, message("invalid poll arguments")
+    }
+    pfd := raw::alloc(8)
+    raw::store(pfd.clone(), 0, 0)
+    fd_u32 := raw::bit_and(fd, 4294967295)
+    ev_u16 := raw::bit_and(events, 65535)
+    raw::store(pfd.clone(), 0, raw::bit_or(fd_u32, raw::bit_shl(ev_u16, 32)))
+    ts := 0
+    if timeout >= 0 {
+        ts = raw::alloc(16)
+        raw::store(ts.clone(), 0, timeout.clone() / 1000)
+        raw::store(ts.clone(), 8, (timeout % 1000) * 1000000)
+    }
+    ready   := call5(sys_ppoll(), pfd.clone(), 1, ts.clone(), 0, 8)
+    revents := raw::bit_and(raw::bit_shr(raw::load(pfd.clone(), 0), 48), 65535)
+    raw::free(pfd, 8)
+    if ts != 0 { raw::free(ts, 16) }
+    if ready < 0 { return tag_int, 0, tag_err, os_error(ready) }
+    return tag_int, revents, tag_err, 0
+}
+
+func sock_poll_many(
+    fds_tag: int,
+    fds:     int,
+    evs_tag: int,
+    evs:     int,
+    to_tag:  int,
+    timeout: int
+) (int, int, int, int) {
+    if to_tag == tag_big { return tag_list, new_list(0), tag_err, message("invalid poll timeout") }
+    n := raw::load(fds.clone(), 8)
+    m := raw::load(evs.clone(), 8)
+    if n != m { return tag_list, new_list(0), tag_err, message("poll fds and events length mismatch") }
+    if n == 0 { return tag_list, new_list(0), tag_err, 0 }
+    pfds := raw::alloc(8 * n.clone())
+    for i := 0; i < n; i = i + 1 {
+        fd_v := raw::bit_and(raw::load(fds.clone(), 40 + 16 * i.clone()), 4294967295)
+        ev_v := raw::bit_and(raw::load(evs.clone(), 40 + 16 * i.clone()), 65535)
+        raw::store(pfds.clone(), 8 * i, raw::bit_or(fd_v, raw::bit_shl(ev_v, 32)))
+    }
+    ts := 0
+    if timeout >= 0 {
+        ts = raw::alloc(16)
+        raw::store(ts.clone(), 0, timeout.clone() / 1000)
+        raw::store(ts.clone(), 8, (timeout % 1000) * 1000000)
+    }
+    ready := call5(sys_ppoll(), pfds.clone(), n.clone(), ts.clone(), 0, 8)
+    if ts != 0 { raw::free(ts, 16) }
+    if ready < 0 {
+        raw::free(pfds, 8 * n)
+        return tag_list, new_list(0), tag_err, os_error(ready)
+    }
+    out := new_list(n.clone())
+    for i := 0; i < n; i = i + 1 {
+        rev := raw::bit_and(raw::bit_shr(raw::load(pfds.clone(), 8 * i.clone()), 48), 65535)
+        raw::store(out.clone(), 32 + 16 * i.clone(), tag_int)
+        raw::store(out.clone(), 40 + 16 * i, rev)
+    }
+    raw::store(out.clone(), 8, n.clone())
+    raw::free(pfds, 8 * n)
+    return tag_list, out, tag_err, 0
+}
+
+func sock_close(fd_tag: int, fd: int) (int, int) {
+    return fd_close(fd_tag, fd)
+}
+
+func sock_shutdown(fd_tag: int, fd: int, how_tag: int, how: int) (int, int) {
+    if fd_tag == tag_big || how_tag == tag_big || how < 0 || how > 2 {
+        return tag_err, message("invalid shutdown arguments")
+    }
+    res := call(sys_shutdown(), fd, how, 0, 0)
+    if res < 0 { return tag_err, os_error(res) }
+    return tag_err, 0
+}
+
+func store_u32_le(ptr: int, off: int, val: int) {
+    for i := 0; i < 4; i = i + 1 {
+        raw::store_byte(ptr.clone(), off.clone() + i.clone(),
+                raw::bit_and(raw::bit_shr(val.clone(), 8 * i), 255))
+    }
+}
+
+func load_u32_le(ptr: int, off: int) int {
+    acc := 0
+    for i := 0; i < 4; i = i + 1 {
+        b := raw::load_byte(ptr.clone(), off.clone() + i.clone())
+        acc = raw::bit_or(acc, raw::bit_shl(b, 8 * i))
+    }
+    return acc
+}
+
+func store_u64_le(ptr: int, off: int, val: int) {
+    for i := 0; i < 8; i = i + 1 {
+        raw::store_byte(ptr.clone(), off.clone() + i.clone(),
+                raw::bit_and(raw::bit_shr(val.clone(), 8 * i), 255))
+    }
+}
+
+func load_u64_le(ptr: int, off: int) int {
+    acc := 0
+    for i := 0; i < 8; i = i + 1 {
+        b := raw::load_byte(ptr.clone(), off.clone() + i.clone())
+        acc = raw::bit_or(acc, raw::bit_shl(b, 8 * i))
+    }
+    return acc
+}
+
+func sock_set_nonblock(fd_tag: int, fd: int, nb_tag: int, nb: int) (int, int) {
+    if fd_tag == tag_big || nb_tag == tag_big || fd < 0 {
+        return tag_err, message("invalid nonblocking socket arguments")
+    }
+    # F_GETFL = 3, F_SETFL = 4, O_NONBLOCK = 2048
+    flags := call(sys_fcntl(), fd.clone(), 3, 0, 0)
+    if flags < 0 { return tag_err, os_error(flags) }
+    new_flags := flags
+    if nb != 0 {
+        new_flags = raw::bit_or(new_flags, 2048)
+    } else if raw::bit_and(new_flags.clone(), 2048) != 0 {
+        new_flags = new_flags - 2048
+    }
+    res := call(sys_fcntl(), fd, 4, new_flags, 0)
+    if res < 0 { return tag_err, os_error(res) }
+    return tag_err, 0
+}
+
+func epoll_create() (int, int, int, int) {
+    # EPOLL_CLOEXEC = 524288
+    epfd := call(sys_epoll_create1(), 524288, 0, 0, 0)
+    if epfd < 0 { return tag_int, -1, tag_err, os_error(epfd) }
+    return tag_int, epfd, tag_err, 0
+}
+
+func epoll_ctl(
+    ep_tag:  int,
+    epfd:    int,
+    op_tag:  int,
+    op:      int,
+    fd_tag:  int,
+    fd:      int,
+    ev_tag:  int,
+    events:  int,
+    tok_tag: int,
+    token:   int
+) (int, int) {
+    if ep_tag == tag_big || op_tag == tag_big || fd_tag == tag_big || ev_tag == tag_big ||
+            tok_tag == tag_big || epfd < 0 || fd < 0 || op < 1 || op > 3 {
+        return tag_err, message("invalid epoll_ctl arguments")
+    }
+    ev := raw::alloc(16)
+    raw::store(ev.clone(), 0, 0)
+    raw::store(ev.clone(), 8, 0)
+    store_u32_le(ev.clone(), 0, events)
+    store_u64_le(ev.clone(), epoll_event_data_off(), token)
+    res := call(sys_epoll_ctl(), epfd, op, fd, ev.clone())
+    raw::free(ev, 16)
+    if res < 0 { return tag_err, os_error(res) }
+    return tag_err, 0
+}
+
+func epoll_wait(
+    ep_tag:     int,
+    epfd:       int,
+    max_tag:    int,
+    max_events: int,
+    to_tag:     int,
+    timeout_ms: int
+) (int, int, int, int, int, int) {
+    if ep_tag == tag_big || max_tag == tag_big || to_tag == tag_big || epfd < 0 {
+        return tag_list, new_list(0), tag_list, new_list(0), tag_err,
+                message("invalid epoll_wait arguments")
+    }
+    want := max_events
+    if want < 1 { want = 64 }
+    if want > 1024 { want = 1024 }
+    to     := if timeout_ms < 0 { -1 } else { timeout_ms }
+    stride := epoll_event_stride()
+    doff   := epoll_event_data_off()
+    buf_sz := stride.clone() * want.clone()
+    buf    := raw::alloc(buf_sz.clone())
+    ready  := call6(sys_epoll_pwait(), epfd, buf.clone(), want, to, 0, 8)
+    if ready < 0 {
+        raw::free(buf, buf_sz)
+        return tag_list, new_list(0), tag_list, new_list(0), tag_err, os_error(ready)
+    }
+    toks := new_list(ready.clone())
+    evs  := new_list(ready.clone())
+    for i := 0; i < ready; i = i + 1 {
+        base  := i.clone() * stride.clone()
+        ev_v  := load_u32_le(buf.clone(), base.clone())
+        tok_v := load_u64_le(buf.clone(), base + doff.clone())
+        raw::store(toks.clone(), 32 + 16 * i.clone(), tag_int)
+        raw::store(toks.clone(), 40 + 16 * i.clone(), tok_v)
+        raw::store(evs.clone(), 32 + 16 * i.clone(), tag_int)
+        raw::store(evs.clone(), 40 + 16 * i, ev_v)
+    }
+    raw::store(toks.clone(), 8, ready.clone())
+    raw::store(evs.clone(), 8, ready)
+    raw::free(buf, buf_sz)
+    return tag_list, toks, tag_list, evs, tag_err, 0
+}
+
+func tcp_accept_nb(fd_tag: int, fd: int) (int, int, int, int, int, int, int, int, int, int) {
+    if fd_tag == tag_big || fd < 0 {
+        return tag_int, -1, tag_str, new_str(0), tag_int, 0, tag_bool, 0, tag_err,
+                message("invalid listener descriptor")
+    }
+    sa      := raw::alloc(16)
+    len_buf := raw::alloc(8)
+    raw::store(sa.clone(), 0, 0)
+    raw::store(sa.clone(), 8, 0)
+    raw::store(len_buf.clone(), 0, 16)
+    # SOCK_CLOEXEC (524288) | SOCK_NONBLOCK (2048) = 526336
+    cfd := call(sys_accept4(), fd, sa.clone(), len_buf.clone(), 526336)
+    raw::free(len_buf, 8)
+    if cfd == -11 {
+        raw::free(sa, 16)
+        return tag_int, -1, tag_str, new_str(0), tag_int, 0, tag_bool, 1, tag_err, 0
+    }
+    if cfd < 0 {
+        raw::free(sa, 16)
+        return tag_int, -1, tag_str, new_str(0), tag_int, 0, tag_bool, 0, tag_err, os_error(cfd)
+    }
+    # IPPROTO_TCP (6), TCP_NODELAY (1)
+    set_sockopt_int(cfd.clone(), 6, 1, 1)
+    peer_ip   := format_ipv4(sa.clone() + 4)
+    peer_port := raw::load_byte(sa.clone(), 2) * 256 + raw::load_byte(sa.clone(), 3)
+    raw::free(sa, 16)
+    return tag_int, cfd, tag_str, peer_ip, tag_int, peer_port, tag_bool, 0, tag_err, 0
+}
+
+func sock_read_nb(fd_tag: int, fd: int, max_tag: int, max_len: int) (int, int, int, int, int, int) {
+    if fd_tag == tag_big || max_tag == tag_big || max_len < 0 {
+        return tag_list, new_byte_list(0), tag_bool, 0, tag_err,
+                message("invalid socket read length")
+    }
+    want := max_len
+    if want == 0 { return tag_list, new_byte_list(0), tag_bool, 0, tag_err, 0 }
+    if want > 1048576 { want = 1048576 }
+    buf := raw::alloc(want.clone() + 1)
+    # MSG_DONTWAIT = 64
+    got := call6(sys_recvfrom(), fd, buf.clone(), want.clone(), 64, 0, 0)
+    if got == -11 {
+        raw::free(buf, want + 1)
+        return tag_list, new_byte_list(0), tag_bool, 1, tag_err, 0
+    }
+    if got < 0 {
+        raw::free(buf, want + 1)
+        return tag_list, new_byte_list(0), tag_bool, 0, tag_err, os_error(got)
+    }
+    out := bytes_list_from_buf(buf.clone(), got)
+    raw::free(buf, want + 1)
+    return tag_list, out, tag_bool, 0, tag_err, 0
+}
+
+func sock_write_nb(fd_tag: int, fd: int, data_tag: int, data: int) (int, int, int, int, int, int) {
+    if fd_tag == tag_big {
+        return tag_int, 0, tag_bool, 0, tag_err, message("invalid socket descriptor")
+    }
+    buf, length, owned := bytes_ptr_or_buf(data)
+    if length == 0 {
+        if owned == 1 { raw::free(buf, 1) }
+        return tag_int, 0, tag_bool, 0, tag_err, 0
+    }
+    # MSG_NOSIGNAL (16384) | MSG_DONTWAIT (64) = 16448
+    sent := call6(sys_sendto(), fd, buf.clone(), length.clone(), 16448, 0, 0)
+    if owned == 1 { raw::free(buf, length + 1) }
+    if sent == -11 { return tag_int, 0, tag_bool, 1, tag_err, 0 }
+    if sent < 0 { return tag_int, 0, tag_bool, 0, tag_err, os_error(sent) }
+    return tag_int, sent, tag_bool, 0, tag_err, 0
+}
+
+func fill_bytes(count_tag: int, count: int) (int, int, int, int) {
+    if count_tag == tag_big || count < 0 || count > 1048576 {
+        return tag_list, new_byte_list(0), tag_err, message("random byte count out of range")
+    }
+    if count == 0 { return tag_list, new_byte_list(0), tag_err, 0 }
+    buf    := raw::alloc(count.clone() + 1)
+    filled := 0
+    for filled < count {
+        got := call(sys_getrandom(), buf.clone() + filled.clone(), count.clone() - filled.clone(),
+                0, 0)
+        if got < 0 {
+            raw::free(buf, count + 1)
+            return tag_list, new_byte_list(0), tag_err, os_error(got)
+        }
+        if got == 0 {
+            raw::free(buf, count + 1)
+            return tag_list, new_byte_list(0), tag_err,
+                    message("entropy source returned zero bytes")
+        }
+        filled = filled + got
+    }
+    out := bytes_list_from_buf(buf.clone(), count.clone())
+    raw::free(buf, count + 1)
+    return tag_list, out, tag_err, 0
+}
+
+func float_to_bits(x_tag: int, x: int) (int, int) {
+    lo := raw::bit_and(x.clone(), 4294967295)
+    hi := raw::bit_and(raw::bit_shr(x, 32), 4294967295)
+    return u64_result(hi, lo)
+}
+
+func from_utf8(data_tag: int, data: int) (int, int, int, int) {
+    length := raw::load(data.clone(), 8)
+    st, sv, bt, ok := slice_str(data_tag, data, tag_int, 0, tag_int, length)
+    if ok == 0 {
+        raw::release(st, sv)
+        return tag_str, new_str(0), tag_err, message("stream did not contain valid UTF-8")
+    }
+    return st, sv, tag_err, 0
+}
+
+func bits_to_float(b_tag: int, b: int) (int, int) {
+    if b_tag == tag_int { return tag_float, b }
+    if b_tag != tag_big { return tag_float, 0 }
+    l0  := limb(b.clone(), 0)
+    l1  := limb(b.clone(), 1)
+    l2  := raw::bit_and(limb(b.clone(), 2), 15)
+    mag := raw::bit_or(l0, raw::bit_or(raw::bit_shl(l1, 30), raw::bit_shl(l2, 60)))
+    if negative_big(b) { mag = 0 - mag }
+    return tag_float, mag
+}
+
+func int_to_float(n_tag: int, n: int) (int, int) {
+    if n_tag == tag_big {
+        block := builder()
+        render_into(block.clone(), n_tag, n)
+        bits, ok := parse_float_bytes(raw::load(block.clone(), 0), raw::load(block.clone(), 8))
+        raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        if !ok { return tag_float, 0 }
+        return tag_float, bits
+    }
+    if n == 0 { return tag_float, 0 }
+    min_i64 := raw::bit_shl(1, 63)
+    if n == min_i64 {
+        return tag_float, raw::bit_or(min_i64, raw::bit_shl(1086, 52))
+    }
+    neg := n < 0
+    mag := if neg { 0 - n } else { n }
+    msb := 0
+    for bit := 62; bit >= 0; bit = bit - 1 {
+        if raw::bit_and(raw::bit_shr(mag.clone(), bit.clone()), 1) != 0 {
+            msb = bit
+            break
+        }
+    }
+    exp  := 1023 + msb.clone()
+    frac := 0
+    if msb <= 52 {
+        frac = raw::bit_shl(mag - raw::bit_shl(1, msb.clone()), 52 - msb)
+    } else {
+        shift   := msb - 52
+        shifted := raw::bit_shr(mag.clone(), shift.clone())
+        rem     := raw::bit_and(mag, raw::bit_shl(1, shift.clone()) - 1)
+        half    := raw::bit_shl(1, shift - 1)
+        if rem > half || (rem == half && raw::bit_and(shifted.clone(), 1) == 1) {
+            shifted = shifted + 1
+        }
+        if shifted >= 9007199254740992 {
+            shifted = raw::bit_shr(shifted, 1)
+            exp = exp + 1
+        }
+        frac = shifted - 4503599627370496
+    }
+    bits := raw::bit_or(raw::bit_shl(exp, 52), frac)
+    if neg { bits = raw::bit_or(bits, min_i64) }
+    return tag_float, bits
+}
+
+func float_to_int(x_tag: int, x: int) (int, int, int, int) {
+    sign     := raw::bit_and(raw::bit_shr(x.clone(), 63), 1)
+    exp_bits := raw::bit_and(raw::bit_shr(x.clone(), 52), 2047)
+    frac     := raw::bit_and(x, 4503599627370495)
+    if exp_bits == 2047 {
+        return tag_int, 0, tag_err, message("cannot convert NaN or infinity to int")
+    }
+    exp := exp_bits - 1023
+    if exp < 0 { return tag_int, 0, tag_err, 0 }
+    sig := raw::bit_or(4503599627370496, frac.clone())
+    if exp <= 52 {
+        mag := raw::bit_shr(sig, 52 - exp)
+        val := if sign == 1 { 0 - mag } else { mag }
+        return tag_int, val, tag_err, 0
+    }
+    if exp <= 62 {
+        mag := raw::bit_shl(sig, exp - 52)
+        val := if sign == 1 { 0 - mag } else { mag }
+        return tag_int, val, tag_err, 0
+    }
+    if exp == 63 && sign == 1 && frac == 0 {
+        return tag_int, raw::bit_shl(1, 63), tag_err, 0
+    }
+    cur_t := tag_int
+    cur_v := sig
+    rem   := exp - 52
+    for rem > 0 {
+        step := if rem > 30 { 30 } else { rem.clone() }
+        nt, nv := big_mul(cur_t.clone(), cur_v.clone(), tag_int, raw::bit_shl(1, step.clone()))
+        if cur_t == tag_big { raw::release(tag_big, cur_v) }
+        cur_t = nt
+        cur_v = nv
+        rem = rem - step
+    }
+    if sign == 1 {
+        nt, nv := big_neg(cur_t.clone(), cur_v.clone())
+        if cur_t == tag_big { raw::release(tag_big, cur_v) }
+        cur_t = nt
+        cur_v = nv
+    }
+    return cur_t, cur_v, tag_err, 0
+}

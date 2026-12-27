@@ -1,0 +1,7 @@
+func main() err {
+    if true {
+        return noerr
+    }
+    return noerr
+}
+func g (a: int) int { return a }

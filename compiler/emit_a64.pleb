@@ -1,0 +1,2430 @@
+# Emit AArch64 Linux code for IR functions, with the startup code and the
+# first runtime routines.
+#
+# Frames. A function's slot k holds its tag at [x29 - 16(k+1)] and payload
+# eight bytes above. The caller reserves 16 bytes per result, then pushes
+# each argument's tag and payload from last to first (so tag sits at [sp] and
+# payload at [sp+8]), matching argument i at [x29 + 16 + 16i] and result j at
+# [x29 + 16 + 16n + 16j] for n arguments. The prologue saves (x29, x30) at
+# [sp, #-16]!, sets x29 = sp, zeroes the frame, and copies arguments into
+# slots 0..n-1.
+#
+# Runtime routines take a left value in x0:x1 and a right value in x2:x3 and
+# return a value in x0:x1. x28 points at the globals page: the heap cursor at
+# +0, the heap limit at +8, the initial stack pointer at +16, and free list
+# heads at +64 + 8 * class. x16 and x17 are reserved for a64.pleb scratch use.
+# rt.retain preserves every register x0..x30. Every routine that calls another
+# routine via BL and returns via RET saves and restores (x29, x30).
+#
+# Static strings use the heap object layout: a refcount word (-1, never
+# freed), a length word and the bytes (padded to 8-byte alignment).
+
+import a64
+
+type Block = (str, list<byte>, list<(str, int, str)>)
+type Instr = (str, int, int, int, str, list<int>)
+type Function = (str, int, int, int, list<Instr>, list<str>)
+type Asm = (list<Block>, str, list<byte>, list<(str, int, str)>)
+
+# The checking build (hardening/check-storage.sh) sets this to 1: retain and
+# release then fault on an object whose count is already zero, and freed
+# blocks are never reused, so a stale reference keeps seeing count zero.
+const checked_storage = 0
+
+const tag_int    = 1
+const tag_byte   = 2
+const tag_bool   = 3
+const tag_float  = 4
+const tag_str    = 5
+const tag_err    = 6
+const tag_tuple  = 7
+const tag_list   = 8
+const tag_map    = 9
+const tag_struct = 10
+const tag_choice = 11
+const tag_opt    = 12
+const tag_ref    = 13
+const tag_big     = 14
+const tag_fn      = 15
+const tag_channel = 16
+const tag_thread  = 17
+
+const cond_eq = 0
+const cond_ne = 1
+const cond_mi = 4
+const cond_vs = 6
+const cond_hi = 8
+const cond_ls = 9
+const cond_ge = 10
+const cond_lt = 11
+const cond_gt = 12
+const cond_le = 13
+
+const x0  = 0
+const x1  = 1
+const x2  = 2
+const x3  = 3
+const x4  = 4
+const x5  = 5
+const x6  = 6
+const x7  = 7
+const x8  = 8
+const x9  = 9
+const x10 = 10
+const x11 = 11
+const x12 = 12
+const x13 = 13
+const x14 = 14
+const x16 = 16
+const x19 = 19
+const x28 = 28
+const x29 = 29
+const x30 = 30
+const sp  = 31
+const xzr = 31
+
+func tag_offset(slot: int) int { return -16 * (slot + 1) }
+func payload_offset(slot: int) int { return -16 * (slot + 1) + 8 }
+
+func load_value(asm: &mut Asm, tag: int, payload: int, slot: int) {
+    a64::load(asm, tag, x29, tag_offset(slot.clone()))
+    a64::load(asm, payload, x29, payload_offset(slot))
+}
+
+func store_value(asm: &mut Asm, slot: int, tag: int, payload: int) {
+    a64::store(asm, x29, tag_offset(slot.clone()), tag)
+    a64::store(asm, x29, payload_offset(slot), payload)
+}
+
+func operator_routine(operator: str) str {
+    if operator == "+" { return "rt.add" }
+    if operator == "-" { return "rt.sub" }
+    if operator == "*" { return "rt.mul" }
+    if operator == "/" { return "rt.div" }
+    if operator == "%" { return "rt.rem" }
+    if operator == "==" { return "rt.eq" }
+    if operator == "!=" { return "rt.ne" }
+    if operator == "<" { return "rt.lt" }
+    if operator == "<=" { return "rt.le" }
+    if operator == ">" { return "rt.gt" }
+    return "rt.ge"
+}
+
+# Slots whose static type can never hold a heap object skip refcounting.
+func counted(type_name: str) bool {
+    if type_name == "int" || type_name == "byte" || type_name == "bool" || type_name == "float" { return false }
+    if type_name.starts_with("func(") { return false }
+    # A borrowed temporary ("~T") reads a value owned elsewhere.
+    if type_name.starts_with("~") { return false }
+    return !type_name.starts_with("&mut ")
+}
+
+# Store x0:x1 into a slot. An owned value transfers its reference; a borrowed
+# one is retained first. The slot's previous value is released after the new
+# one is retained, so assigning a value to itself is safe.
+func assign(asm: &mut Asm, types: &list<str>, slot: int, owned: bool) {
+    if !counted(types[slot.clone()].clone()) {
+        store_value(asm, slot, x0, x1)
+        return
+    }
+    if !owned {
+        a64::call(asm, "rt.retain")
+    }
+    a64::push_pair(asm, x0, x1)
+    load_value(asm, x0, x1, slot.clone())
+    a64::call(asm, "rt.release")
+    a64::pop_pair(asm, x0, x1)
+    store_value(asm, slot, x0, x1)
+}
+
+func fcache_empty() list<int> {
+    return [-1, -1, -1, -1, -1, -1]
+}
+
+func fcache_clear(cache: &mut list<int>) {
+    for i := 0; i < 6; i = i + 1 { cache[i.clone()] = -1 }
+}
+
+func fcache_find(cache: &list<int>, slot: int) int {
+    idx := slot.clone() % 6
+    if cache[idx.clone()] == slot { return 2 + idx }
+    return -1
+}
+
+func fcache_evict(cache: &mut list<int>, slot: int) {
+    idx := slot.clone() % 6
+    if cache[idx.clone()] == slot { cache[idx] = -1 }
+}
+
+func compute_fixed_tags(code: &list<Instr>, types: &list<str>, arguments: int, frame: int) (list<int>, list<bool>) {
+    addrs: list<bool>
+    moved_src: list<bool>
+    tags: list<int>
+    for s := 0; s < frame; s = s + 1 {
+        addrs.push(false)
+        moved_src.push(false)
+        tags.push(0)
+    }
+    for idx := 0; idx < code.len(); idx = idx + 1 {
+        if code[idx.clone()].0 == "addr" && code[idx.clone()].2 >= 0 && code[idx.clone()].2 < frame {
+            addrs[code[idx.clone()].2.clone()] = true
+        }
+        if code[idx.clone()].0 == "move" && code[idx.clone()].2 >= 0 && code[idx.clone()].2 < frame {
+            moved_src[code[idx.clone()].2.clone()] = true
+        }
+    }
+    for s := arguments; s < frame; s = s + 1 {
+        if addrs[s.clone()] || moved_src[s.clone()] { continue }
+        ty := types[s.clone()].clone()
+        if ty == "float" { tags[s] = tag_float }
+        else if ty == "byte" { tags[s] = tag_byte }
+        else if ty == "bool" { tags[s] = tag_bool }
+    }
+    return tags, addrs
+}
+
+func function_blocks(function: Function, asm: &mut Asm, runtime: str, os: str) {
+    name, arguments, results, frame, code, types := function
+    fixed_tags, fn_addrs := compute_fixed_tags(&code, &types, arguments.clone(), frame.clone())
+    fcache     := fcache_empty()
+    a64::label(asm, name.clone())
+    a64::push_pair(asm, x29, x30)
+    a64::move(asm, x29, sp)
+    if frame > 0 {
+        a64::sub_imm(asm, sp, 16 * frame)
+        # Zero every slot so the first release of a slot sees the unit value.
+        a64::move(asm, x0, sp)
+        a64::set(asm, x1, frame.clone())
+        a64::call(asm, "rt.zero_slots")
+        for s := arguments.clone(); s < frame; s = s + 1 {
+            ft := fixed_tags[s.clone()].clone()
+            if ft != 0 {
+                a64::set(asm, x9, ft)
+                a64::store(asm, x29, tag_offset(s.clone()), x9)
+            }
+        }
+    }
+    for index := 0; index < arguments; index = index + 1 {
+        a64::load(asm, x0, x29, 16 + 16 * index)
+        a64::load(asm, x1, x29, 24 + 16 * index)
+        assign(asm, &types, index.clone(), false)
+    }
+    uid_seq := 0
+    for instr in code {
+        uid_seq = uid_seq + 1
+        uid := name.clone() + ".o" + uid_seq.to_str()
+        op, a, b, c, text, operands := instr
+        if op == "bytes-get" || op == "bytes-push-fast" || op == "bytes-set-fast" ||
+                op == "list-get" {
+            emit_bytes_op(asm, &types, &mut fcache, runtime.clone(), uid, op, a, b, c, operands)
+            continue
+        }
+        if op == "const" {
+            if fixed_tags[a.clone()] == b && b != 0 {
+                a64::set(asm, x1, c)
+                a64::store(asm, x29, payload_offset(a.clone()), x1)
+                fcache_evict(&mut fcache, a)
+            } else {
+                a64::set(asm, x0, b)
+                a64::set(asm, x1, c)
+                assign(asm, &types, a.clone(), true)
+                fcache_evict(&mut fcache, a)
+            }
+        } else if op == "str" {
+            a64::set(asm, x0, b)
+            a64::adr_label(asm, x1, "s" + c.to_str())
+            assign(asm, &types, a.clone(), true)
+            fcache_evict(&mut fcache, a)
+        } else if op == "fn-addr" {
+            a64::set(asm, x0, tag_fn)
+            a64::adr_label(asm, x1, text)
+            assign(asm, &types, a.clone(), true)
+            fcache_evict(&mut fcache, a)
+        } else if op == "copy" {
+            if types[a.clone()] == "float" && (types[b.clone()] == "float" || types[b.clone()] == "~float") {
+                sr := fcache_find(&fcache, b.clone())
+                if sr >= 0 {
+                    a64::fmov_d(asm, 0, sr)
+                } else {
+                    a64::load(asm, x9, x29, payload_offset(b.clone()))
+                    a64::fmov_to_d(asm, 0, x9)
+                }
+                if fixed_tags[a.clone()] != tag_float {
+                    a64::set(asm, x9, tag_float)
+                    a64::store(asm, x29, tag_offset(a.clone()), x9)
+                }
+                a64::fmov_from_d(asm, x9, 0)
+                a64::store(asm, x29, payload_offset(a.clone()), x9)
+                da := 2 + a.clone() % 6
+                a64::fmov_d(asm, da.clone(), 0)
+                fcache[da - 2] = a
+            } else {
+                load_value(asm, x0, x1, b)
+                assign(asm, &types, a.clone(), false)
+                fcache_evict(&mut fcache, a)
+            }
+        } else if op == "fbin" {
+            lr := fcache_find(&fcache, b.clone())
+            if lr >= 0 {
+                a64::fmov_d(asm, 0, lr)
+            } else {
+                a64::load(asm, x9, x29, payload_offset(b))
+                a64::fmov_to_d(asm, 0, x9)
+            }
+            rr := fcache_find(&fcache, c.clone())
+            if rr < 0 {
+                a64::load(asm, x9, x29, payload_offset(c))
+                a64::fmov_to_d(asm, 1, x9)
+                rr = 1
+            }
+            if text == "+" { a64::fadd_d(asm, 0, 0, rr) }
+            else if text == "-" { a64::fsub_d(asm, 0, 0, rr) }
+            else if text == "*" { a64::fmul_d(asm, 0, 0, rr) }
+            else { a64::fdiv_d(asm, 0, 0, rr) }
+            if fixed_tags[a.clone()] != tag_float {
+                a64::set(asm, x9, tag_float)
+                a64::store(asm, x29, tag_offset(a.clone()), x9)
+            }
+            a64::fmov_from_d(asm, x9, 0)
+            a64::store(asm, x29, payload_offset(a.clone()), x9)
+            da := 2 + a.clone() % 6
+            a64::fmov_d(asm, da.clone(), 0)
+            fcache[da - 2] = a
+        } else if op == "fneg" {
+            sr := fcache_find(&fcache, b.clone())
+            if sr >= 0 {
+                a64::fmov_from_d(asm, x9, sr)
+            } else {
+                a64::load(asm, x9, x29, payload_offset(b))
+            }
+            a64::set(asm, x10, -9223372036854775807 - 1)
+            a64::eor(asm, x9, x9, x10)
+            if fixed_tags[a.clone()] != tag_float {
+                a64::set(asm, x10, tag_float)
+                a64::store(asm, x29, tag_offset(a.clone()), x10)
+            }
+            a64::store(asm, x29, payload_offset(a.clone()), x9)
+            da := 2 + a.clone() % 6
+            a64::fmov_to_d(asm, da.clone(), x9)
+            fcache[da - 2] = a
+        } else if op == "fbranch-cmp" {
+            parts := text.split(" ")
+            cmp_op := parts[0].clone()
+            yes := parts[1].clone()
+            no  := parts[2].clone()
+            lr := fcache_find(&fcache, b.clone())
+            if lr < 0 {
+                a64::load(asm, x9, x29, payload_offset(b))
+                a64::fmov_to_d(asm, 0, x9)
+                lr = 0
+            }
+            rr := fcache_find(&fcache, c.clone())
+            if rr < 0 {
+                a64::load(asm, x9, x29, payload_offset(c))
+                a64::fmov_to_d(asm, 1, x9)
+                rr = 1
+            }
+            a64::fcmp_d(asm, lr, rr)
+            fc := cond_ge
+            if cmp_op == "<" { fc = cond_mi }
+            else if cmp_op == "<=" { fc = cond_ls }
+            else if cmp_op == ">" { fc = cond_gt }
+            else if cmp_op == "==" { fc = cond_eq }
+            else if cmp_op == "!=" { fc = cond_ne }
+            a64::branch(asm, fc, yes)
+            a64::jump(asm, no)
+        } else if op == "branch-err" {
+            targets := text.split(" ")
+            a64::load(asm, x9, x29, payload_offset(a))
+            a64::tst(asm, x9, x9)
+            if b == 1 {
+                a64::branch(asm, cond_ne, targets[0].clone())
+            } else {
+                a64::branch(asm, cond_eq, targets[0].clone())
+            }
+            a64::jump(asm, targets[1].clone())
+        } else if op == "bbin" {
+            a64::load(asm, x9, x29, payload_offset(b))
+            a64::load(asm, x10, x29, payload_offset(c))
+            if text == "+" { a64::add(asm, x9, x9, x10) }
+            else if text == "-" { a64::sub(asm, x9, x9, x10) }
+            else { a64::mul(asm, x9, x9, x10) }
+            a64::and_byte(asm, x9, x9)
+            if fixed_tags[a.clone()] != tag_byte {
+                a64::set(asm, x10, tag_byte)
+                a64::store(asm, x29, tag_offset(a.clone()), x10)
+            }
+            a64::store(asm, x29, payload_offset(a), x9)
+        } else if op == "ubranch-cmp" {
+            parts := text.split(" ")
+            cmp_op := parts[0].clone()
+            cond := cond_ge
+            if cmp_op == "<" { cond = cond_lt }
+            else if cmp_op == "<=" { cond = cond_le }
+            else if cmp_op == ">" { cond = cond_gt }
+            else if cmp_op == "==" { cond = cond_eq }
+            else if cmp_op == "!=" { cond = cond_ne }
+            a64::load(asm, x9, x29, payload_offset(b))
+            a64::load(asm, x10, x29, payload_offset(c))
+            a64::cmp(asm, x9, x10)
+            a64::branch(asm, cond, parts[1].clone())
+            a64::jump(asm, parts[2].clone())
+        } else if op == "ibin" {
+            mask := operands[0].clone()
+            wrap := mask >= 4
+            both_i64 := (mask % 4) == 3
+            if !both_i64 {
+                load_value(asm, x0, x1, b.clone())
+                load_value(asm, x2, x3, c.clone())
+                a64::cmp_imm(asm, x0, tag_int)
+                a64::branch(asm, cond_ne, uid.clone() + ".slow")
+                a64::cmp_imm(asm, x2, tag_int)
+                a64::branch(asm, cond_ne, uid.clone() + ".slow")
+            } else {
+                a64::load(asm, x1, x29, payload_offset(b.clone()))
+                a64::load(asm, x3, x29, payload_offset(c.clone()))
+            }
+            if text == "+" {
+                if wrap { a64::add(asm, x9, x1, x3) }
+                else {
+                    a64::adds(asm, x9, x1, x3)
+                    a64::branch(asm, cond_vs, uid.clone() + ".slow")
+                }
+            } else if text == "-" {
+                if wrap { a64::sub(asm, x9, x1, x3) }
+                else {
+                    a64::subs(asm, x9, x1, x3)
+                    a64::branch(asm, cond_vs, uid.clone() + ".slow")
+                }
+            } else {
+                a64::mul(asm, x9, x1, x3)
+                if !wrap {
+                    a64::smulh(asm, x10, x1, x3)
+                    a64::asr_imm(asm, x11, x9, 63)
+                    a64::cmp(asm, x10, x11)
+                    a64::branch(asm, cond_ne, uid.clone() + ".slow")
+                }
+            }
+            a64::set(asm, x10, tag_int)
+            store_value(asm, a.clone(), x10, x9)
+            if !both_i64 || !wrap {
+                a64::jump(asm, uid.clone() + ".done")
+                a64::label(asm, uid.clone() + ".slow")
+                load_value(asm, x0, x1, b)
+                load_value(asm, x2, x3, c)
+                a64::call(asm, operator_routine(text))
+                assign(asm, &types, a, true)
+                a64::label(asm, uid + ".done")
+            }
+        } else if op == "idivrem" {
+            mask := operands[0].clone()
+            safe_div := operands[1].clone()
+            both_i64 := (mask % 4) == 3
+            if !both_i64 {
+                load_value(asm, x0, x1, b.clone())
+                load_value(asm, x2, x3, c.clone())
+                a64::cmp_imm(asm, x0, tag_int)
+                a64::branch(asm, cond_ne, uid.clone() + ".slow")
+                a64::cmp_imm(asm, x2, tag_int)
+                a64::branch(asm, cond_ne, uid.clone() + ".slow")
+            } else {
+                a64::load(asm, x1, x29, payload_offset(b.clone()))
+                a64::load(asm, x3, x29, payload_offset(c.clone()))
+            }
+            if safe_div == 0 {
+                a64::tst(asm, x3, x3)
+                a64::branch(asm, cond_eq, "rt.divide-by-zero")
+                a64::cmp_imm(asm, x3, -1)
+                a64::branch(asm, cond_ne, uid.clone() + ".div")
+                a64::set(asm, x9, -9223372036854775807 - 1)
+                a64::cmp(asm, x1, x9)
+                a64::branch(asm, cond_eq, uid.clone() + ".slow")
+                a64::label(asm, uid.clone() + ".div")
+            }
+            a64::sdiv(asm, x9, x1, x3)
+            if text == "%" { a64::msub(asm, x9, x9, x3, x1) }
+            a64::set(asm, x10, tag_int)
+            store_value(asm, a.clone(), x10, x9)
+            if !both_i64 || safe_div == 0 {
+                a64::jump(asm, uid.clone() + ".done")
+                a64::label(asm, uid.clone() + ".slow")
+                load_value(asm, x0, x1, b)
+                load_value(asm, x2, x3, c)
+                a64::call(asm, operator_routine(text))
+                assign(asm, &types, a, true)
+                a64::label(asm, uid + ".done")
+            }
+        } else if op == "ibranch-cmp" {
+            parts := text.split(" ")
+            cmp_op := parts[0].clone()
+            yes := parts[1].clone()
+            no  := parts[2].clone()
+            cond := cond_ge
+            if cmp_op == "<" { cond = cond_lt }
+            else if cmp_op == "<=" { cond = cond_le }
+            else if cmp_op == ">" { cond = cond_gt }
+            else if cmp_op == "==" { cond = cond_eq }
+            else if cmp_op == "!=" { cond = cond_ne }
+            both_i64 := (a % 4) == 3
+            if !both_i64 {
+                load_value(asm, x0, x1, b.clone())
+                load_value(asm, x2, x3, c.clone())
+                a64::cmp_imm(asm, x0, tag_int)
+                a64::branch(asm, cond_ne, uid.clone() + ".slow")
+                a64::cmp_imm(asm, x2, tag_int)
+                a64::branch(asm, cond_ne, uid.clone() + ".slow")
+                a64::cmp(asm, x1, x3)
+                a64::branch(asm, cond, yes.clone())
+                a64::jump(asm, no.clone())
+                a64::label(asm, uid + ".slow")
+                a64::call(asm, operator_routine(cmp_op))
+                a64::tst(asm, x1, x1)
+                a64::branch(asm, cond_ne, yes)
+                a64::jump(asm, no)
+            } else {
+                a64::load(asm, x9, x29, payload_offset(b))
+                a64::load(asm, x10, x29, payload_offset(c))
+                a64::cmp(asm, x9, x10)
+                a64::branch(asm, cond, yes)
+                a64::jump(asm, no)
+            }
+        } else if op == "len-fast" {
+            a64::load(asm, x9, x29, payload_offset(b))
+            a64::load(asm, x1, x9, 8)
+            a64::set(asm, x0, tag_int)
+            store_value(asm, a.clone(), x0, x1)
+            fcache_evict(&mut fcache, a)
+        } else if op == "list-push-fast" {
+            a64::load(asm, x9, x29, payload_offset(a.clone()))
+            a64::load(asm, x10, x9, 8)
+            a64::load(asm, x11, x9, 16)
+            a64::cmp(asm, x10, x11)
+            a64::branch(asm, cond_lt, uid.clone() + ".ok")
+            a64::move(asm, x0, x9)
+            a64::call(asm, "rt.list_grow")
+            a64::store(asm, x29, payload_offset(a.clone()), x0)
+            a64::move(asm, x9, x0)
+            a64::load(asm, x10, x9, 8)
+            a64::label(asm, uid + ".ok")
+            load_value(asm, x0, x1, b.clone())
+            bt := types[b].clone()
+            if bt != "int" && bt != "byte" && bt != "bool" && bt != "float" && bt != "unit" {
+                a64::call(asm, "rt.retain")
+            }
+            a64::lsl_imm(asm, x11, x10, 4)
+            a64::add(asm, x11, x11, x9)
+            a64::store(asm, x11, 32, x0)
+            a64::store(asm, x11, 40, x1)
+            a64::add_imm(asm, x10, 1)
+            a64::store(asm, x9, 8, x10)
+            fcache_clear(&mut fcache)
+        } else if op == "return-fast" {
+            rcount: list<int>
+            for s := 0; s < frame; s = s + 1 {
+                rcount.push(0)
+            }
+            for slot in operands.clone() {
+                if slot >= 0 && slot < frame { rcount[slot] = rcount[slot.clone()] + 1 }
+            }
+            for slot, index in operands {
+                if slot >= 0 && slot < frame && counted(types[slot.clone()].clone()) &&
+                        !fn_addrs[slot.clone()] && rcount[slot.clone()] == 1 {
+                    load_value(asm, x0, x1, slot.clone())
+                    a64::store(asm, x29, 16 + 16 * arguments + 16 * index, x0)
+                    a64::store(asm, x29, 24 + 16 * arguments + 16 * index, x1)
+                    a64::set(asm, x9, 0)
+                    a64::store(asm, x29, tag_offset(slot.clone()), x9)
+                    a64::store(asm, x29, payload_offset(slot), x9)
+                } else {
+                    load_value(asm, x0, x1, slot)
+                    a64::call(asm, "rt.retain")
+                    a64::store(asm, x29, 16 + 16 * arguments + 16 * index, x0)
+                    a64::store(asm, x29, 24 + 16 * arguments + 16 * index, x1)
+                }
+            }
+            for slot := 0; slot < frame; slot = slot + 1 {
+                if counted(types[slot.clone()].clone()) {
+                    load_value(asm, x0, x1, slot.clone())
+                    a64::call(asm, "rt.release")
+                }
+            }
+            a64::move(asm, sp, x29)
+            a64::pop_pair(asm, x29, x30)
+            a64::ret(asm)
+        } else if op == "binary" {
+            load_value(asm, x0, x1, b)
+            load_value(asm, x2, x3, c)
+            a64::call(asm, operator_routine(text))
+            assign(asm, &types, a, true)
+        } else if op == "not" {
+            load_value(asm, x0, x1, b)
+            a64::set(asm, x9, 1)
+            a64::eor(asm, x1, x1, x9)
+            a64::set(asm, x0, tag_bool)
+            assign(asm, &types, a, true)
+        } else if op == "neg" {
+            load_value(asm, x0, x1, b)
+            a64::call(asm, "rt.neg")
+            assign(asm, &types, a, true)
+        } else if op == "addr" {
+            a64::lea(asm, x1, x29, tag_offset(b))
+            a64::set(asm, x0, tag_ref)
+            assign(asm, &types, a, true)
+        } else if op == "load-ref" {
+            a64::load(asm, x9, x29, payload_offset(b))
+            a64::load(asm, x0, x9, 0)
+            a64::load(asm, x1, x9, 8)
+            assign(asm, &types, a.clone(), false)
+            fcache_evict(&mut fcache, a)
+        } else if op == "store-ref" {
+            # Retain the new value, release the cell's old value, then store.
+            load_value(asm, x0, x1, b.clone())
+            a64::call(asm, "rt.retain")
+            a64::load(asm, x9, x29, payload_offset(a))
+            a64::push_one(asm, x9)
+            a64::load(asm, x0, x9, 0)
+            a64::load(asm, x1, x9, 8)
+            a64::call(asm, "rt.release")
+            a64::pop_one(asm, x9)
+            load_value(asm, x0, x1, b)
+            a64::store(asm, x9, 0, x0)
+            a64::store(asm, x9, 8, x1)
+            fcache_clear(&mut fcache)
+        } else if op == "label" {
+            fcache_clear(&mut fcache)
+            a64::label(asm, text)
+        } else if op == "jump" {
+            a64::jump(asm, text)
+        } else if op == "branch" {
+            targets := text.split(" ")
+            a64::load(asm, x9, x29, payload_offset(a))
+            a64::tst(asm, x9, x9)
+            a64::branch(asm, cond_ne, targets[0].clone())
+            a64::jump(asm, targets[1].clone())
+        } else if op == "call" {
+            if c > 0 { a64::sub_imm(asm, sp, 16 * c) }
+            for index := operands.len() - 1; index >= 0; index = index - 1 {
+                argument := operands[index.clone()].clone()
+                load_value(asm, x9, x10, argument)
+                a64::push_pair(asm, x9, x10)
+            }
+            a64::call(asm, text)
+            if operands.len() > 0 { a64::add_imm(asm, sp, 16 * operands.len()) }
+            # The callee retained each result for the caller.
+            for index := 0; index < c; index = index + 1 {
+                a64::load(asm, x0, sp, 16 * index)
+                a64::load(asm, x1, sp, 16 * index + 8)
+                assign(asm, &types, b + index, true)
+            }
+            if c > 0 { a64::add_imm(asm, sp, 16 * c) }
+            fcache_clear(&mut fcache)
+        } else if op == "call-indirect" {
+            a64::load(asm, x9, x29, tag_offset(a.clone()))
+            a64::cmp_imm(asm, x9, tag_fn)
+            a64::branch(asm, cond_ne, "rt.not-callable")
+            if c > 0 { a64::sub_imm(asm, sp, 16 * c) }
+            for index := operands.len() - 1; index >= 0; index = index - 1 {
+                argument := operands[index.clone()].clone()
+                load_value(asm, x9, x10, argument)
+                a64::push_pair(asm, x9, x10)
+            }
+            a64::load(asm, x9, x29, payload_offset(a))
+            a64::blr(asm, x9)
+            if operands.len() > 0 { a64::add_imm(asm, sp, 16 * operands.len()) }
+            for index := 0; index < c; index = index + 1 {
+                a64::load(asm, x0, sp, 16 * index)
+                a64::load(asm, x1, sp, 16 * index + 8)
+                assign(asm, &types, b + index, true)
+            }
+            if c > 0 { a64::add_imm(asm, sp, 16 * c) }
+            fcache_clear(&mut fcache)
+        } else if op == "return" {
+            for slot, index in operands {
+                load_value(asm, x0, x1, slot)
+                a64::call(asm, "rt.retain")
+                a64::store(asm, x29, 16 + 16 * arguments + 16 * index, x0)
+                a64::store(asm, x29, 24 + 16 * arguments + 16 * index, x1)
+            }
+            for slot := 0; slot < frame; slot = slot + 1 {
+                if counted(types[slot.clone()].clone()) {
+                    load_value(asm, x0, x1, slot.clone())
+                    a64::call(asm, "rt.release")
+                }
+            }
+            a64::move(asm, sp, x29)
+            a64::pop_pair(asm, x29, x30)
+            a64::ret(asm)
+        } else if op == "print" {
+            a64::set(asm, x0, b)
+            a64::load(asm, x1, x29, payload_offset(c))
+            a64::call(asm, "rt.print")
+            assign(asm, &types, a, true)
+        } else if op == "to_str" {
+            load_value(asm, x0, x1, b)
+            a64::call(asm, "rt.to_str")
+            assign(asm, &types, a, true)
+        } else if op == "clear" {
+            # Drop a temporary at the end of its statement.
+            if counted(types[a.clone()].clone()) {
+                load_value(asm, x0, x1, a.clone())
+                a64::call(asm, "rt.release")
+                a64::set(asm, x9, 0)
+                a64::store(asm, x29, tag_offset(a.clone()), x9)
+                a64::store(asm, x29, payload_offset(a), x9)
+            }
+        } else if op == "move" {
+            # Transfer a temporary's reference without counting it twice.
+            load_value(asm, x0, x1, b.clone())
+            assign(asm, &types, a.clone(), true)
+            a64::set(asm, x9, 0)
+            a64::store(asm, x29, tag_offset(b.clone()), x9)
+            a64::store(asm, x29, payload_offset(b.clone()), x9)
+            fcache_evict(&mut fcache, a)
+            fcache_evict(&mut fcache, b)
+        } else if op == "rt" {
+            # A runtime function written in Pleb takes each value as two int
+            # arguments (tag, payload) and returns each result the same way.
+            if c > 0 { a64::sub_imm(asm, sp, 32 * c) }
+            for index := operands.len() - 1; index >= 0; index = index - 1 {
+                argument := operands[index.clone()].clone()
+                push_word(asm, payload_offset(argument.clone()))
+                push_word(asm, tag_offset(argument))
+            }
+            a64::call(asm, text)
+            if operands.len() > 0 { a64::add_imm(asm, sp, 32 * operands.len()) }
+            for index := 0; index < c; index = index + 1 {
+                a64::load(asm, x0, sp, 32 * index + 8)
+                a64::load(asm, x1, sp, 32 * index + 24)
+                assign(asm, &types, b + index, true)
+            }
+            if c > 0 { a64::add_imm(asm, sp, 32 * c) }
+            fcache_clear(&mut fcache)
+        } else if op == "record" {
+            record(asm, &types, a.clone(), b, c, text, operands)
+            fcache_evict(&mut fcache, a)
+        } else if op == "field" {
+            # Read the value at byte offset c of the object in slot b. Only
+            # an absent option has a null payload.
+            a64::load(asm, x9, x29, payload_offset(b))
+            a64::tst(asm, x9, x9)
+            a64::branch(asm, cond_eq, "rt.field-missing")
+            a64::load(asm, x0, x9, c.clone())
+            a64::load(asm, x1, x9, c + 8)
+            assign(asm, &types, a.clone(), false)
+            fcache_evict(&mut fcache, a)
+        } else if op == "variant" {
+            a64::load(asm, x9, x29, payload_offset(b))
+            a64::load(asm, x1, x9, 24)
+            a64::set(asm, x0, tag_int)
+            store_value(asm, a.clone(), x0, x1)
+            fcache_evict(&mut fcache, a)
+        } else if op == "is_some" {
+            a64::load(asm, x9, x29, payload_offset(b))
+            a64::tst(asm, x9, x9)
+            a64::cset(asm, x1, cond_ne)
+            a64::set(asm, x0, tag_bool)
+            store_value(asm, a.clone(), x0, x1)
+            fcache_evict(&mut fcache, a)
+        } else if op == "retag" {
+            # The same object under another tag, such as a message str as an err.
+            a64::load(asm, x1, x29, payload_offset(c))
+            a64::set(asm, x0, b)
+            assign(asm, &types, a.clone(), false)
+            fcache_evict(&mut fcache, a)
+        } else if op == "raw" {
+            intrinsic(asm, a.clone(), text, operands, runtime.clone(), os.clone())
+            if a >= 0 { fcache_clear(&mut fcache) }
+        }
+    }
+}
+
+# Push a frame word as an int argument: tag_int at [sp], word at [sp+8].
+func push_word(asm: &mut Asm, offset: int) {
+    a64::load(asm, x9, x29, offset)
+    a64::set(asm, x10, tag_int)
+    a64::push_pair(asm, x10, x9)
+}
+
+# Push a register as an int argument (must not be x10).
+func push_register(asm: &mut Asm, reg: int) {
+    a64::set(asm, x10, tag_int)
+    a64::push_pair(asm, x10, reg)
+}
+
+# Call a runtime function written in Pleb from a hand-written routine. The
+# argument words are in `registers`; the single result value returns in x0:x1.
+func bridge(asm: &mut Asm, label: str, registers: list<int>) {
+    a64::push_pair(asm, x29, x30)
+    a64::sub_imm(asm, sp, 32)
+    for index := registers.len() - 1; index >= 0; index = index - 1 {
+        push_register(asm, registers[index.clone()].clone())
+    }
+    a64::call(asm, label)
+    a64::add_imm(asm, sp, 16 * registers.len())
+    a64::load(asm, x0, sp, 8)
+    a64::load(asm, x1, sp, 24)
+    a64::add_imm(asm, sp, 32)
+    a64::pop_pair(asm, x29, x30)
+    a64::ret(asm)
+}
+
+func emit_bytes_op(
+    asm:      &mut Asm,
+    types:    &list<str>,
+    fcache:   &mut list<int>,
+    runtime:  str,
+    uid:      str,
+    op:       str,
+    a:        int,
+    b:        int,
+    c:        int,
+    operands: list<int>
+) {
+    if op == "list-get" {
+        if operands.len() >= 2 && operands[1] == 0 {
+            a64::load(asm, x11, x29, tag_offset(c.clone()))
+            a64::cmp_imm(asm, x11, tag_int)
+            a64::branch(asm, cond_ne, uid.clone() + ".idx_slow")
+        }
+        a64::load(asm, x9, x29, payload_offset(b.clone()))
+        a64::load(asm, x10, x29, payload_offset(c.clone()))
+        if operands[0] == 0 {
+            a64::load(asm, x11, x9, 8)
+            a64::cmp(asm, x10, x11)
+            a64::branch(asm, 2, "rt.index-oob")
+        }
+        a64::lsl_imm(asm, x10, x10, 4)
+        a64::add(asm, x9, x9, x10)
+        a64::load(asm, x0, x9, 32)
+        a64::load(asm, x1, x9, 40)
+        assign(asm, types, a.clone(), false)
+        if operands.len() >= 2 && operands[1] == 0 {
+            a64::jump(asm, uid.clone() + ".done_assigned")
+            a64::label(asm, uid.clone() + ".idx_slow")
+            a64::sub_imm(asm, sp, 32)
+            push_word(asm, payload_offset(c.clone()))
+            push_word(asm, tag_offset(c))
+            push_word(asm, payload_offset(b.clone()))
+            push_word(asm, tag_offset(b))
+            a64::call(asm, runtime + "index")
+            a64::add_imm(asm, sp, 64)
+            a64::load(asm, x0, sp, 8)
+            a64::load(asm, x1, sp, 24)
+            a64::add_imm(asm, sp, 32)
+            assign(asm, types, a.clone(), true)
+            a64::label(asm, uid + ".done_assigned")
+        }
+        fcache_evict(fcache, a)
+        return
+    }
+    if op == "bytes-get" {
+        if operands.len() >= 2 && operands[1] == 0 {
+            a64::load(asm, x11, x29, tag_offset(c.clone()))
+            a64::cmp_imm(asm, x11, tag_int)
+            a64::branch(asm, cond_ne, uid.clone() + ".idx_slow")
+        }
+        a64::load(asm, x9, x29, payload_offset(b.clone()))
+        a64::load(asm, x10, x29, payload_offset(c.clone()))
+        if operands[0] == 0 {
+            a64::load(asm, x11, x9, 8)
+            a64::cmp(asm, x10, x11)
+            a64::branch(asm, 2, "rt.index-oob")
+        }
+        a64::load(asm, x11, x9, 24)
+        a64::cmp_imm(asm, x11, 1)
+        a64::branch(asm, cond_eq, uid.clone() + ".packed")
+        a64::lsl_imm(asm, x10, x10, 4)
+        a64::add(asm, x9, x9, x10)
+        a64::load(asm, x0, x9, 32)
+        a64::load(asm, x1, x9, 40)
+        a64::jump(asm, uid.clone() + ".done")
+        a64::label(asm, uid.clone() + ".packed")
+        a64::add(asm, x9, x9, x10)
+        a64::load_byte(asm, x1, x9, 32)
+        a64::set(asm, x0, tag_byte)
+        a64::label(asm, uid.clone() + ".done")
+        assign(asm, types, a.clone(), false)
+        if operands.len() >= 2 && operands[1] == 0 {
+            a64::jump(asm, uid.clone() + ".done_assigned")
+            a64::label(asm, uid.clone() + ".idx_slow")
+            a64::sub_imm(asm, sp, 32)
+            push_word(asm, payload_offset(c.clone()))
+            push_word(asm, tag_offset(c))
+            push_word(asm, payload_offset(b.clone()))
+            push_word(asm, tag_offset(b))
+            a64::call(asm, runtime + "index")
+            a64::add_imm(asm, sp, 64)
+            a64::load(asm, x0, sp, 8)
+            a64::load(asm, x1, sp, 24)
+            a64::add_imm(asm, sp, 32)
+            assign(asm, types, a.clone(), true)
+            a64::label(asm, uid + ".done_assigned")
+        }
+        fcache_evict(fcache, a)
+        return
+    }
+    if op == "bytes-push-fast" {
+        a64::load(asm, x9, x29, payload_offset(a.clone()))
+        a64::load(asm, x10, x9, 8)
+        a64::load(asm, x11, x9, 16)
+        a64::cmp(asm, x10, x11)
+        a64::branch(asm, cond_lt, uid.clone() + ".ok")
+        a64::move(asm, x0, x9)
+        a64::call(asm, "rt.bytes_grow")
+        a64::store(asm, x29, payload_offset(a.clone()), x0)
+        a64::move(asm, x9, x0)
+        a64::load(asm, x10, x9, 8)
+        a64::label(asm, uid + ".ok")
+        a64::load(asm, x1, x29, payload_offset(b))
+        a64::add(asm, x11, x10, x9)
+        a64::store_byte(asm, x11, 32, x1)
+        a64::add_imm(asm, x10, 1)
+        a64::store(asm, x9, 8, x10)
+        fcache_clear(fcache)
+        return
+    }
+    if operands.len() >= 2 && operands[1] == 0 {
+        a64::load(asm, x11, x29, tag_offset(b.clone()))
+        a64::cmp_imm(asm, x11, tag_int)
+        a64::branch(asm, cond_ne, uid.clone() + ".slow")
+    }
+    a64::load(asm, x9, x29, payload_offset(a.clone()))
+    a64::load(asm, x10, x29, payload_offset(b.clone()))
+    if operands[0] == 0 {
+        a64::load(asm, x11, x9, 8)
+        a64::cmp(asm, x10, x11)
+        a64::branch(asm, 2, "rt.index-oob")
+    }
+    a64::load(asm, x11, x9, 0)
+    a64::cmp_imm(asm, x11, 1)
+    a64::branch(asm, cond_ne, uid.clone() + ".slow")
+    a64::load(asm, x11, x9, 24)
+    a64::cmp_imm(asm, x11, 1)
+    a64::branch(asm, cond_ne, uid.clone() + ".slow")
+    a64::add(asm, x9, x9, x10)
+    a64::load(asm, x1, x29, payload_offset(c.clone()))
+    a64::store_byte(asm, x9, 32, x1)
+    a64::jump(asm, uid.clone() + ".done")
+    a64::label(asm, uid.clone() + ".slow")
+    a64::sub_imm(asm, sp, 32)
+    push_word(asm, payload_offset(c.clone()))
+    push_word(asm, tag_offset(c))
+    push_word(asm, payload_offset(b.clone()))
+    push_word(asm, tag_offset(b))
+    a64::lea(asm, x9, x29, tag_offset(a))
+    push_register(asm, x9)
+    a64::set(asm, x9, tag_ref)
+    push_register(asm, x9)
+    a64::call(asm, runtime + "bytes_set")
+    a64::add_imm(asm, sp, 128)
+    a64::label(asm, uid + ".done")
+    fcache_clear(fcache)
+}
+
+func header_size(tag: int) int {
+    if tag == tag_tuple || tag == tag_opt { return 16 }
+    return 32
+}
+
+# Allocate an object and fill it with the values in `operands`, each retained.
+# rt.alloc returns the pointer in x0, moved immediately into x12 so rt.retain
+# calls on x0:x1 preserve it.
+func record(asm: &mut Asm, types: &list<str>, dst: int, tag: int, variant: int, descriptor: str, operands: list<int>) {
+    if tag == tag_list && variant == 1 {
+        a64::set(asm, x0, 32 + operands.len())
+        a64::call(asm, "rt.alloc")
+        a64::move(asm, x12, x0)
+        a64::set(asm, x9, 1)
+        a64::store(asm, x12, 0, x9)
+        a64::set(asm, x9, operands.len())
+        a64::store(asm, x12, 8, x9)
+        a64::store(asm, x12, 16, x9)
+        a64::set(asm, x9, 1)
+        a64::store(asm, x12, 24, x9)
+        for slot, index in operands {
+            a64::load(asm, x1, x29, payload_offset(slot))
+            a64::store_byte(asm, x12, 32 + index, x1)
+        }
+        a64::move(asm, x1, x12)
+        a64::set(asm, x0, tag_list)
+        assign(asm, types, dst, true)
+        return
+    }
+    header := header_size(tag.clone())
+    a64::set(asm, x0, header + 16 * operands.len())
+    a64::call(asm, "rt.alloc")
+    a64::move(asm, x12, x0)
+    a64::set(asm, x9, 1)
+    a64::store(asm, x12, 0, x9)
+    count := operands.len()
+    if tag == tag_map { count = count / 2 }
+    a64::set(asm, x9, count.clone())
+    a64::store(asm, x12, 8, x9)
+    if tag == tag_list || tag == tag_map {
+        a64::store(asm, x12, 16, x9)
+        a64::set(asm, x9, 0)
+        a64::store(asm, x12, 24, x9)
+    } else if header == 32 {
+        a64::adr_label(asm, x9, descriptor)
+        a64::store(asm, x12, 16, x9)
+        a64::set(asm, x9, variant)
+        a64::store(asm, x12, 24, x9)
+    }
+    for slot, index in operands {
+        load_value(asm, x0, x1, slot)
+        a64::call(asm, "rt.retain")
+        a64::store(asm, x12, header + 16 * index, x0)
+        a64::store(asm, x12, header + 16 * index + 8, x1)
+    }
+    a64::move(asm, x1, x12)
+    a64::set(asm, x0, tag)
+    assign(asm, types, dst, true)
+}
+
+func word(asm: &mut Asm, reg: int, operands: &list<int>, index: int) {
+    a64::load(asm, reg, x29, payload_offset(operands[index].clone()))
+}
+
+func int_result(asm: &mut Asm, dst: int, reg: int) {
+    if dst < 0 { return }
+    a64::set(asm, x9, tag_int)
+    a64::store(asm, x29, tag_offset(dst.clone()), x9)
+    a64::store(asm, x29, payload_offset(dst), reg)
+}
+
+# The private intrinsics available to the runtime module (plus raw::arch/os for
+# backend::default_target). Every operand is an int slot holding a machine word.
+func intrinsic(asm: &mut Asm, dst: int, name: str, operands: list<int>, runtime: str, os: str) {
+    uid := asm.0.len().to_str() + "_" + asm.2.len().to_str()
+    if name.starts_with("ext:") {
+        sym := name.slice(4, name.len())
+        count := operands.len()
+        if os == "macos" {
+            is_open := sym == "_open" && count == 3
+            stack_slots := if count > 8 { count - 8 } else { 0 }
+            if is_open && stack_slots < 1 { stack_slots = 1 }
+            if stack_slots % 2 == 1 { stack_slots = stack_slots + 1 }
+            alloc_bytes := 8 * stack_slots
+            if alloc_bytes > 0 { a64::sub_imm(asm, sp, alloc_bytes.clone()) }
+            if is_open {
+                word(asm, x9, &operands, 2)
+                a64::store(asm, sp, 0, x9)
+            }
+            for index := 8; index < count; index = index + 1 {
+                word(asm, x9, &operands, index.clone())
+                a64::store(asm, sp, 8 * (index - 8), x9)
+            }
+            if count > 0 { word(asm, x0, &operands, 0) }
+            if count > 1 { word(asm, x1, &operands, 1) }
+            if count > 2 { word(asm, x2, &operands, 2) }
+            if count > 3 { word(asm, x3, &operands, 3) }
+            if count > 4 { word(asm, x4, &operands, 4) }
+            if count > 5 { word(asm, x5, &operands, 5) }
+            if count > 6 { word(asm, x6, &operands, 6) }
+            if count > 7 { word(asm, x7, &operands, 7) }
+            a64::adr_label(asm, x16, "got." + sym)
+            a64::load(asm, x16, x16, 0)
+            a64::blr(asm, x16)
+            if alloc_bytes > 0 { a64::add_imm(asm, sp, alloc_bytes) }
+            int_result(asm, dst, x0)
+        } else {
+            a64::set(asm, x0, 0)
+            int_result(asm, dst, x0)
+        }
+        return
+    }
+    if name == "load" || name == "load_byte" {
+        word(asm, x9, &operands, 0)
+        word(asm, x10, &operands, 1)
+        a64::add(asm, x9, x9, x10)
+        if name == "load" { a64::load(asm, x1, x9, 0) } else { a64::load_byte(asm, x1, x9, 0) }
+        int_result(asm, dst, x1)
+    } else if name == "store" || name == "store_byte" {
+        word(asm, x9, &operands, 0)
+        word(asm, x10, &operands, 1)
+        a64::add(asm, x9, x9, x10)
+        word(asm, x1, &operands, 2)
+        if name == "store" { a64::store(asm, x9, 0, x1) } else { a64::store_byte(asm, x9, 0, x1) }
+    } else if name == "copy" {
+        word(asm, x0, &operands, 0)
+        word(asm, x1, &operands, 1)
+        word(asm, x2, &operands, 2)
+        a64::call(asm, "rt.copy_bytes")
+    } else if name == "same_bytes" {
+        word(asm, x0, &operands, 0)
+        word(asm, x1, &operands, 1)
+        word(asm, x2, &operands, 2)
+        a64::call(asm, "rt.same_bytes")
+        int_result(asm, dst, x0)
+    } else if name == "hash_buf256" {
+        word(asm, x0, &operands, 0)
+        word(asm, x1, &operands, 1)
+        word(asm, x2, &operands, 2)
+        a64::call(asm, "rt.hash_buf256")
+    } else if name == "alloc" {
+        word(asm, x0, &operands, 0)
+        a64::call(asm, "rt.alloc")
+        int_result(asm, dst, x0)
+    } else if name == "free" {
+        word(asm, x0, &operands, 0)
+        word(asm, x1, &operands, 1)
+        a64::call(asm, "rt.free")
+    } else if name == "retain" || name == "release" {
+        word(asm, x0, &operands, 0)
+        word(asm, x1, &operands, 1)
+        a64::call(asm, "rt." + name)
+    } else if name == "fault" {
+        word(asm, x0, &operands, 0)
+        a64::call(asm, "rt.fault")
+    } else if name == "syscall" {
+        word(asm, x8, &operands, 0)
+        word(asm, x0, &operands, 1)
+        word(asm, x1, &operands, 2)
+        word(asm, x2, &operands, 3)
+        word(asm, x3, &operands, 4)
+        word(asm, x4, &operands, 5)
+        word(asm, x5, &operands, 6)
+        a64::svc(asm)
+        int_result(asm, dst, x0)
+    } else if name == "word" {
+        word(asm, x1, &operands, 0)
+        int_result(asm, dst, x1)
+    } else if name == "stack" {
+        a64::load(asm, x1, x28, 16)
+        int_result(asm, dst, x1)
+    } else if name == "arch" {
+        a64::set(asm, x1, 1)
+        int_result(asm, dst, x1)
+    } else if name == "os" {
+        code := if os == "macos" { 2 } else { 0 }
+        a64::set(asm, x1, code)
+        int_result(asm, dst, x1)
+    } else if name == "bit_and" {
+        word(asm, x9, &operands, 0)
+        word(asm, x10, &operands, 1)
+        a64::and_reg(asm, x1, x9, x10)
+        int_result(asm, dst, x1)
+    } else if name == "bit_or" {
+        word(asm, x9, &operands, 0)
+        word(asm, x10, &operands, 1)
+        a64::orr(asm, x1, x9, x10)
+        int_result(asm, dst, x1)
+    } else if name == "bit_xor" {
+        word(asm, x9, &operands, 0)
+        word(asm, x10, &operands, 1)
+        a64::eor(asm, x1, x9, x10)
+        int_result(asm, dst, x1)
+    } else if name == "bit_shl" {
+        word(asm, x9, &operands, 0)
+        word(asm, x10, &operands, 1)
+        a64::lsl(asm, x1, x9, x10)
+        int_result(asm, dst, x1)
+    } else if name == "bit_shr" {
+        word(asm, x9, &operands, 0)
+        word(asm, x10, &operands, 1)
+        a64::lsr(asm, x1, x9, x10)
+        int_result(asm, dst, x1)
+    } else if name == "byte_val" {
+        word(asm, x1, &operands, 0)
+        int_result(asm, dst, x1)
+    } else if name == "low_byte" {
+        word(asm, x9, &operands, 0)
+        a64::and_byte(asm, x1, x9)
+        if dst >= 0 {
+            a64::set(asm, x9, tag_byte)
+            a64::store(asm, x29, tag_offset(dst.clone()), x9)
+            a64::store(asm, x29, payload_offset(dst), x1)
+        }
+    } else if name == "globals" {
+        a64::move(asm, x1, x28)
+        int_result(asm, dst, x1)
+    } else if name == "call_cmp" {
+        # operands: fn_addr, a_tag, a_pay, b_tag, b_pay, out_buf
+        a64::sub_imm(asm, sp, 16)
+        word(asm, x9, &operands, 3)
+        word(asm, x10, &operands, 4)
+        a64::push_pair(asm, x9, x10)
+        word(asm, x9, &operands, 1)
+        word(asm, x10, &operands, 2)
+        a64::push_pair(asm, x9, x10)
+        word(asm, x9, &operands, 0)
+        a64::blr(asm, x9)
+        a64::add_imm(asm, sp, 32)
+        a64::load(asm, x9, sp, 0)
+        a64::load(asm, x10, sp, 8)
+        a64::add_imm(asm, sp, 16)
+        word(asm, x11, &operands, 5)
+        a64::store(asm, x11, 0, x9)
+        a64::store(asm, x11, 8, x10)
+    } else if name == "atomic_swap" {
+        word(asm, x9, &operands, 0)
+        word(asm, x10, &operands, 1)
+        a64::label(asm, "rt.aswap-" + uid.clone())
+        a64::ldaxr(asm, x11, x9)
+        a64::stlxr(asm, x12, x10, x9)
+        a64::tst(asm, x12, x12)
+        a64::branch(asm, cond_ne, "rt.aswap-" + uid)
+        int_result(asm, dst, x11)
+    } else if name == "atomic_store" {
+        word(asm, x9, &operands, 0)
+        word(asm, x10, &operands, 1)
+        a64::stlr(asm, x10, x9)
+    } else if name == "atomic_load" {
+        word(asm, x9, &operands, 0)
+        a64::ldar(asm, x10, x9)
+        int_result(asm, dst, x10)
+    } else if name == "thread_entry_addr" {
+        a64::adr_label(asm, x1, runtime + "thread_entry")
+        int_result(asm, dst, x1)
+    } else if name == "spawn_thread" {
+        if os == "macos" {
+            word(asm, x3, &operands, 2)
+            a64::sub_imm(asm, sp, 16)
+            a64::move(asm, x0, sp)
+            a64::set(asm, x1, 0)
+            a64::adr_label(asm, x2, "rt.thread_trampoline")
+            a64::adr_label(asm, x16, "got._pthread_create")
+            a64::load(asm, x16, x16, 0)
+            a64::blr(asm, x16)
+            a64::tst(asm, x0, x0)
+            a64::branch(asm, cond_eq, "rt.spawn.ok-" + uid.clone())
+            a64::negs(asm, x0, x0)
+            a64::jump(asm, "rt.spawn.done-" + uid.clone())
+            a64::label(asm, "rt.spawn.ok-" + uid.clone())
+            a64::load(asm, x0, sp, 0)
+            a64::adr_label(asm, x16, "got._pthread_detach")
+            a64::load(asm, x16, x16, 0)
+            a64::blr(asm, x16)
+            a64::set(asm, x0, 1)
+            a64::label(asm, "rt.spawn.done-" + uid)
+            a64::add_imm(asm, sp, 16)
+            int_result(asm, dst, x0)
+        } else {
+            # operands: stack_top, entry_fn, state_ptr
+            word(asm, x1, &operands, 0)
+            word(asm, x9, &operands, 1)
+            word(asm, x10, &operands, 2)
+            a64::sub_imm(asm, x1, 16)
+            a64::store(asm, x1, 0, x9)
+            a64::store(asm, x1, 8, x10)
+            a64::set(asm, x8, 220)
+            a64::set(asm, x0, 331520)
+            a64::set(asm, x2, 0)
+            a64::set(asm, x3, 0)
+            a64::set(asm, x4, 0)
+            a64::svc(asm)
+            a64::tst(asm, x0, x0)
+            a64::branch(asm, cond_ne, "rt.spawn.parent-" + uid.clone())
+            a64::load(asm, x9, sp, 0)
+            a64::load(asm, x10, sp, 8)
+            a64::add_imm(asm, sp, 16)
+            a64::set(asm, x29, 0)
+            a64::sub_imm(asm, sp, 16)
+            a64::set(asm, x11, tag_int)
+            a64::push_pair(asm, x11, x10)
+            a64::blr(asm, x9)
+            a64::set(asm, x8, 93)
+            a64::set(asm, x0, 0)
+            a64::svc(asm)
+            a64::label(asm, "rt.spawn.parent-" + uid)
+            int_result(asm, dst, x0)
+        }
+    } else if name == "call_thread_fn" {
+        # operands: fn_addr, args_buf, arg_count, out_buf, res_count
+        word(asm, x9, &operands, 0)
+        word(asm, x10, &operands, 1)
+        word(asm, x11, &operands, 2)
+        word(asm, x12, &operands, 3)
+        word(asm, x13, &operands, 4)
+        a64::push_pair(asm, x29, x30)
+        a64::move(asm, x29, sp)
+        a64::sub_imm(asm, sp, 32)
+        a64::store(asm, x29, -8, x11)
+        a64::store(asm, x29, -16, x12)
+        a64::store(asm, x29, -24, x13)
+        a64::lsl_imm(asm, x14, x13, 4)
+        a64::sub_ext(asm, sp, sp, x14)
+        a64::label(asm, "rt.ct.push-" + uid.clone())
+        a64::tst(asm, x11, x11)
+        a64::branch(asm, cond_eq, "rt.ct.call-" + uid.clone())
+        a64::sub_imm(asm, x11, 1)
+        a64::lsl_imm(asm, x14, x11, 4)
+        a64::add(asm, x14, x14, x10)
+        a64::load(asm, x0, x14, 0)
+        a64::load(asm, x1, x14, 8)
+        a64::push_pair(asm, x0, x1)
+        a64::jump(asm, "rt.ct.push-" + uid.clone())
+        a64::label(asm, "rt.ct.call-" + uid.clone())
+        a64::blr(asm, x9)
+        a64::load(asm, x11, x29, -8)
+        a64::lsl_imm(asm, x14, x11, 4)
+        a64::add_ext(asm, sp, sp, x14)
+        a64::load(asm, x12, x29, -16)
+        a64::load(asm, x13, x29, -24)
+        a64::set(asm, x11, 0)
+        a64::label(asm, "rt.ct.out-" + uid.clone())
+        a64::cmp(asm, x11, x13)
+        a64::branch(asm, cond_ge, "rt.ct.done-" + uid.clone())
+        a64::load(asm, x0, sp, 0)
+        a64::load(asm, x1, sp, 8)
+        a64::add_imm(asm, sp, 16)
+        a64::lsl_imm(asm, x14, x11, 4)
+        a64::add(asm, x14, x14, x12)
+        a64::store(asm, x14, 0, x0)
+        a64::store(asm, x14, 8, x1)
+        a64::add_imm(asm, x11, 1)
+        a64::jump(asm, "rt.ct.out-" + uid.clone())
+        a64::label(asm, "rt.ct.done-" + uid)
+        a64::move(asm, sp, x29)
+        a64::pop_pair(asm, x29, x30)
+    }
+}
+
+# A static string object, padded to an 8-byte boundary.
+func string_block(name: str, text: str) Block {
+    bytes := a64::le(-1, 8) + a64::le(text.len(), 8)
+    for octet in text.bytes() { bytes.push(octet) }
+    for bytes.len() % 8 != 0 { bytes.push(0x00) }
+    return (name, bytes, [])
+}
+
+# mmap (Linux syscall #222 or macOS _mmap). Result returned in x0.
+func mmap(asm: &mut Asm, size_register: int, os: str) {
+    if size_register != x1 { a64::move(asm, x1, size_register) }
+    if os == "macos" {
+        a64::push_pair(asm, x29, x30)
+        a64::set(asm, x0, 0)
+        a64::set(asm, x2, 3)
+        a64::set(asm, x3, 0x1002)
+        a64::set(asm, x4, -1)
+        a64::set(asm, x5, 0)
+        a64::adr_label(asm, x16, "got._mmap")
+        a64::load(asm, x16, x16, 0)
+        a64::blr(asm, x16)
+        a64::pop_pair(asm, x29, x30)
+        return
+    }
+    a64::set(asm, x8, 222)
+    a64::set(asm, x0, 0)
+    a64::set(asm, x2, 3)
+    a64::set(asm, x3, 0x22)
+    a64::set(asm, x4, -1)
+    a64::set(asm, x5, 0)
+    a64::svc(asm)
+}
+
+# exit_group (Linux syscall #94 or macOS __exit).
+func exit_group(asm: &mut Asm, status: int, os: str) {
+    a64::set(asm, x0, status)
+    if os == "macos" {
+        a64::adr_label(asm, x16, "got.__exit")
+        a64::load(asm, x16, x16, 0)
+        a64::blr(asm, x16)
+        return
+    }
+    a64::set(asm, x8, 94)
+    a64::svc(asm)
+}
+
+func fault_with(asm: &mut Asm, message: str) {
+    a64::adr_label(asm, x0, message)
+    a64::jump(asm, "rt.fault")
+}
+
+func thread_trampoline(asm: &mut Asm, runtime: str) {
+    a64::label(asm, "rt.thread_trampoline")
+    a64::push_pair(asm, x29, x30)
+    a64::push_pair(asm, x19, x28)
+    a64::move(asm, x29, sp)
+    a64::adr_label(asm, x16, "rt.globals_ptr")
+    a64::load(asm, x28, x16, 0)
+    a64::sub_imm(asm, sp, 16)
+    a64::set(asm, x11, tag_int)
+    a64::push_pair(asm, x11, x0)
+    a64::call(asm, runtime + "thread_entry")
+    a64::add_imm(asm, sp, 32)
+    a64::pop_pair(asm, x19, x28)
+    a64::pop_pair(asm, x29, x30)
+    a64::set(asm, x0, 0)
+    a64::ret(asm)
+}
+
+func startup(asm: &mut Asm, entry: str, os: str) {
+    if os == "macos" {
+        a64::push_pair(asm, x0, x1)
+        a64::push_one(asm, x2)
+        a64::set(asm, x10, 4096)
+        mmap(asm, x10, os.clone())
+        a64::pop_one(asm, x2)
+        a64::pop_pair(asm, x9, x10)
+        a64::cmp_imm(asm, x0, -1)
+        a64::branch(asm, cond_eq, "rt.start-failed")
+        a64::move(asm, x28, x0)
+        a64::adr_label(asm, x16, "rt.globals_ptr")
+        a64::store(asm, x16, 0, x28)
+        a64::store(asm, x28, 512, x9)
+        a64::store(asm, x28, 520, x10)
+        a64::store(asm, x28, 528, x2)
+        a64::sub_imm(asm, sp, 16)
+        a64::call(asm, entry)
+        a64::load(asm, x0, sp, 8)
+        a64::tst(asm, x0, x0)
+        a64::branch(asm, cond_ne, "rt.fault")
+        exit_group(asm, 0, os.clone())
+        a64::label(asm, "rt.start-failed")
+        exit_group(asm, 1, os)
+        return
+    }
+    a64::move(asm, x9, sp)
+    a64::push_one(asm, x9)
+    a64::set(asm, x10, 4096)
+    mmap(asm, x10, os.clone())
+    a64::pop_one(asm, x9)
+    a64::move(asm, x28, x0)
+    a64::tst(asm, x0, x0)
+    a64::branch(asm, cond_mi, "rt.start-failed")
+    a64::store(asm, x28, 16, x9)
+    a64::sub_imm(asm, sp, 16)
+    a64::call(asm, entry)
+    a64::load(asm, x0, sp, 8)
+    a64::tst(asm, x0, x0)
+    a64::branch(asm, cond_ne, "rt.fault")
+    exit_group(asm, 0, os.clone())
+    a64::label(asm, "rt.start-failed")
+    exit_group(asm, 1, os)
+}
+
+# Shared leaf helpers.
+func helper_routines(asm: &mut Asm) {
+    a64::label(asm, "rt.hash_buf256")
+    a64::load(asm, x3, x2, 0)
+    a64::load(asm, x4, x2, 8)
+    a64::load(asm, x5, x2, 16)
+    a64::load(asm, x6, x2, 24)
+    a64::set(asm, x7, 1099511628211)
+    a64::label(asm, "rt.hash_buf256.loop16")
+    a64::cmp_imm(asm, x1, 16)
+    a64::branch(asm, cond_lt, "rt.hash_buf256.tail")
+    a64::load(asm, x9, x0, 0)
+    a64::eor(asm, x3, x3, x9)
+    a64::mul(asm, x3, x3, x7)
+    a64::add(asm, x5, x5, x9)
+    a64::eor(asm, x5, x5, x3)
+    a64::mul(asm, x5, x5, x7)
+    a64::load(asm, x9, x0, 8)
+    a64::eor(asm, x4, x4, x9)
+    a64::mul(asm, x4, x4, x7)
+    a64::add(asm, x6, x6, x9)
+    a64::eor(asm, x6, x6, x4)
+    a64::mul(asm, x6, x6, x7)
+    a64::add_imm(asm, x0, 16)
+    a64::sub_imm(asm, x1, 16)
+    a64::jump(asm, "rt.hash_buf256.loop16")
+    a64::label(asm, "rt.hash_buf256.tail")
+    a64::cmp_imm(asm, x1, 0)
+    a64::branch(asm, cond_le, "rt.hash_buf256.done")
+    a64::load_byte(asm, x9, x0, 0)
+    a64::eor(asm, x3, x3, x9)
+    a64::mul(asm, x3, x3, x7)
+    a64::eor(asm, x4, x4, x3)
+    a64::mul(asm, x4, x4, x7)
+    a64::add_imm(asm, x0, 1)
+    a64::sub_imm(asm, x1, 1)
+    a64::jump(asm, "rt.hash_buf256.tail")
+    a64::label(asm, "rt.hash_buf256.done")
+    a64::store(asm, x2, 0, x3)
+    a64::store(asm, x2, 8, x4)
+    a64::store(asm, x2, 16, x5)
+    a64::store(asm, x2, 24, x6)
+    a64::ret(asm)
+    # rt.zero_slots: zero x1 16-byte slots starting at x0.
+    a64::label(asm, "rt.zero_slots")
+    a64::tst(asm, x1, x1)
+    a64::branch(asm, cond_le, "rt.zero_slots.done")
+    a64::store(asm, x0, 0, xzr)
+    a64::store(asm, x0, 8, xzr)
+    a64::add_imm(asm, x0, 16)
+    a64::sub_imm(asm, x1, 1)
+    a64::jump(asm, "rt.zero_slots")
+    a64::label(asm, "rt.zero_slots.done")
+    a64::ret(asm)
+
+    # rt.copy_bytes: copy x2 bytes from x1 (src) to x0 (dst), advancing x0 and x1.
+    # Preserves x10..x15 and x28..x30.
+    a64::label(asm, "rt.copy_bytes")
+    a64::label(asm, "rt.copy_bytes.words")
+    a64::cmp_imm(asm, x2, 8)
+    a64::branch(asm, cond_lt, "rt.copy_bytes.bytes")
+    a64::load(asm, x9, x1, 0)
+    a64::store(asm, x0, 0, x9)
+    a64::add_imm(asm, x0, 8)
+    a64::add_imm(asm, x1, 8)
+    a64::sub_imm(asm, x2, 8)
+    a64::jump(asm, "rt.copy_bytes.words")
+    a64::label(asm, "rt.copy_bytes.bytes")
+    a64::tst(asm, x2, x2)
+    a64::branch(asm, cond_le, "rt.copy_bytes.done")
+    a64::load_byte(asm, x9, x1, 0)
+    a64::store_byte(asm, x0, 0, x9)
+    a64::add_imm(asm, x0, 1)
+    a64::add_imm(asm, x1, 1)
+    a64::sub_imm(asm, x2, 1)
+    a64::jump(asm, "rt.copy_bytes.bytes")
+    a64::label(asm, "rt.copy_bytes.done")
+    a64::ret(asm)
+
+    # rt.same_bytes: return 1 in x0 if x2 bytes at x0 and x1 match, else 0.
+    a64::label(asm, "rt.same_bytes")
+    a64::label(asm, "rt.same_bytes.words")
+    a64::cmp_imm(asm, x2, 8)
+    a64::branch(asm, cond_lt, "rt.same_bytes.bytes")
+    a64::load(asm, x9, x0, 0)
+    a64::load(asm, x10, x1, 0)
+    a64::cmp(asm, x9, x10)
+    a64::branch(asm, cond_ne, "rt.same_bytes.no")
+    a64::add_imm(asm, x0, 8)
+    a64::add_imm(asm, x1, 8)
+    a64::sub_imm(asm, x2, 8)
+    a64::jump(asm, "rt.same_bytes.words")
+    a64::label(asm, "rt.same_bytes.bytes")
+    a64::tst(asm, x2, x2)
+    a64::branch(asm, cond_le, "rt.same_bytes.yes")
+    a64::load_byte(asm, x9, x0, 0)
+    a64::load_byte(asm, x10, x1, 0)
+    a64::cmp(asm, x9, x10)
+    a64::branch(asm, cond_ne, "rt.same_bytes.no")
+    a64::add_imm(asm, x0, 1)
+    a64::add_imm(asm, x1, 1)
+    a64::sub_imm(asm, x2, 1)
+    a64::jump(asm, "rt.same_bytes.bytes")
+    a64::label(asm, "rt.same_bytes.yes")
+    a64::set(asm, x0, 1)
+    a64::ret(asm)
+    a64::label(asm, "rt.same_bytes.no")
+    a64::set(asm, x0, 0)
+    a64::ret(asm)
+}
+
+# Write x2 bytes at x1 to descriptor x0, retrying after EINTR and short writes.
+# Returns 0 in x0, or -1 on error. Preserves x9, x10, x28..x30.
+func write_routine(asm: &mut Asm, os: str) {
+    a64::label(asm, "rt.write")
+    if os == "macos" {
+        a64::push_pair(asm, x29, x30)
+        a64::move(asm, x29, sp)
+        a64::sub_imm(asm, sp, 32)
+        a64::store(asm, x29, -8, x0)
+        a64::store(asm, x29, -16, x1)
+        a64::store(asm, x29, -24, x2)
+        a64::label(asm, "rt.write.loop")
+        a64::load(asm, x2, x29, -24)
+        a64::tst(asm, x2, x2)
+        a64::branch(asm, cond_eq, "rt.write.done")
+        a64::load(asm, x0, x29, -8)
+        a64::load(asm, x1, x29, -16)
+        a64::adr_label(asm, x16, "got._write")
+        a64::load(asm, x16, x16, 0)
+        a64::blr(asm, x16)
+        a64::cmp_imm(asm, x0, -1)
+        a64::branch(asm, cond_ne, "rt.write.check")
+        a64::adr_label(asm, x16, "got.___error")
+        a64::load(asm, x16, x16, 0)
+        a64::blr(asm, x16)
+        a64::load_byte(asm, x9, x0, 0)
+        a64::cmp_imm(asm, x9, 4)
+        a64::branch(asm, cond_ne, "rt.write.failed")
+        a64::load_byte(asm, x9, x0, 1)
+        a64::tst(asm, x9, x9)
+        a64::branch(asm, cond_eq, "rt.write.loop")
+        a64::jump(asm, "rt.write.failed")
+        a64::label(asm, "rt.write.check")
+        a64::tst(asm, x0, x0)
+        a64::branch(asm, cond_le, "rt.write.failed")
+        a64::load(asm, x9, x29, -16)
+        a64::add(asm, x9, x9, x0)
+        a64::store(asm, x29, -16, x9)
+        a64::load(asm, x10, x29, -24)
+        a64::sub(asm, x10, x10, x0)
+        a64::store(asm, x29, -24, x10)
+        a64::jump(asm, "rt.write.loop")
+        a64::label(asm, "rt.write.done")
+        a64::set(asm, x0, 0)
+        a64::move(asm, sp, x29)
+        a64::pop_pair(asm, x29, x30)
+        a64::ret(asm)
+        a64::label(asm, "rt.write.failed")
+        a64::set(asm, x0, -1)
+        a64::move(asm, sp, x29)
+        a64::pop_pair(asm, x29, x30)
+        a64::ret(asm)
+        return
+    }
+    a64::move(asm, x11, x0)
+    a64::move(asm, x12, x1)
+    a64::move(asm, x13, x2)
+    a64::label(asm, "rt.write.loop")
+    a64::tst(asm, x13, x13)
+    a64::branch(asm, cond_eq, "rt.write.done")
+    a64::set(asm, x8, 64)
+    a64::move(asm, x0, x11)
+    a64::move(asm, x1, x12)
+    a64::move(asm, x2, x13)
+    a64::svc(asm)
+    a64::cmp_imm(asm, x0, -4)
+    a64::branch(asm, cond_eq, "rt.write.loop")
+    a64::tst(asm, x0, x0)
+    a64::branch(asm, cond_le, "rt.write.failed")
+    a64::add(asm, x12, x12, x0)
+    a64::sub(asm, x13, x13, x0)
+    a64::jump(asm, "rt.write.loop")
+    a64::label(asm, "rt.write.done")
+    a64::set(asm, x0, 0)
+    a64::ret(asm)
+    a64::label(asm, "rt.write.failed")
+    a64::set(asm, x0, -1)
+    a64::ret(asm)
+}
+
+# rt.print writes the string object in x1 and a newline to descriptor x0 and
+# returns an err in x0:x1. rt.fault prints the string object in x0 to stderr
+# and exits with status 1.
+func print_routines(asm: &mut Asm, os: str) {
+    a64::label(asm, "rt.print")
+    a64::push_pair(asm, x29, x30)
+    a64::push_one(asm, x0)
+    a64::load(asm, x2, x1, 8)
+    a64::add_imm(asm, x1, 16)
+    a64::call(asm, "rt.write")
+    a64::pop_one(asm, x9)
+    a64::tst(asm, x0, x0)
+    a64::branch(asm, cond_ne, "rt.print.failed")
+    a64::move(asm, x0, x9)
+    a64::adr_label(asm, x1, "rt.newline")
+    a64::set(asm, x2, 1)
+    a64::call(asm, "rt.write")
+    a64::tst(asm, x0, x0)
+    a64::branch(asm, cond_ne, "rt.print.failed")
+    a64::set(asm, x0, tag_err)
+    a64::set(asm, x1, 0)
+    a64::pop_pair(asm, x29, x30)
+    a64::ret(asm)
+    a64::label(asm, "rt.print.failed")
+    a64::set(asm, x0, tag_err)
+    a64::adr_label(asm, x1, "rt.m.write")
+    a64::pop_pair(asm, x29, x30)
+    a64::ret(asm)
+
+    a64::label(asm, "rt.fault")
+    a64::move(asm, x1, x0)
+    a64::set(asm, x0, 2)
+    a64::call(asm, "rt.print")
+    exit_group(asm, 1, os)
+}
+
+# Allocation uses power-of-two size classes from 32 bytes. Each class keeps a
+# free list whose head is at [x28 + 64 + 8 * class]; a free block's first word
+# links to the next. rt.alloc returns x0 bytes in x0. rt.free takes the block
+# in x0 and the size it was allocated with in x1.
+func size_class(asm: &mut Asm, size_reg: int, out_reg: int, suffix: str) {
+    # out_reg = max(5, 64 - clz(max(1, size_reg) - 1))
+    a64::cmp_imm(asm, size_reg.clone(), 32)
+    a64::branch(asm, cond_gt, "rt.class.big-" + suffix.clone())
+    a64::set(asm, out_reg.clone(), 5)
+    a64::jump(asm, "rt.class.done-" + suffix.clone())
+    a64::label(asm, "rt.class.big-" + suffix.clone())
+    a64::lea(asm, x9, size_reg, -1)
+    a64::clz(asm, x9, x9)
+    a64::set(asm, x10, 64)
+    a64::sub(asm, out_reg, x10, x9)
+    a64::label(asm, "rt.class.done-" + suffix)
+}
+
+func heap_lock(asm: &mut Asm, suffix: str) {
+    a64::lea(asm, x9, x28, 24)
+    a64::set(asm, x11, 1)
+    a64::label(asm, "rt.lock-" + suffix.clone())
+    a64::ldaxr(asm, x10, x9)
+    a64::tst(asm, x10, x10)
+    a64::branch(asm, cond_ne, "rt.lock.spin-" + suffix.clone())
+    a64::stlxr(asm, x12, x11, x9)
+    a64::tst(asm, x12, x12)
+    a64::branch(asm, cond_eq, "rt.locked-" + suffix.clone())
+    a64::label(asm, "rt.lock.spin-" + suffix.clone())
+    a64::yield_cpu(asm)
+    a64::jump(asm, "rt.lock-" + suffix.clone())
+    a64::label(asm, "rt.locked-" + suffix)
+}
+
+func heap_unlock(asm: &mut Asm) {
+    a64::lea(asm, x9, x28, 24)
+    a64::stlr(asm, xzr, x9)
+}
+
+func alloc_routine(asm: &mut Asm, os: str) {
+    a64::label(asm, "rt.alloc")
+    heap_lock(asm, "alloc")
+    size_class(asm, x0, x11, "alloc")
+    a64::lea(asm, x12, x28, 64)
+    a64::lsl_imm(asm, x13, x11, 3)
+    a64::add(asm, x12, x12, x13)
+    a64::load(asm, x9, x12, 0)
+    a64::tst(asm, x9, x9)
+    a64::branch(asm, cond_eq, "rt.alloc.bump")
+    a64::load(asm, x10, x9, 0)
+    a64::store(asm, x12, 0, x10)
+    a64::move(asm, x0, x9)
+    heap_unlock(asm)
+    a64::ret(asm)
+    a64::label(asm, "rt.alloc.bump")
+    a64::set(asm, x12, 1)
+    a64::lsl(asm, x12, x12, x11)
+    a64::load(asm, x9, x28, 0)
+    a64::add(asm, x10, x9, x12)
+    a64::load(asm, x13, x28, 8)
+    a64::cmp(asm, x10, x13)
+    a64::branch(asm, cond_hi, "rt.alloc.grow")
+    a64::store(asm, x28, 0, x10)
+    a64::move(asm, x0, x9)
+    heap_unlock(asm)
+    a64::ret(asm)
+    a64::label(asm, "rt.alloc.grow")
+    a64::set(asm, x13, 67108864)
+    a64::cmp(asm, x12, x13)
+    a64::branch(asm, cond_ls, "rt.alloc.map")
+    a64::move(asm, x13, x12)
+    a64::label(asm, "rt.alloc.map")
+    a64::push_pair(asm, x12, x13)
+    if os == "macos" { a64::push_pair(asm, x29, x30) }
+    mmap(asm, x13, os.clone())
+    if os == "macos" { a64::pop_pair(asm, x29, x30) }
+    a64::pop_pair(asm, x12, x13)
+    if os == "macos" {
+        a64::cmp_imm(asm, x0, -1)
+        a64::branch(asm, cond_eq, "rt.alloc.failed")
+    } else {
+        a64::tst(asm, x0, x0)
+        a64::branch(asm, cond_mi, "rt.alloc.failed")
+    }
+    a64::add(asm, x9, x0, x12)
+    a64::store(asm, x28, 0, x9)
+    a64::add(asm, x9, x0, x13)
+    a64::store(asm, x28, 8, x9)
+    heap_unlock(asm)
+    a64::ret(asm)
+    a64::label(asm, "rt.alloc.failed")
+    heap_unlock(asm)
+    fault_with(asm, "rt.m.memory")
+
+    a64::label(asm, "rt.free")
+    if checked_storage == 1 {
+        a64::store(asm, x0, 0, xzr)
+        a64::ret(asm)
+    }
+    heap_lock(asm, "free")
+    size_class(asm, x1, x11, "free")
+    a64::lea(asm, x12, x28, 64)
+    a64::lsl_imm(asm, x13, x11, 3)
+    a64::add(asm, x12, x12, x13)
+    a64::load(asm, x9, x12, 0)
+    a64::store(asm, x0, 0, x9)
+    a64::store(asm, x12, 0, x0)
+    heap_unlock(asm)
+    a64::ret(asm)
+}
+
+# rt.retain adds a reference to the value in x0:x1 and preserves every
+# register x0..x30. rt.release drops one and frees the object, releasing its
+# contents first, when none remain. Static objects have a negative count.
+func refcount_routines(asm: &mut Asm, runtime: str) {
+    a64::label(asm, "rt.retain")
+    a64::cmp_imm(asm, x0, 5)
+    a64::branch(asm, cond_lt, "rt.retain.done")
+    a64::cmp_imm(asm, x0, 12)
+    a64::branch(asm, cond_le, "rt.retain.check")
+    a64::cmp_imm(asm, x0, tag_channel)
+    a64::branch(asm, cond_lt, "rt.retain.done")
+    a64::cmp_imm(asm, x0, tag_thread)
+    a64::branch(asm, cond_gt, "rt.retain.done")
+    a64::label(asm, "rt.retain.check")
+    a64::tst(asm, x1, x1)
+    a64::branch(asm, cond_eq, "rt.retain.done")
+    a64::push_pair(asm, x9, x10)
+    a64::label(asm, "rt.retain.retry")
+    a64::ldaxr(asm, x9, x1)
+    a64::tst(asm, x9, x9)
+    if checked_storage == 1 { a64::branch(asm, cond_eq, "rt.storage-freed") }
+    a64::branch(asm, cond_mi, "rt.retain.static")
+    a64::add_imm(asm, x9, 1)
+    a64::stlxr(asm, x10, x9, x1)
+    a64::tst(asm, x10, x10)
+    a64::branch(asm, cond_ne, "rt.retain.retry")
+    a64::label(asm, "rt.retain.static")
+    a64::pop_pair(asm, x9, x10)
+    a64::label(asm, "rt.retain.done")
+    a64::ret(asm)
+
+    a64::label(asm, "rt.release")
+    a64::cmp_imm(asm, x0, 5)
+    a64::branch(asm, cond_lt, "rt.release.done")
+    a64::cmp_imm(asm, x0, 12)
+    a64::branch(asm, cond_le, "rt.release.check")
+    a64::cmp_imm(asm, x0, tag_channel)
+    a64::branch(asm, cond_lt, "rt.release.done")
+    a64::cmp_imm(asm, x0, tag_thread)
+    a64::branch(asm, cond_gt, "rt.release.done")
+    a64::label(asm, "rt.release.check")
+    a64::tst(asm, x1, x1)
+    a64::branch(asm, cond_eq, "rt.release.done")
+    a64::label(asm, "rt.release.retry")
+    a64::ldaxr(asm, x9, x1)
+    a64::tst(asm, x9, x9)
+    if checked_storage == 1 { a64::branch(asm, cond_eq, "rt.storage-freed") }
+    a64::branch(asm, cond_mi, "rt.release.done")
+    a64::sub_imm(asm, x9, 1)
+    a64::stlxr(asm, x10, x9, x1)
+    a64::tst(asm, x10, x10)
+    a64::branch(asm, cond_ne, "rt.release.retry")
+    a64::tst(asm, x9, x9)
+    a64::branch(asm, cond_ne, "rt.release.done")
+    a64::cmp_imm(asm, x0, tag_channel)
+    a64::branch(asm, cond_ge, "rt.release.sync")
+    # Free the object. Locals: [x29-8] object, [x29-16] size,
+    # [x29-24] cursor, [x29-32] values left.
+    a64::push_pair(asm, x29, x30)
+    a64::move(asm, x29, sp)
+    a64::sub_imm(asm, sp, 32)
+    a64::store(asm, x29, -8, x1)
+    a64::load(asm, x10, x1, 8)
+    # Strings and errors: no contents, size 16 + length.
+    a64::cmp_imm(asm, x0, 6)
+    a64::branch(asm, cond_gt, "rt.release.records")
+    a64::lea(asm, x9, x10, 16)
+    a64::store(asm, x29, -16, x9)
+    a64::set(asm, x10, 0)
+    a64::jump(asm, "rt.release.contents")
+    a64::label(asm, "rt.release.records")
+    a64::cmp_imm(asm, x0, 8)
+    a64::branch(asm, cond_eq, "rt.release.list")
+    a64::cmp_imm(asm, x0, 9)
+    a64::branch(asm, cond_eq, "rt.release.map")
+    a64::cmp_imm(asm, x0, 10)
+    a64::branch(asm, cond_eq, "rt.release.choice")
+    a64::cmp_imm(asm, x0, 11)
+    a64::branch(asm, cond_eq, "rt.release.choice")
+    # Tuples (7) and options (12): count values from +16.
+    a64::lsl_imm(asm, x9, x10, 4)
+    a64::add_imm(asm, x9, 16)
+    a64::store(asm, x29, -16, x9)
+    a64::lea(asm, x9, x1, 16)
+    a64::jump(asm, "rt.release.contents-at")
+    a64::label(asm, "rt.release.list")
+    # Lists: flags at +24 (1 = packed bytes, 0 = generic 16-byte values), capacity at +16.
+    a64::load(asm, x9, x1, 24)
+    a64::cmp_imm(asm, x9, 1)
+    a64::branch(asm, cond_ne, "rt.release.list.generic")
+    a64::load(asm, x9, x1, 16)
+    a64::add_imm(asm, x9, 32)
+    a64::store(asm, x29, -16, x9)
+    a64::jump(asm, "rt.release.free")
+    a64::label(asm, "rt.release.list.generic")
+    a64::load(asm, x9, x1, 16)
+    a64::lsl_imm(asm, x9, x9, 4)
+    a64::add_imm(asm, x9, 32)
+    a64::store(asm, x29, -16, x9)
+    a64::lea(asm, x9, x1, 32)
+    a64::jump(asm, "rt.release.contents-at")
+    a64::label(asm, "rt.release.map")
+    # Maps: count entries of two values from +32, capacity at +16, optional hash index at +24.
+    a64::load(asm, x9, x1, 24)
+    a64::tst(asm, x9, x9)
+    a64::branch(asm, cond_eq, "rt.release.map.body")
+    a64::move(asm, x0, x9)
+    a64::load(asm, x1, x9, 8)
+    a64::call(asm, "rt.free")
+    a64::load(asm, x1, x29, -8)
+    a64::load(asm, x10, x1, 8)
+    a64::label(asm, "rt.release.map.body")
+    a64::load(asm, x9, x1, 16)
+    a64::lsl_imm(asm, x9, x9, 5)
+    a64::add_imm(asm, x9, 32)
+    a64::store(asm, x29, -16, x9)
+    a64::add(asm, x10, x10, x10)
+    a64::lea(asm, x9, x1, 32)
+    a64::jump(asm, "rt.release.contents-at")
+    a64::label(asm, "rt.release.choice")
+    # Structs and choices: count values from +32.
+    a64::lsl_imm(asm, x9, x10, 4)
+    a64::add_imm(asm, x9, 32)
+    a64::store(asm, x29, -16, x9)
+    a64::lea(asm, x9, x1, 32)
+    a64::label(asm, "rt.release.contents-at")
+    a64::store(asm, x29, -24, x9)
+    a64::label(asm, "rt.release.contents")
+    a64::store(asm, x29, -32, x10)
+    a64::label(asm, "rt.release.loop")
+    a64::load(asm, x10, x29, -32)
+    a64::tst(asm, x10, x10)
+    a64::branch(asm, cond_eq, "rt.release.free")
+    a64::sub_imm(asm, x10, 1)
+    a64::store(asm, x29, -32, x10)
+    a64::load(asm, x9, x29, -24)
+    a64::load(asm, x0, x9, 0)
+    a64::load(asm, x1, x9, 8)
+    a64::add_imm(asm, x9, 16)
+    a64::store(asm, x29, -24, x9)
+    a64::call(asm, "rt.release")
+    a64::jump(asm, "rt.release.loop")
+    a64::label(asm, "rt.release.free")
+    a64::load(asm, x0, x29, -8)
+    a64::load(asm, x1, x29, -16)
+    a64::call(asm, "rt.free")
+    a64::move(asm, sp, x29)
+    a64::pop_pair(asm, x29, x30)
+    a64::label(asm, "rt.release.done")
+    a64::ret(asm)
+    a64::label(asm, "rt.release.sync")
+    bridge(asm, runtime + "drop_sync", [x0, x1])
+    a64::label(asm, "rt.storage-freed")
+    fault_with(asm, "rt.m.storage-freed")
+}
+
+# Integer and byte arithmetic. Bytes wrap. Ints that overflow, and any big
+# operand, go to the runtime's big routines with x0..x3 intact.
+func arithmetic_routines(asm: &mut Asm, runtime: str) {
+    operators := ["add", "sub", "mul"]
+    for name in operators {
+        routine := "rt." + name
+        a64::label(asm, routine.clone())
+        a64::cmp_imm(asm, x0, tag_int)
+        a64::branch(asm, cond_ne, routine.clone() + ".other")
+        a64::cmp_imm(asm, x2, tag_int)
+        a64::branch(asm, cond_ne, routine.clone() + ".other")
+        if name == "add" {
+            a64::adds(asm, x9, x1, x3)
+            a64::branch(asm, cond_vs, routine.clone() + ".big")
+        } else if name == "sub" {
+            a64::subs(asm, x9, x1, x3)
+            a64::branch(asm, cond_vs, routine.clone() + ".big")
+        } else {
+            a64::mul(asm, x9, x1, x3)
+            a64::smulh(asm, x10, x1, x3)
+            a64::asr_imm(asm, x11, x9, 63)
+            a64::cmp(asm, x10, x11)
+            a64::branch(asm, cond_ne, routine.clone() + ".big")
+        }
+        a64::move(asm, x1, x9)
+        a64::set(asm, x0, tag_int)
+        a64::ret(asm)
+        a64::label(asm, routine.clone() + ".other")
+        a64::cmp(asm, x0, x2)
+        a64::branch(asm, cond_ne, routine.clone() + ".unsupported")
+        a64::cmp_imm(asm, x0, tag_float)
+        a64::branch(asm, cond_eq, routine.clone() + ".float")
+        a64::cmp_imm(asm, x0, tag_byte)
+        a64::branch(asm, cond_ne, if name == "add" { routine.clone() + ".str" } else { routine.clone() + ".unsupported" })
+        if name == "add" { a64::add(asm, x1, x1, x3) }
+        else if name == "sub" { a64::sub(asm, x1, x1, x3) }
+        else { a64::mul(asm, x1, x1, x3) }
+        a64::and_byte(asm, x1, x1)
+        a64::set(asm, x0, tag_byte)
+        a64::ret(asm)
+        a64::label(asm, routine.clone() + ".float")
+        a64::fmov_to_d(asm, 0, x1)
+        a64::fmov_to_d(asm, 1, x3)
+        if name == "add" { a64::fadd_d(asm, 0, 0, 1) }
+        else if name == "sub" { a64::fsub_d(asm, 0, 0, 1) }
+        else { a64::fmul_d(asm, 0, 0, 1) }
+        a64::fmov_from_d(asm, x1, 0)
+        a64::set(asm, x0, tag_float)
+        a64::ret(asm)
+        if name == "add" {
+            a64::label(asm, routine.clone() + ".str")
+            a64::cmp_imm(asm, x0, tag_str)
+            a64::branch(asm, cond_eq, "rt.concat")
+            a64::cmp_imm(asm, x0, tag_list)
+            a64::branch(asm, cond_ne, routine.clone() + ".unsupported")
+            bridge(asm, runtime.clone() + "concat_lists", [x0, x1, x2, x3])
+        }
+        a64::label(asm, routine.clone() + ".unsupported")
+        integer_operands(asm, routine.clone())
+        fault_with(asm, "rt.m.operands-" + name)
+        a64::label(asm, routine.clone() + ".big")
+        bridge(asm, runtime.clone() + "big_" + name, [x0, x1, x2, x3])
+    }
+
+    for name in ["div", "rem"] {
+        routine := "rt." + name
+        a64::label(asm, routine.clone())
+        a64::cmp(asm, x0, x2)
+        a64::branch(asm, cond_ne, routine.clone() + ".unsupported")
+        a64::cmp_imm(asm, x0, tag_int)
+        a64::branch(asm, cond_ne, routine.clone() + ".byte")
+        a64::tst(asm, x3, x3)
+        a64::branch(asm, cond_eq, "rt.divide-by-zero")
+        a64::cmp_imm(asm, x3, -1)
+        a64::branch(asm, cond_ne, routine.clone() + ".divide")
+        # The most negative int divided by -1 is 2^63, a big.
+        a64::set(asm, x9, -9223372036854775807 - 1)
+        a64::cmp(asm, x1, x9)
+        a64::branch(asm, cond_eq, routine.clone() + ".big")
+        a64::label(asm, routine.clone() + ".divide")
+        a64::sdiv(asm, x9, x1, x3)
+        if name == "div" {
+            a64::move(asm, x1, x9)
+        } else {
+            a64::msub(asm, x1, x9, x3, x1)
+        }
+        a64::set(asm, x0, tag_int)
+        a64::ret(asm)
+        a64::label(asm, routine.clone() + ".byte")
+        a64::cmp_imm(asm, x0, tag_float)
+        a64::branch(asm, cond_eq, routine.clone() + ".float")
+        a64::cmp_imm(asm, x0, tag_byte)
+        a64::branch(asm, cond_ne, routine.clone() + ".unsupported")
+        a64::tst(asm, x3, x3)
+        a64::branch(asm, cond_eq, "rt.byte-divide-by-zero")
+        a64::udiv(asm, x9, x1, x3)
+        if name == "div" {
+            a64::move(asm, x1, x9)
+        } else {
+            a64::msub(asm, x1, x9, x3, x1)
+        }
+        a64::set(asm, x0, tag_byte)
+        a64::ret(asm)
+        a64::label(asm, routine.clone() + ".float")
+        if name == "div" {
+            a64::fmov_to_d(asm, 0, x1)
+            a64::fmov_to_d(asm, 1, x3)
+            a64::fdiv_d(asm, 0, 0, 1)
+            a64::fmov_from_d(asm, x1, 0)
+            a64::set(asm, x0, tag_float)
+            a64::ret(asm)
+        } else {
+            bridge(asm, runtime.clone() + "float_rem", [x0, x1, x2, x3])
+        }
+        a64::label(asm, routine.clone() + ".unsupported")
+        integer_operands(asm, routine.clone())
+        fault_with(asm, "rt.m.operands-" + name)
+        a64::label(asm, routine.clone() + ".big")
+        bridge(asm, runtime.clone() + "big_" + name, [x0, x1, x2, x3])
+    }
+
+    a64::label(asm, "rt.neg")
+    a64::cmp_imm(asm, x0, tag_int)
+    a64::branch(asm, cond_ne, "rt.neg.byte")
+    a64::negs(asm, x9, x1)
+    a64::branch(asm, cond_vs, "rt.neg.big")
+    a64::move(asm, x1, x9)
+    a64::ret(asm)
+    a64::label(asm, "rt.neg.byte")
+    a64::cmp_imm(asm, x0, tag_float)
+    a64::branch(asm, cond_eq, "rt.neg.float")
+    a64::cmp_imm(asm, x0, tag_byte)
+    a64::branch(asm, cond_ne, "rt.neg.unsupported")
+    a64::negs(asm, x1, x1)
+    a64::and_byte(asm, x1, x1)
+    a64::ret(asm)
+    a64::label(asm, "rt.neg.float")
+    a64::set(asm, x9, -9223372036854775807 - 1)
+    a64::eor(asm, x1, x1, x9)
+    a64::ret(asm)
+    a64::label(asm, "rt.neg.unsupported")
+    a64::cmp_imm(asm, x0, tag_big)
+    a64::branch(asm, cond_eq, "rt.neg.big")
+    fault_with(asm, "rt.m.unary")
+    a64::label(asm, "rt.neg.big")
+    bridge(asm, runtime + "big_neg", [x0, x1])
+
+    a64::label(asm, "rt.divide-by-zero")
+    fault_with(asm, "rt.m.divide")
+    a64::label(asm, "rt.byte-divide-by-zero")
+    fault_with(asm, "rt.m.byte-divide")
+}
+
+# Jump to `routine`.big when both operands are ints and at least one is a big;
+# otherwise fall through.
+func integer_operands(asm: &mut Asm, routine: str) {
+    a64::cmp_imm(asm, x0, tag_int)
+    a64::branch(asm, cond_eq, routine.clone() + ".left")
+    a64::cmp_imm(asm, x0, tag_big)
+    a64::branch(asm, cond_ne, routine.clone() + ".fault")
+    a64::label(asm, routine.clone() + ".left")
+    a64::cmp_imm(asm, x2, tag_int)
+    a64::branch(asm, cond_eq, routine.clone() + ".big")
+    a64::cmp_imm(asm, x2, tag_big)
+    a64::branch(asm, cond_eq, routine.clone() + ".big")
+    a64::label(asm, routine + ".fault")
+}
+
+func comparison_routines(asm: &mut Asm, runtime: str) {
+    for name in ["lt", "le", "gt", "ge"] {
+        routine := "rt." + name
+        condition := cond_ge
+        if name == "lt" { condition = cond_lt }
+        if name == "le" { condition = cond_le }
+        if name == "gt" { condition = cond_gt }
+        a64::label(asm, routine.clone())
+        a64::cmp(asm, x0, x2)
+        a64::branch(asm, cond_ne, routine.clone() + ".unsupported")
+        a64::cmp_imm(asm, x0, tag_int)
+        a64::branch(asm, cond_eq, routine.clone() + ".compare")
+        a64::cmp_imm(asm, x0, tag_float)
+        a64::branch(asm, cond_eq, routine.clone() + ".float")
+        a64::cmp_imm(asm, x0, tag_byte)
+        a64::branch(asm, cond_ne, routine.clone() + ".unsupported")
+        a64::label(asm, routine.clone() + ".compare")
+        a64::cmp(asm, x1, x3)
+        a64::cset(asm, x1, condition)
+        a64::set(asm, x0, tag_bool)
+        a64::ret(asm)
+        a64::label(asm, routine.clone() + ".float")
+        a64::fmov_to_d(asm, 0, x1)
+        a64::fmov_to_d(asm, 1, x3)
+        a64::fcmp_d(asm, 0, 1)
+        float_cond := cond_ge
+        if name == "lt" { float_cond = cond_mi }
+        if name == "le" { float_cond = cond_ls }
+        if name == "gt" { float_cond = cond_gt }
+        a64::cset(asm, x1, float_cond)
+        a64::set(asm, x0, tag_bool)
+        a64::ret(asm)
+        a64::label(asm, routine.clone() + ".unsupported")
+        a64::cmp_imm(asm, x0, tag_str)
+        a64::branch(asm, cond_ne, routine.clone() + ".ints")
+        a64::cmp_imm(asm, x2, tag_str)
+        a64::branch(asm, cond_ne, routine.clone() + ".ints")
+        bridge(asm, runtime.clone() + "str_" + name, [x0, x1, x2, x3])
+        a64::label(asm, routine.clone() + ".ints")
+        integer_operands(asm, routine.clone())
+        fault_with(asm, "rt.m.operands-" + name)
+        a64::label(asm, routine.clone() + ".big")
+        bridge(asm, runtime.clone() + "big_" + name, [x0, x1, x2, x3])
+    }
+
+    a64::label(asm, "rt.ne")
+    a64::push_pair(asm, x29, x30)
+    a64::call(asm, "rt.eq")
+    a64::set(asm, x9, 1)
+    a64::eor(asm, x1, x1, x9)
+    a64::pop_pair(asm, x29, x30)
+    a64::ret(asm)
+
+    a64::label(asm, "rt.eq")
+    a64::cmp(asm, x0, x2)
+    a64::branch(asm, cond_ne, "rt.eq.false")
+    a64::cmp_imm(asm, x0, tag_float)
+    a64::branch(asm, cond_eq, "rt.eq.float")
+    a64::cmp_imm(asm, x0, tag_str)
+    a64::branch(asm, cond_eq, "rt.eq.str")
+    a64::cmp_imm(asm, x0, tag_err)
+    a64::branch(asm, cond_eq, "rt.eq.err")
+    a64::cmp_imm(asm, x0, tag_str)
+    a64::branch(asm, cond_hi, "rt.eq.unsupported")
+    a64::cmp(asm, x1, x3)
+    a64::cset(asm, x1, cond_eq)
+    a64::set(asm, x0, tag_bool)
+    a64::ret(asm)
+    a64::label(asm, "rt.eq.float")
+    a64::fmov_to_d(asm, 0, x1)
+    a64::fmov_to_d(asm, 1, x3)
+    a64::fcmp_d(asm, 0, 1)
+    a64::cset(asm, x1, cond_eq)
+    a64::set(asm, x0, tag_bool)
+    a64::ret(asm)
+    a64::label(asm, "rt.eq.err")
+    # noerr has a null payload. Two errors compare by message.
+    a64::cmp(asm, x1, x3)
+    a64::branch(asm, cond_eq, "rt.eq.true")
+    a64::tst(asm, x1, x1)
+    a64::branch(asm, cond_eq, "rt.eq.false")
+    a64::tst(asm, x3, x3)
+    a64::branch(asm, cond_eq, "rt.eq.false")
+    a64::label(asm, "rt.eq.str")
+    a64::load(asm, x9, x1, 8)
+    a64::load(asm, x10, x3, 8)
+    a64::cmp(asm, x9, x10)
+    a64::branch(asm, cond_ne, "rt.eq.false")
+    a64::push_pair(asm, x29, x30)
+    a64::lea(asm, x0, x1, 16)
+    a64::lea(asm, x1, x3, 16)
+    a64::move(asm, x2, x9)
+    a64::call(asm, "rt.same_bytes")
+    a64::move(asm, x1, x0)
+    a64::set(asm, x0, tag_bool)
+    a64::pop_pair(asm, x29, x30)
+    a64::ret(asm)
+    a64::label(asm, "rt.eq.true")
+    a64::set(asm, x0, tag_bool)
+    a64::set(asm, x1, 1)
+    a64::ret(asm)
+    a64::label(asm, "rt.eq.false")
+    a64::set(asm, x0, tag_bool)
+    a64::set(asm, x1, 0)
+    a64::ret(asm)
+    a64::label(asm, "rt.eq.unsupported")
+    bridge(asm, runtime + "equal", [x0, x1, x2, x3])
+}
+
+# rt.concat joins the string objects in x1 and x3 into a new object.
+func string_routines(asm: &mut Asm, runtime: str) {
+    a64::label(asm, "rt.concat")
+    a64::push_pair(asm, x29, x30)
+    a64::push_pair(asm, x1, x3)
+    a64::load(asm, x9, x1, 8)
+    a64::load(asm, x10, x3, 8)
+    a64::add(asm, x11, x9, x10)
+    a64::push_one(asm, x11)
+    a64::lea(asm, x0, x11, 16)
+    a64::call(asm, "rt.alloc")
+    a64::pop_one(asm, x11)
+    a64::pop_pair(asm, x13, x14)
+    a64::set(asm, x9, 1)
+    a64::store(asm, x0, 0, x9)
+    a64::store(asm, x0, 8, x11)
+    a64::move(asm, x12, x0)
+    a64::lea(asm, x0, x12, 16)
+    a64::load(asm, x2, x13, 8)
+    a64::lea(asm, x1, x13, 16)
+    a64::call(asm, "rt.copy_bytes")
+    a64::load(asm, x2, x14, 8)
+    a64::lea(asm, x1, x14, 16)
+    a64::call(asm, "rt.copy_bytes")
+    a64::set(asm, x0, tag_str)
+    a64::move(asm, x1, x12)
+    a64::pop_pair(asm, x29, x30)
+    a64::ret(asm)
+
+    # rt.to_str renders ints, bools and strings.
+    a64::label(asm, "rt.to_str")
+    a64::cmp_imm(asm, x0, tag_str)
+    a64::branch(asm, cond_ne, "rt.to_str.bool")
+    a64::push_pair(asm, x29, x30)
+    a64::call(asm, "rt.retain")
+    a64::pop_pair(asm, x29, x30)
+    a64::ret(asm)
+    a64::label(asm, "rt.to_str.bool")
+    a64::cmp_imm(asm, x0, tag_bool)
+    a64::branch(asm, cond_ne, "rt.to_str.int")
+    a64::move(asm, x9, x1)
+    a64::set(asm, x0, tag_str)
+    a64::adr_label(asm, x1, "rt.s.true")
+    a64::tst(asm, x9, x9)
+    a64::branch(asm, cond_ne, "rt.to_str.return")
+    a64::adr_label(asm, x1, "rt.s.false")
+    a64::label(asm, "rt.to_str.return")
+    a64::ret(asm)
+    a64::label(asm, "rt.to_str.int")
+    a64::cmp_imm(asm, x0, tag_int)
+    a64::branch(asm, cond_ne, "rt.to_str.unsupported")
+    a64::push_pair(asm, x29, x30)
+    a64::sub_imm(asm, sp, 32)
+    a64::lea(asm, x9, sp, 32)
+    a64::move(asm, x10, x1)
+    a64::set(asm, x11, 0)
+    a64::tst(asm, x10, x10)
+    a64::branch(asm, cond_ge, "rt.to_str.digits")
+    # Unsigned division handles i64::MIN after two's complement negation.
+    a64::negs(asm, x10, x10)
+    a64::set(asm, x11, 1)
+    a64::label(asm, "rt.to_str.digits")
+    a64::set(asm, x12, 10)
+    a64::udiv(asm, x13, x10, x12)
+    a64::msub(asm, x14, x13, x12, x10)
+    a64::add_imm(asm, x14, 48)
+    a64::sub_imm(asm, x9, 1)
+    a64::store_byte(asm, x9, 0, x14)
+    a64::move(asm, x10, x13)
+    a64::tst(asm, x10, x10)
+    a64::branch(asm, cond_ne, "rt.to_str.digits")
+    a64::tst(asm, x11, x11)
+    a64::branch(asm, cond_eq, "rt.to_str.copy")
+    a64::sub_imm(asm, x9, 1)
+    a64::set(asm, x14, 45)
+    a64::store_byte(asm, x9, 0, x14)
+    a64::label(asm, "rt.to_str.copy")
+    a64::lea(asm, x10, sp, 32)
+    a64::sub(asm, x10, x10, x9)
+    a64::push_pair(asm, x9, x10)
+    a64::lea(asm, x0, x10, 16)
+    a64::call(asm, "rt.alloc")
+    a64::pop_pair(asm, x9, x10)
+    a64::set(asm, x11, 1)
+    a64::store(asm, x0, 0, x11)
+    a64::store(asm, x0, 8, x10)
+    a64::move(asm, x12, x0)
+    a64::lea(asm, x0, x12, 16)
+    a64::move(asm, x1, x9)
+    a64::move(asm, x2, x10)
+    a64::call(asm, "rt.copy_bytes")
+    a64::add_imm(asm, sp, 32)
+    a64::set(asm, x0, tag_str)
+    a64::move(asm, x1, x12)
+    a64::pop_pair(asm, x29, x30)
+    a64::ret(asm)
+    a64::label(asm, "rt.to_str.unsupported")
+    bridge(asm, runtime + "render", [x0, x1])
+
+    a64::label(asm, "rt.field-missing")
+    fault_with(asm, "rt.m.field-value")
+    a64::label(asm, "rt.not-callable")
+    fault_with(asm, "rt.m.callable")
+    a64::label(asm, "rt.index-oob")
+    a64::cmp_imm(asm, x10, 0)
+    a64::branch(asm, cond_lt, "rt.index-neg")
+    fault_with(asm, "rt.m.index-oob")
+    a64::label(asm, "rt.index-neg")
+    fault_with(asm, "rt.m.index-neg")
+
+    # rt.list_grow(x0 = list_ptr) -> x0 = grown_list_ptr
+    a64::label(asm, "rt.list_grow")
+    a64::push_pair(asm, x29, x30)
+    a64::move(asm, x29, sp)
+    a64::sub_imm(asm, sp, 48)
+    a64::store(asm, x29, -8, x0)
+    a64::load(asm, x9, x0, 8)
+    a64::store(asm, x29, -24, x9)
+    a64::load(asm, x10, x0, 16)
+    a64::store(asm, x29, -16, x10)
+    a64::add(asm, x10, x10, x10)
+    a64::cmp_imm(asm, x10, 4)
+    a64::branch(asm, cond_ge, "rt.list_grow.sized")
+    a64::set(asm, x10, 4)
+    a64::label(asm, "rt.list_grow.sized")
+    a64::store(asm, x29, -32, x10)
+    a64::lsl_imm(asm, x0, x10, 4)
+    a64::add_imm(asm, x0, 32)
+    a64::call(asm, "rt.alloc")
+    a64::store(asm, x29, -40, x0)
+    a64::load(asm, x1, x29, -8)
+    a64::load(asm, x2, x29, -24)
+    a64::lsl_imm(asm, x2, x2, 4)
+    a64::add_imm(asm, x2, 32)
+    a64::call(asm, "rt.copy_bytes")
+    a64::load(asm, x9, x29, -40)
+    a64::load(asm, x10, x29, -32)
+    a64::store(asm, x9, 16, x10)
+    a64::load(asm, x0, x29, -8)
+    a64::load(asm, x1, x29, -16)
+    a64::lsl_imm(asm, x1, x1, 4)
+    a64::add_imm(asm, x1, 32)
+    a64::call(asm, "rt.free")
+    a64::load(asm, x0, x29, -40)
+    a64::move(asm, sp, x29)
+    a64::pop_pair(asm, x29, x30)
+    a64::ret(asm)
+
+    # rt.bytes_grow(x0 = packed_list_ptr) -> x0 = grown_list_ptr
+    a64::label(asm, "rt.bytes_grow")
+    a64::push_pair(asm, x29, x30)
+    a64::move(asm, x29, sp)
+    a64::sub_imm(asm, sp, 48)
+    a64::store(asm, x29, -8, x0)
+    a64::load(asm, x9, x0, 8)
+    a64::store(asm, x29, -24, x9)
+    a64::load(asm, x10, x0, 16)
+    a64::store(asm, x29, -16, x10)
+    a64::add(asm, x10, x10, x10)
+    a64::cmp_imm(asm, x10, 16)
+    a64::branch(asm, cond_ge, "rt.bytes_grow.sized")
+    a64::set(asm, x10, 16)
+    a64::label(asm, "rt.bytes_grow.sized")
+    a64::store(asm, x29, -32, x10)
+    a64::lea(asm, x0, x10, 32)
+    a64::call(asm, "rt.alloc")
+    a64::store(asm, x29, -40, x0)
+    a64::load(asm, x1, x29, -8)
+    a64::load(asm, x2, x29, -24)
+    a64::add_imm(asm, x2, 32)
+    a64::call(asm, "rt.copy_bytes")
+    a64::load(asm, x9, x29, -40)
+    a64::load(asm, x10, x29, -32)
+    a64::store(asm, x9, 16, x10)
+    a64::load(asm, x0, x29, -8)
+    a64::load(asm, x1, x29, -16)
+    a64::add_imm(asm, x1, 32)
+    a64::call(asm, "rt.free")
+    a64::load(asm, x0, x29, -40)
+    a64::move(asm, sp, x29)
+    a64::pop_pair(asm, x29, x30)
+    a64::ret(asm)
+}
+
+func runtime_messages() list<(str, str)> {
+    return [
+        ("rt.m.divide", "integer division by zero"),
+        ("rt.m.storage-freed", "storage check: a value refers to a freed object"),
+        ("rt.m.byte-divide", "byte division by zero"),
+        ("rt.m.operands-add", "unsupported operands for +"),
+        ("rt.m.operands-sub", "unsupported operands for -"),
+        ("rt.m.operands-mul", "unsupported operands for *"),
+        ("rt.m.operands-div", "unsupported operands for /"),
+        ("rt.m.operands-rem", "unsupported operands for %"),
+        ("rt.m.operands-lt", "unsupported operands for <"),
+        ("rt.m.operands-le", "unsupported operands for <="),
+        ("rt.m.operands-gt", "unsupported operands for >"),
+        ("rt.m.operands-ge", "unsupported operands for >="),
+        ("rt.m.unary", "unsupported unary operator -"),
+        ("rt.m.equality", "equality is not supported for this value yet"),
+        ("rt.m.to_str", "to_str is not supported for this value yet"),
+        ("rt.m.memory", "out of memory"),
+        ("rt.m.write", "could not write output"),
+        ("rt.m.field-value", "cannot read field value"),
+        ("rt.m.callable", "value is not callable"),
+        ("rt.m.index-oob", "index or key is out of range"),
+        ("rt.m.index-neg", "index is negative or out of range"),
+        ("rt.s.true", "true"),
+        ("rt.s.false", "false"),
+    ]
+}
+
+# All blocks of the program. The startup code comes first because the
+# executable's entry point is the first byte of the image (0x400000 + 176).
+func program(functions: list<Function>, strings: list<str>, entry: str, runtime: str) list<Block> {
+    return program_for_os(functions, strings, entry, runtime, "linux")
+}
+
+func module_blocks_for_os(functions: list<Function>, runtime: str, os: str) list<Block> {
+    asm := a64::start("")
+    for function in functions { function_blocks(function, &mut asm, runtime.clone(), os.clone()) }
+    blocks := a64::finish(&mut asm)
+    return blocks.slice(1, blocks.len())
+}
+
+func startup_blocks_for_os(entry: str, runtime: str, os: str) list<Block> {
+    asm := a64::start("rt.start")
+    startup(&mut asm, entry, os.clone())
+    if os == "macos" { thread_trampoline(&mut asm, runtime) }
+    return a64::finish(&mut asm)
+}
+
+func runtime_tail_blocks_for_os(runtime: str, os: str, prefix_len: int) list<Block> {
+    asm := a64::start("")
+    helper_routines(&mut asm)
+    write_routine(&mut asm, os.clone())
+    print_routines(&mut asm, os.clone())
+    alloc_routine(&mut asm, os)
+    refcount_routines(&mut asm, runtime.clone())
+    arithmetic_routines(&mut asm, runtime.clone())
+    comparison_routines(&mut asm, runtime.clone())
+    string_routines(&mut asm, runtime)
+    blocks := a64::finish(&mut asm)
+    out := blocks.slice(1, blocks.len())
+    total := prefix_len
+    for block in out.clone() { total = total + block.1.len() }
+    if total % 8 != 0 {
+        out.push(("rt.align", [0x00, 0x00, 0x00, 0x00], []))
+    }
+    out.push(("rt.newline", [0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], []))
+    for message in runtime_messages() { out.push(string_block(message.0, message.1)) }
+    return out
+}
+
+func program_for_os(functions: list<Function>, strings: list<str>, entry: str, runtime: str, os: str) list<Block> {
+    blocks := startup_blocks_for_os(entry, runtime.clone(), os.clone())
+    for b in module_blocks_for_os(functions, runtime.clone(), os.clone()) { blocks.push(b) }
+    prefix_len := 0
+    for b in blocks.clone() { prefix_len = prefix_len + b.1.len() }
+    for b in runtime_tail_blocks_for_os(runtime, os, prefix_len) { blocks.push(b) }
+    for text, index in strings { blocks.push(string_block("s" + index.to_str(), text)) }
+    return blocks
+}

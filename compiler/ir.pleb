@@ -1,0 +1,3129 @@
+# Lower checked Pleb functions to a flat instruction list over numbered slots.
+#
+# Every value occupies one 16-byte slot: a tag word and a payload word. The
+# lowering tracks each slot's static type to type literals the way the seed's
+# checker does (a hex literal is a byte exactly when its expected type is
+# byte), to choose default values and to resolve fields, tuple components and
+# choice variants. Operators and methods dispatch on the runtime tag, as the
+# seed's runtime does.
+#
+# Ownership. A slot owns one reference to its value. A slot whose type starts
+# with "~" is a borrowed temporary: it reads a value owned elsewhere (a field
+# or a value behind a reference) and holds no reference. A slot whose type
+# starts with "&mut " holds the address of a 16-byte cell. Temporaries are
+# cleared at the end of their statement, so that objects read in one
+# statement stay unshared for mutation in the next.
+#
+# Several results of a call occupy consecutive slots; their type is the
+# parenthesized list prefixed with "*".
+#
+# Instructions are (op, a, b, c, text, slots):
+#   const   dst tag payload            str     dst tag string-index
+#   copy    dst src                    move    dst src
+#   binary  dst left right op          not     dst src
+#   neg     dst src                    addr    dst slot
+#   load-ref dst ref                   store-ref ref src
+#   label   text=name                  jump    text=label
+#   branch  a=slot text="yes no"       clear   slot
+#   fn-addr dst text=label
+#   call    b=first-result c=count text=label slots=arguments
+#   call-indirect a=callee b=first-result c=count slots=arguments
+#   rt      b=first-result c=count text=label slots=arguments (as word pairs)
+#   return  slots=results              print   dst fd src
+#   to_str  dst src                    record  dst tag variant text=descriptor slots=values
+#   field   dst src byte-offset        variant dst src
+#   is_some dst src                    retag   dst tag src
+#   raw     dst text=intrinsic slots=word arguments
+
+import defaults
+import signatures
+
+# The checking build (hardening/check-storage.sh) sets this to 1. Each write
+# through a place then first checks that every object the place walk made
+# unique is still unshared and that each step's reference lies inside it.
+const checked_storage = 0
+
+const tag_unit    = 0
+const tag_int     = 1
+const tag_byte    = 2
+const tag_bool    = 3
+const tag_float   = 4
+const tag_str     = 5
+const tag_err     = 6
+const tag_tuple   = 7
+const tag_list    = 8
+const tag_map     = 9
+const tag_struct  = 10
+const tag_choice  = 11
+const tag_opt     = 12
+const tag_ref     = 13
+const tag_big     = 14
+const tag_fn      = 15
+const tag_channel = 16
+const tag_thread  = 17
+
+type Node = (str, str, int, int, list<int>)
+type Instr = (str, int, int, int, str, list<int>)
+# Label, argument count, result count, slot count, instructions, slot types.
+type Function = (str, int, int, int, list<Instr>, list<str>)
+# Parameter types and result types.
+type FunctionInfo = (list<str>, list<str>)
+type Signature = (list<(str, str)>, str, bool)
+type Module = (str, list<Node>, list<int>, map<str, int>, list<str>, map<str, Signature>, map<int,
+        str>)
+# Expression task: action, node, expected type, two integers, text.
+type ExprTask = (str, int, str, int, int, str)
+type StmtTask = (str, int, str)
+# A struct field or choice payload: name and type.
+type Field = (str, str)
+type Variant = (str, list<str>)
+
+# Read-only facts about the module whose functions are being lowered.
+struct Source {
+    nodes:           list<Node>,
+    annotations:     map<int, str>,
+    edges:           map<str, int>,
+    imports:         list<str>,
+    module:          int,
+    infos:           list<map<str, FunctionInfo>>,
+    runtime:         str,
+    is_runtime:      bool,
+    structs:         map<str, list<Field>>,
+    choices:         map<str, list<Variant>>,
+    constants:       map<str, int>,
+    std_modules:     map<str, int>,
+    type_map:        map<str, str>,
+    module_prefixes: list<str>,
+    module_locals:   list<map<str, int>>,
+}
+
+# Queued synthesized function: (label, kind, params, results, node_id, detail).
+# kind is "anon", "some", or "choice".
+type SynthFn = (str, str, list<str>, list<str>, int, str)
+
+struct Lowering {
+    code:    list<Instr>,
+    types:   list<str>,
+    pinned:  list<bool>,
+    names:   list<(str, int)>,
+    marks:   list<int>,
+    loops:   list<(str, str)>,
+    labels:  int,
+    prefix:  str,
+    results: list<str>,
+    # For the checking build: each place's reference slot and the slots of
+    # every step of its walk, root first.
+    walks: list<(int, list<int>)>,
+    synth: list<SynthFn>,
+}
+
+func is_checked_storage() bool {
+    return checked_storage == 1
+}
+
+func label_name(module: int, name: str) str {
+    return "m" + module.to_str() + "." + name
+}
+
+# Split "(a,b<c,d>,(e,f))" into its top-level components. A type that is not
+# a parenthesized tuple is returned as a single component.
+func components(text: str) list<str> {
+    if !text.starts_with("(") { return [text] }
+    parts: list<str>
+    depth   := 0
+    current := ""
+    bytes   := text.bytes()
+    last    := bytes.len() - 1
+    for index := 1; index < last; index = index + 1 {
+        octet := bytes[index.clone()].clone()
+        if (octet == 0x2c) && depth == 0 {
+            parts.push(current)
+            current = ""
+            continue
+        }
+        if octet == 0x28 || octet == 0x3c { depth = depth + 1 }
+        if octet == 0x29 || octet == 0x3e { depth = depth - 1 }
+        current = current + text.slice(index.clone(), index + 1)
+    }
+    parts.push(current)
+    return parts
+}
+
+# Parameter and result types for each function in a module. A function whose
+# result node is a parenthesized type list returns several values.
+func function_infos(module: &Module) map<str, FunctionInfo> {
+    infos: map<str, FunctionInfo>
+    for root in module.2.clone() {
+        item := module.1[root.clone()].clone()
+        if item.0 != "function" { continue }
+        signature := module.5.get(item.1.clone())
+        if signature.is_some {
+            found := signature.value
+            params: list<str>
+            for parameter in found.0.clone() { params.push(parameter.1) }
+            result_node := module.1[item.4[1].clone()].clone()
+            results: list<str>
+            if result_node.0 == "no-result" {
+                results = []
+            } else if result_node.0 == "type-arguments" && result_node.1 == "(" {
+                results = components(found.1.clone())
+            } else {
+                results = [found.1.clone()]
+            }
+            infos.put(item.1.clone(), (params, results))
+        }
+    }
+    return infos
+}
+
+func emit(ctx: &mut Lowering, op: str, a: int, b: int, c: int, text: str, slots: list<int>) {
+    ctx.code.push((op, a, b, c, text, slots))
+}
+
+func new_slot(ctx: &mut Lowering, type_name: str) int {
+    ctx.types.push(type_name)
+    ctx.pinned.push(false)
+    return ctx.types.len() - 1
+}
+
+func new_label(ctx: &mut Lowering) str {
+    # Read fields through a method call: in the seed runtime a plain field
+    # read through a reference copies the whole struct.
+    ctx.labels = ctx.labels.clone() + 1
+    return ctx.prefix.clone() + ".L" + ctx.labels.to_str()
+}
+
+func declare(ctx: &mut Lowering, name: str, slot: int) {
+    ctx.pinned[slot.clone()] = true
+    ctx.names.push((name, slot))
+}
+
+func lookup(ctx: &mut Lowering, name: str) opt<int> {
+    for index := ctx.names.len() - 1; index >= 0; index = index - 1 {
+        if ctx.names[index.clone()].0.clone() == name { return opt.some(ctx.names[index].1.clone()) }
+    }
+    return opt.none
+}
+
+# Release the temporaries created since `start`.
+func clear_temps(ctx: &mut Lowering, start: int) {
+    for slot := start.clone(); slot < ctx.types.len(); slot = slot + 1 {
+        if ctx.pinned[slot.clone()].clone() { continue }
+        type_name := ctx.types[slot.clone()].clone()
+        if type_name == "int" || type_name == "bool" || type_name == "byte" || type_name ==
+                "float" ||
+                type_name.starts_with("func(") || type_name.starts_with("~") ||
+                type_name.starts_with("&") {
+            continue
+        }
+        emit(ctx, "clear", slot.clone(), 0, 0, "", [])
+    }
+}
+
+func strip_reference(type_name: str) str {
+    if type_name.starts_with("~") { return type_name.slice(1, type_name.len()) }
+    if type_name.starts_with("&mut ") { return type_name.slice(5, type_name.len()) }
+    if type_name.starts_with("&") { return type_name.slice(1, type_name.len()) }
+    return type_name
+}
+
+# The argument of a one-parameter generic type, such as int in list<int>.
+func inner_type(type_name: str, prefix: str) str {
+    if !type_name.starts_with(prefix.clone()) || !type_name.ends_with(">") { return "" }
+    return type_name.slice(prefix.len(), type_name.len() - 1)
+}
+
+func element_type(type_name: str) str {
+    return inner_type(type_name, "list<")
+}
+
+func option_type(type_name: str) str {
+    return inner_type(type_name, "opt<")
+}
+
+func map_types(type_name: str) (str, str) {
+    inner := inner_type(type_name, "map<")
+    if inner == "" { return "", "" }
+    parts := components("(" + inner + ")")
+    if parts.len() != 2 { return "", "" }
+    return parts[0].clone(), parts[1].clone()
+}
+
+func result_type(results: list<str>) str {
+    if results.len() == 1 { return results[0].clone() }
+    text := "("
+    for result, index in results {
+        if index != 0 { text = text + "," }
+        text = text + result
+    }
+    return text + ")"
+}
+
+func hex_value(text: str) int {
+    digits := "0123456789abcdef"
+    lower  := "0123456789ABCDEF"
+    value  := 0
+    for index := 0; index < text.len(); index = index + 1 {
+        piece := text.slice(index.clone(), index + 1)
+        for digit := 0; digit < 16; digit = digit + 1 {
+            if digits.slice(digit.clone(), digit + 1) == piece || lower.slice(digit.clone(), digit +
+                    1) == piece {
+                value = value * 16 + digit
+                break
+            }
+        }
+    }
+    return value
+}
+
+# Decode a string literal's text, which keeps its quotes and the two escapes
+# the lexer accepts, \\ and \".
+func string_text(literal: str) str {
+    inner := literal.slice(1, literal.len() - 1)
+    if !inner.contains("\\") { return inner }
+    text    := ""
+    escaped := false
+    for piece in inner.chars() {
+        if !escaped && piece == "\\" {
+            escaped = true
+            continue
+        }
+        escaped = false
+        text = text + piece
+    }
+    return text
+}
+
+func intern(strings: &mut list<str>, text: str) int {
+    for index := 0; index < strings.len(); index = index + 1 {
+        if strings[index.clone()].clone() == text { return index }
+    }
+    strings.push(text)
+    return strings.len() - 1
+}
+
+# Literal value and type. Returns the slot that holds it.
+func literal(
+    ctx:      &mut Lowering,
+    strings:  &mut list<str>,
+    text:     str,
+    expected: str
+) (int, str, err) {
+    if text == "true" || text == "false" {
+        slot := new_slot(ctx, "bool")
+        emit(ctx, "const", slot.clone(), tag_bool, if text == "true" { 1 } else { 0 }, "", [])
+        return slot, "bool", noerr
+    }
+    if text == "noerr" {
+        slot := new_slot(ctx, "err")
+        emit(ctx, "const", slot.clone(), tag_err, 0, "", [])
+        return slot, "err", noerr
+    }
+    if text.starts_with("\"") {
+        slot := new_slot(ctx, "str")
+        emit(ctx, "str", slot.clone(), tag_str, intern(strings, string_text(text)), "", [])
+        return slot, "str", noerr
+    }
+    if text.starts_with("0x") {
+        value := hex_value(text.slice(2, text.len()))
+        if expected == "byte" {
+            slot := new_slot(ctx, "byte")
+            emit(ctx, "const", slot.clone(), tag_byte, value, "", [])
+            return slot, "byte", noerr
+        }
+        slot := new_slot(ctx, "int")
+        emit(ctx, "const", slot.clone(), tag_int, value, "", [])
+        return slot, "int", noerr
+    }
+    if text.contains(".") || text.contains("e") || text.contains("E") {
+        return 0, "", error("float literal %s is not supported yet", text)
+    }
+    digits := ""
+    for piece in text.split("_") { digits = digits + piece }
+    parsed := digits.to_int()
+    if parsed.is_some {
+        slot := new_slot(ctx, "int")
+        emit(ctx, "const", slot.clone(), tag_int, parsed.value, "", [])
+        return slot, "int", noerr
+    }
+    return 0, "", error("unrecognized literal %s", text)
+}
+
+# An int literal, optionally negated, outside the 64-bit range. The test
+# compares digits rather than parsing, so it gives the same answer whatever
+# the width of the compiling program's own ints. Hex literals are never
+# negated here.
+func wide_literal(text: str) bool {
+    negative := text.starts_with("-")
+    body     := if negative { text.slice(1, text.len()) } else { text }
+    if body.starts_with("0x") {
+        hex := ""
+        for piece in body.slice(2, body.len()).split("_") { hex = hex + piece }
+        for hex.len() > 1 && hex.starts_with("0") { hex = hex.slice(1, hex.len()) }
+        if hex.len() != 16 { return hex.len() > 16 }
+        return hex.slice(0, 1) > "7"
+    }
+    if body.len() == 0 || float_literal(body.clone()) { return false }
+    digits := ""
+    for piece in body.split("_") { digits = digits + piece }
+    for digits.len() > 1 && digits.starts_with("0") { digits = digits.slice(1, digits.len()) }
+    for octet in digits.bytes() {
+        if octet < 0x30 || octet > 0x39 { return false }
+    }
+    limit := if negative { "9223372036854775808" } else { "9223372036854775807" }
+    if digits.len() != limit.len() { return digits.len() > limit.len() }
+    return digits > limit
+}
+
+# A decimal int literal, the operand of a negation folded into a constant.
+func negatable_literal(node: Node) bool {
+    if node.0 != "literal" || node.1.len() == 0 || node.1.starts_with("0x") || float_literal(node.1.clone()) { return false }
+    first := node.1.bytes()[0].clone()
+    return first >= 0x30 && first <= 0x39
+}
+
+func number(text: str) int {
+    parsed := text.to_int()
+    if parsed.is_some { return parsed.value }
+    return 0
+}
+
+# A decimal literal with a fraction or exponent.
+func float_literal(text: str) bool {
+    if text.len() == 0 || text.starts_with("0x") { return false }
+    first := text.bytes()[0].clone()
+    if first != 0x2e && (first < 0x30 || first > 0x39) { return false }
+    return text.contains(".") || text.contains("e") || text.contains("E")
+}
+
+# Format a FunctionInfo as a signatures.pleb-compatible func(...)... string.
+func func_type_string(params: list<str>, results: list<str>) str {
+    text := "func("
+    for param, idx in params {
+        if idx != 0 { text = text + "," }
+        text = text + param
+    }
+    text = text + ")"
+    if results.len() == 1 {
+        text = text + results[0].clone()
+    } else if results.len() > 1 {
+        text = text + result_type(results)
+    }
+    return text
+}
+
+# Split "func(a,b)c" or "func(a,b)(c,d)" or "func(a)" into (params, results).
+func func_signature_parts(sig: str) (list<str>, list<str>) {
+    if !sig.starts_with("func(") { return [], [] }
+    bytes := sig.bytes()
+    depth := 0
+    close := -1
+    for i := 4; i < bytes.len(); i = i + 1 {
+        b := bytes[i.clone()].clone()
+        if b == 0x28 || b == 0x3c { depth = depth + 1 }
+        if b == 0x29 || b == 0x3e {
+            depth = depth - 1
+            if depth == 0 && b == 0x29 {
+                close = i
+                break
+            }
+        }
+    }
+    if close < 0 { return [], [] }
+    param_str := sig.slice(5, close.clone())
+    params: list<str>
+    if param_str != "" { params = components("(" + param_str + ")") }
+    ret_str := sig.slice(close + 1, sig.len())
+    results: list<str>
+    if ret_str != "" {
+        if ret_str.starts_with("(") { results = components(ret_str) } else { results = [ret_str] }
+    }
+    return params, results
+}
+
+func join_types(items: list<str>) str {
+    joined := ""
+    for item, index in items {
+        if index != 0 { joined = joined + "|" }
+        joined = joined + item
+    }
+    return joined
+}
+
+func int_const(ctx: &mut Lowering, value: int) int {
+    slot := new_slot(ctx, "int")
+    emit(ctx, "const", slot.clone(), tag_int, value, "", [])
+    return slot
+}
+
+func bare_type_name(name: str) str {
+    last  := -1
+    bytes := name.bytes()
+    for index := 0; index + 1 < bytes.len(); index = index + 1 {
+        if bytes[index.clone()].clone() == 0x3a && bytes[index + 1].clone() == 0x3a {
+            last = index + 2
+        }
+    }
+    if last >= 0 { return name.slice(last, name.len()) }
+    return name
+}
+
+# A struct's descriptor string: its bare name followed by its field names.
+func struct_descriptor(src: &Source, strings: &mut list<str>, name: str) str {
+    text   := bare_type_name(name.clone())
+    fields := src.structs.get(name)
+    if fields.is_some {
+        known := fields.value
+        for field in known { text = text + " " + field.0 }
+    }
+    return "s" + intern(strings, text).to_str()
+}
+
+func choice_descriptor(src: &Source, strings: &mut list<str>, name: str) str {
+    text     := ""
+    variants := src.choices.get(name)
+    if variants.is_some {
+        known := variants.value
+        for variant, index in known {
+            if index != 0 { text = text + " " }
+            text = text + variant.0
+        }
+    }
+    return "s" + intern(strings, text).to_str()
+}
+
+# The default value of a type with no nested defaults: a scalar, string,
+# list, map or option. Returns false for other types.
+func simple_default(ctx: &mut Lowering, strings: &mut list<str>, type_name: str) (int, bool) {
+    slot := new_slot(ctx, type_name.clone())
+    if type_name == "int" { emit(ctx, "const", slot.clone(), tag_int, 0, "", []) }
+    else if type_name == "byte" { emit(ctx, "const", slot.clone(), tag_byte, 0, "", []) }
+    else if type_name == "bool" { emit(ctx, "const", slot.clone(), tag_bool, 0, "", []) }
+    else if type_name == "float" { emit(ctx, "const", slot.clone(), tag_float, 0, "", []) }
+    else if type_name == "err" { emit(ctx, "const", slot.clone(), tag_err, 0, "", []) }
+    else if type_name == "str" { emit(ctx, "str", slot.clone(), tag_str, intern(strings, ""), "", []) }
+    else if type_name.starts_with("list<") {
+        variant := if type_name == "list<byte>" { 1 } else { 0 }
+        emit(ctx, "record", slot.clone(), tag_list, variant, "", [])
+    } else if type_name.starts_with("map<") { emit(ctx, "record", slot.clone(), tag_map, 0, "", []) }
+    else if type_name.starts_with("opt<") { emit(ctx, "const", slot.clone(), tag_opt, 0, "", []) }
+    else { return slot, false }
+    return slot, true
+}
+
+# The parts of a composite type's default value: its tag, descriptor,
+# variant and component types. A choice defaults to its first variant, as in
+# the seed when that variant's payload has defaults.
+func default_parts(
+    src:       &Source,
+    strings:   &mut list<str>,
+    type_name: str
+) (int, str, int, list<str>, bool) {
+    if type_name.starts_with("(") { return tag_tuple, "", 0, components(type_name), true }
+    fields := src.structs.get(type_name.clone())
+    if fields.is_some {
+        parts: list<str>
+        known := fields.value
+        for field in known { parts.push(field.1) }
+        return tag_struct, struct_descriptor(src, strings, type_name), 0, parts, true
+    }
+    variants := src.choices.get(type_name.clone())
+    if variants.is_some {
+        known := variants.value
+        if known.len() > 0 {
+            return tag_choice, choice_descriptor(src, strings, type_name), 0, known[0].1.clone(),
+                    true
+        }
+    }
+    return 0, "", 0, [], false
+}
+
+# Build a planned default tree bottom-up into slots using an explicit worklist.
+func default_value(
+    ctx:       &mut Lowering,
+    src:       &Source,
+    strings:   &mut list<str>,
+    type_name: str
+) (int, err) {
+    aliases: map<str, str>
+    tree, root, ok := defaults::plan(type_name.clone(), &aliases, &src.structs, &src.choices)
+    if !ok { return 0, error("default value of %s is not supported yet", type_name) }
+    work: list<(int, int)> = [(root.clone(), 0)]
+    slots: list<int>
+    for idx := 0; idx < tree.len(); idx = idx + 1 { slots.push(-1) }
+    for work.len() != 0 {
+        top := work.pop()
+        if top.is_some {
+            id, phase := top.value
+            node := tree[id.clone()].clone()
+            kind, name, variant, kids := node
+            if phase == 0 {
+                if kind == "int" || kind == "byte" || kind == "bool" || kind == "float" || kind ==
+                        "err" ||
+                        kind == "str" || kind == "list" || kind == "map" || kind == "opt" {
+                    slot := new_slot(ctx,
+                            if kind == "list" && name == "byte" { "list<byte>" } else { kind.clone() })
+                    if kind == "int" { emit(ctx, "const", slot.clone(), tag_int, 0, "", []) }
+                    else if kind == "byte" { emit(ctx, "const", slot.clone(), tag_byte, 0, "", []) }
+                    else if kind == "bool" { emit(ctx, "const", slot.clone(), tag_bool, 0, "", []) }
+                    else if kind == "float" { emit(ctx, "const", slot.clone(), tag_float, 0, "", []) }
+                    else if kind == "err" { emit(ctx, "const", slot.clone(), tag_err, 0, "", []) }
+                    else if kind == "str" { emit(ctx, "str", slot.clone(), tag_str, intern(strings, ""), "", []) }
+                    else if kind == "list" {
+                        variant := if name == "byte" { 1 } else { 0 }
+                        emit(ctx, "record", slot.clone(), tag_list, variant, "", [])
+                    } else if kind == "map" { emit(ctx, "record", slot.clone(), tag_map, 0, "", []) }
+                    else { emit(ctx, "const", slot.clone(), tag_opt, 0, "", []) }
+                    slots[id] = slot
+                    continue
+                }
+                work.push((id, 1))
+                for pos := kids.len() - 1; pos >= 0; pos = pos - 1 {
+                    work.push((kids[pos.clone()].clone(), 0))
+                }
+                continue
+            }
+            operands: list<int>
+            for kid in kids { operands.push(slots[kid].clone()) }
+            if kind == "tuple" {
+                slot := new_slot(ctx, type_name.clone())
+                emit(ctx, "record", slot.clone(), tag_tuple, 0, "", operands)
+                slots[id] = slot
+            } else if kind == "struct" {
+                descriptor := if name == "Duration" {
+                    "s" + intern(strings, "Duration nanoseconds").to_str()
+                } else {
+                    struct_descriptor(src, strings, name.clone())
+                }
+                slot := new_slot(ctx, name)
+                emit(ctx, "record", slot.clone(), tag_struct, 0, descriptor, operands)
+                slots[id] = slot
+            } else {
+                pos        := 0
+                descriptor := ""
+                if name == "json" {
+                    descriptor = "s" + intern(strings, "jnull jbool jnum jstr jarr jobj").to_str()
+                    pos = 0
+                } else if name == "unit" {
+                    descriptor = "s" + intern(strings, "ns us ms s min hr").to_str()
+                    pos = 0
+                } else {
+                    found_pos, payload := variant_index(src, name.clone(), variant)
+                    if found_pos >= 0 { pos = found_pos }
+                    descriptor = choice_descriptor(src, strings, name.clone())
+                }
+                slot := new_slot(ctx, name)
+                emit(ctx, "record", slot.clone(), tag_choice, pos, descriptor, operands)
+                slots[id] = slot
+            }
+        }
+    }
+    return slots[root].clone(), noerr
+}
+
+func qualify_info(src: &Source, target: int, info: opt<FunctionInfo>) opt<FunctionInfo> {
+    if info.is_some {
+        if target < 0 || target >= src.module_prefixes.len() { return info }
+        prefix := src.module_prefixes[target.clone()].clone()
+        if prefix == "" { return info }
+        locals := src.module_locals[target].clone()
+        raw_params, raw_results := info.value
+        params: list<str>
+        for pty in raw_params { params.push(signatures::qualify_type(pty, prefix.clone(), &locals)) }
+        results: list<str>
+        for rty in raw_results { results.push(signatures::qualify_type(rty, prefix.clone(), &locals)) }
+        return opt.some((params, results))
+    }
+    return info
+}
+
+func callee_info(ctx: &Source, callee: Node) (str, opt<FunctionInfo>) {
+    if callee.0 == "name" {
+        return label_name(ctx.module.clone(), callee.1.clone()),
+                ctx.infos[ctx.module.clone()].get(callee.1)
+    }
+    if callee.0 == "projection" && callee.1.starts_with("::") {
+        base := ctx.nodes[callee.4[0].clone()].clone()
+        name := callee.1.slice(2, callee.1.len())
+        if base.0 == "name" {
+            target := ctx.edges.get(base.1.clone())
+            if target.is_some {
+                idx := target.value
+                return label_name(idx.clone(), name.clone()),
+                        qualify_info(ctx, idx.clone(), ctx.infos[idx].get(name))
+            }
+            for imp in ctx.imports.clone() {
+                if imp.starts_with("std/") {
+                    parts := imp.split("/")
+                    if parts[parts.len() - 1] == base.1 {
+                        std_target := ctx.std_modules.get(imp)
+                        if std_target.is_some {
+                            info := ctx.infos[std_target.value.clone()].get(name.clone())
+                            if info.is_some {
+                                return label_name(std_target.value.clone(), name),
+                                        qualify_info(ctx, std_target.value, info)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return "", opt.none
+}
+
+func choice_base_name(ctx: &mut Lowering, src: &Source, base: Node) (str, bool) {
+    if base.0 == "name" && src.choices.get(base.1.clone()).is_some &&
+            !lookup(ctx, base.1.clone()).is_some {
+        return base.1, true
+    }
+    if base.0 == "projection" && base.1.starts_with("::") {
+        mod_node := src.nodes[base.4[0].clone()].clone()
+        if mod_node.0 == "name" && !lookup(ctx, mod_node.1.clone()).is_some {
+            qualified := mod_node.1 + "::" + base.1.slice(2, base.1.len())
+            mapped    := src.type_map.get(qualified)
+            if mapped.is_some {
+                target := mapped.value
+                if src.choices.get(target.clone()).is_some {
+                    return target, true
+                }
+            }
+        }
+    }
+    return "", false
+}
+
+func std_alias(ctx: &Source, callee: Node, module: str, name: str) bool {
+    if callee.0 != "projection" || callee.1 != "::" + name { return false }
+    base := ctx.nodes[callee.4[0].clone()].clone()
+    if base.0 != "name" { return false }
+    parts := module.split("/")
+    short := parts[parts.len() - 1].clone()
+    if base.1 != short { return false }
+    return ctx.imports.contains(module) || ctx.imports.contains("host/" + short)
+}
+
+# The byte offset and type of a field or tuple component of a value of type
+# `owner`, or an empty type when the projection does not apply.
+func member(src: &Source, owner: str, name: str) (int, str) {
+    fields := src.structs.get(owner.clone())
+    if fields.is_some {
+        known := fields.value
+        for field, index in known {
+            if field.0 == name { return 32 + 16 * index, field.1 }
+        }
+        return 0, ""
+    }
+    if owner.starts_with("(") {
+        position := name.to_int()
+        if position.is_some {
+            parts := components(owner)
+            if position.value >= 0 && position.value < parts.len() {
+                return 16 + 16 * position.value, parts[position.value].clone()
+            }
+        }
+        return 0, ""
+    }
+    if owner.starts_with("opt<") && name == "value" { return 16, option_type(owner) }
+    return 0, ""
+}
+
+func variant_index(src: &Source, owner: str, name: str) (int, list<str>) {
+    variants := src.choices.get(owner)
+    if variants.is_some {
+        known := variants.value
+        for variant, index in known {
+            if variant.0 == name { return index, variant.1 }
+        }
+    }
+    return -1, []
+}
+
+# The runtime routine and result type of a method.
+func method_routine(name: str) str {
+    if name == "push" { return "push_item" }
+    if name == "pop" { return "pop_item" }
+    if name == "sort" { return "sort_list" }
+    if name == "send" { return "channel_send" }
+    if name == "close" { return "channel_close" }
+    if name == "open" { return "channel_open" }
+    return name
+}
+
+func method_type(receiver: str, name: str) str {
+    key, value := map_types(receiver.clone())
+    if name == "len" || name == "sum" { return "int" }
+    if name == "sort" || name == "send" || name == "close" { return "err" }
+    if name == "open" { return "bool" }
+    if name == "slice" || name == "sorted_ints" { return receiver }
+    if name == "starts_with" || name == "ends_with" || name == "contains" { return "bool" }
+    if (name == "get" || name == "head") && receiver.starts_with("list<") { return "opt<" + element_type(receiver) + ">" }
+    if name == "get" || name == "delete" { return "opt<" + value + ">" }
+    if name == "keys" { return "list<" + key + ">" }
+    if name == "values" { return "list<" + value + ">" }
+    if name == "bytes" { return "list<byte>" }
+    if name == "to_int" { return "opt<int>" }
+    if name == "to_byte" { return "opt<byte>" }
+    if name == "to_float" { return "opt<float>" }
+    if name == "split" || name == "chars" { return "list<str>" }
+    if name == "trim" || name == "repeat" || name == "to_lower" || name == "to_upper" { return "str" }
+    if name == "pop" { return "opt<" + element_type(receiver) + ">" }
+    return "unit"
+}
+
+func method_wants(receiver: str, name: str) list<str> {
+    key, value := map_types(receiver.clone())
+    if name == "push" { return [element_type(receiver)] }
+    if name == "sort" {
+        elem := element_type(receiver)
+        return ["func(" + elem.clone() + "," + elem + ")int"]
+    }
+    if name == "send" { return [inner_type(receiver, "channel<")] }
+    if name == "contains" {
+        if receiver.starts_with("list<") { return [element_type(receiver)] }
+        return ["str"]
+    }
+    if name == "put" { return [key, value] }
+    if name == "get" && receiver.starts_with("list<") { return ["int"] }
+    if name == "get" || name == "delete" { return [key] }
+    if name == "slice" { return ["int", "int"] }
+    if name == "repeat" { return ["int"] }
+    if name == "split" || name == "starts_with" || name == "ends_with" { return ["str"] }
+    return []
+}
+
+func mutating(name: str) bool {
+    return name == "push" || name == "pop" || name == "put" || name == "delete" || name ==
+            "reverse" || name == "sort"
+}
+
+func supported_method(name: str) bool {
+    return ["len", "slice", "starts_with", "ends_with", "contains", "get", "keys", "values", "head",
+            "bytes", "to_int", "to_byte", "to_lower", "to_upper", "split", "trim", "repeat",
+            "chars",
+            "push", "pop", "put", "delete", "reverse", "sort", "to_float", "sum", "sorted_ints",
+            "send", "close", "open"].contains(name)
+}
+
+# Emit a runtime call with one result.
+func runtime_call(
+    ctx:       &mut Lowering,
+    src:       &Source,
+    routine:   str,
+    type_name: str,
+    operands:  list<int>
+) int {
+    result := new_slot(ctx, type_name)
+    emit(ctx, "rt", 0, result.clone(), 1, src.runtime.clone() + routine, operands)
+    return result
+}
+
+# In the checking build, check the walk that produced the place in slot
+# `place` just before it is written through, and that no value being stored
+# (slots `stored`) is an object on the walk's path.
+func check_walk(ctx: &mut Lowering, src: &Source, place: int, stored: list<int>) {
+    if checked_storage != 1 { return }
+    steps: list<int>
+    for walk in ctx.walks.clone() {
+        if walk.0 == place { steps = walk.1 }
+    }
+    for index := 0; index + 1 < steps.len(); index = index + 1 {
+        runtime_call(ctx, src, "check_step", "int", [steps[index.clone()].clone(), steps[index +
+                1].clone()])
+        for value in stored.clone() {
+            runtime_call(ctx, src, "check_stored", "int", [steps[index.clone()].clone(), value])
+        }
+    }
+}
+
+# A local name that is not shadowed by a declaration.
+func free_name(ctx: &mut Lowering, node: Node, name: str) bool {
+    return node.0 == "name" && node.1 == name && !lookup(ctx, name).is_some
+}
+
+# Lower one expression, or with action "place" the address of an
+# assignable place. Returns the slot holding the value (or the reference to
+# the place) and the value's type.
+func run(
+    ctx:      &mut Lowering,
+    src:      &Source,
+    strings:  &mut list<str>,
+    root:     int,
+    expected: str,
+    start:    str
+) (int, str, err) {
+    tasks: list<ExprTask> = [(start, root, expected, 0, 0, "")]
+    values: list<(int, str)>
+    for tasks.len() != 0 {
+        action, id, want, first, second, text := tasks[tasks.len() - 1].clone()
+        tasks.pop()
+        node := src.nodes[id.clone()].clone()
+        kind := node.0.clone()
+        if action == "channel-new" {
+            cap_slot, cap_type := take(ctx, &mut values)
+            def_slot, def_err := default_value(ctx, src, strings, want.clone())
+            if def_err != noerr { return 0, "", error("%d..%d %s", node.2, node.3, def_err) }
+            ch_type := "channel<" + want + ">"
+            values.push((runtime_call(ctx, src, "channel_new", ch_type.clone(), [cap_slot,
+                    def_slot]), ch_type))
+            continue
+        }
+        if action == "thread-spawn" {
+            args_slots: list<int>
+            for index := 0; index < first; index = index + 1 {
+                arg_slot, arg_type := take(ctx, &mut values)
+                args_slots.push(arg_slot)
+            }
+            args_slots.reverse()
+            fn_slot, fn_type := take(ctx, &mut values)
+            p_list, r_list := func_signature_parts(fn_type)
+            mode     := 0
+            elem     := "void"
+            def_type := ""
+            if r_list.len() == 1 && r_list[0] == "err" {
+                mode = 1
+                elem = "err"
+            } else if r_list.len() == 1 {
+                mode = 2
+                elem = r_list[0].clone()
+                def_type = r_list[0].clone()
+            } else if r_list.len() == 2 && r_list[1] == "err" {
+                mode = 3
+                elem = "(" + r_list[0].clone() + ",err)"
+                def_type = r_list[0].clone()
+            } else if r_list.len() > 0 {
+                return 0, "", error("%d..%d unsupported spawned function return type", node.2,
+                        node.3)
+            }
+            def_slot := int_const(ctx, 0)
+            if def_type != "" {
+                built, def_err := default_value(ctx, src, strings, def_type)
+                if def_err != noerr { return 0, "", error("%d..%d %s", node.2, node.3, def_err) }
+                def_slot = built
+            }
+            args_list := new_slot(ctx, "list<>")
+            emit(ctx, "record", args_list.clone(), tag_list, 0, "", args_slots)
+            mode_slot   := int_const(ctx, mode)
+            handle_type := "handle<" + elem + ">"
+            values.push((runtime_call(ctx, src, "thread_spawn", handle_type.clone(), [fn_slot,
+                    args_list, mode_slot, def_slot]), handle_type))
+            continue
+        }
+        if action == "channel-recv" {
+            receiver, receiver_type := take(ctx, &mut values)
+            elem     := inner_type(receiver_type, "channel<")
+            val_slot := new_slot(ctx, elem.clone())
+            err_slot := new_slot(ctx, "err")
+            emit(ctx, "rt", 0, val_slot.clone(), 2, src.runtime.clone() + "channel_recv",
+                    [receiver])
+            values.push((val_slot, "*(" + elem + ",err)"))
+            continue
+        }
+        if action == "thread-join" {
+            receiver, receiver_type := take(ctx, &mut values)
+            inner := inner_type(receiver_type, "handle<")
+            if inner == "void" || inner == "err" {
+                values.push((runtime_call(ctx, src, "thread_join_err", "err", [receiver]), "err"))
+            } else {
+                val_type := inner.clone()
+                if inner.starts_with("(") {
+                    parts := components(inner)
+                    if parts.len() > 0 { val_type = parts[0].clone() }
+                }
+                val_slot := new_slot(ctx, val_type.clone())
+                err_slot := new_slot(ctx, "err")
+                emit(ctx, "rt", 0, val_slot.clone(), 2, src.runtime.clone() + "thread_join_val",
+                        [receiver])
+                values.push((val_slot, "*(" + val_type + ",err)"))
+            }
+            continue
+        }
+        if action == "eval" {
+            if kind == "literal" && wide_literal(node.1.clone()) {
+                # A literal beyond 64 bits is a big, parsed from its digits
+                # when it is reached.
+                digits := ""
+                for piece in node.1.split("_") { digits = digits + piece }
+                text_slot := new_slot(ctx, "str")
+                emit(ctx, "str", text_slot.clone(), tag_str, intern(strings, digits), "", [])
+                values.push((runtime_call(ctx, src, "big_literal", "int", [text_slot]), "int"))
+            } else if kind == "literal" && float_literal(node.1.clone()) {
+                cleaned := ""
+                for piece in node.1.split("_") { cleaned = cleaned + piece }
+                text_slot := new_slot(ctx, "str")
+                emit(ctx, "str", text_slot.clone(), tag_str, intern(strings, cleaned), "", [])
+                values.push((runtime_call(ctx, src, "float_literal", "float", [text_slot]),
+                        "float"))
+            } else if kind == "literal" {
+                slot, type_name, problem := literal(ctx, strings, node.1, want)
+                if problem != noerr { return 0, "", problem }
+                values.push((slot, type_name))
+            } else if kind == "name" {
+                found := lookup(ctx, node.1.clone())
+                if found.is_some {
+                    slot      := found.value
+                    type_name := ctx.types[slot.clone()].clone()
+                    if type_name.starts_with("&mut ") && want.starts_with("&mut ") {
+                        # A reference passed on to a &mut parameter.
+                        values.push((slot, type_name))
+                    } else if type_name.starts_with("&mut ") {
+                        inner := strip_reference(type_name)
+                        copy  := new_slot(ctx, "~" + inner)
+                        emit(ctx, "load-ref", copy.clone(), slot, 0, "", [])
+                        values.push((copy, inner))
+                    } else {
+                        values.push((slot, strip_reference(type_name)))
+                    }
+                } else {
+                    constant := src.constants.get(node.1.clone())
+                    if constant.is_some {
+                        tasks.push(("eval", constant.value, want, 0, 0, ""))
+                    } else {
+                        target, info := callee_info(src, node.clone())
+                        if info.is_some {
+                            params, results := info.value
+                            fn_ty := func_type_string(params, results)
+                            slot  := new_slot(ctx, fn_ty.clone())
+                            emit(ctx, "fn-addr", slot.clone(), 0, 0, target, [])
+                            values.push((slot, fn_ty))
+                        } else {
+                            return 0, "", error("E002 %d..%d name %s is not defined", node.2,
+                                    node.3, node.1)
+                        }
+                    }
+                }
+            } else if kind == "tuple" && node.4.len() == 1 {
+                tasks.push(("eval", node.4[0].clone(), want, 0, 0, ""))
+            } else if kind == "tuple" {
+                parts := components(want.clone())
+                tasks.push(("record", id.clone(), if want.starts_with("(") { want } else { "" }, tag_tuple, node.4.len(), ""))
+                for index := node.4.len() - 1; index >= 0; index = index - 1 {
+                    part := if parts.len() == node.4.len() { parts[index.clone()].clone() } else { "" }
+                    tasks.push(("eval", node.4[index.clone()].clone(), part, 0, 0, ""))
+                }
+            } else if kind == "list" {
+                element := element_type(want.clone())
+                tasks.push(("record", id.clone(), if want.starts_with("list<") { want } else { "" }, tag_list, node.4.len(), ""))
+                for index := node.4.len() - 1; index >= 0; index = index - 1 {
+                    tasks.push(("eval", node.4[index.clone()].clone(), element.clone(), 0, 0, ""))
+                }
+            } else if kind == "map" {
+                annotation := src.annotations.get(node.4[0].clone())
+                type_name  := if annotation.is_some { annotation.value } else { want }
+                key, value := map_types(type_name.clone())
+                entries := node.4.slice(1, node.4.len())
+                tasks.push(("record", id.clone(), type_name, tag_map, 2 * entries.len(), ""))
+                for index := entries.len() - 1; index >= 0; index = index - 1 {
+                    pair := src.nodes[entries[index.clone()].clone()].clone()
+                    tasks.push(("eval", pair.4[1].clone(), value.clone(), 0, 0, ""))
+                    tasks.push(("eval", pair.4[0].clone(), key.clone(), 0, 0, ""))
+                }
+            } else if kind == "struct" {
+                type_key := node.1.clone()
+                if type_key.contains("::") {
+                    mapped := src.type_map.get(type_key.clone())
+                    if mapped.is_some { type_key = mapped.value }
+                }
+                fields := src.structs.get(type_key.clone())
+                if !fields.is_some { return 0, "", error("%d..%d unknown struct %s", node.2, node.3, node.1) }
+                declared: list<Field>
+                if fields.is_some { declared = fields.value }
+                descriptor := struct_descriptor(src, strings, type_key.clone())
+                tasks.push(("record", id.clone(), type_key, tag_struct, declared.len(),
+                        descriptor + " 0"))
+                for index := declared.len() - 1; index >= 0; index = index - 1 {
+                    field := declared[index.clone()].clone()
+                    value := -1
+                    for entry in node.4.clone() {
+                        pair := src.nodes[entry].clone()
+                        if src.nodes[pair.4[0].clone()].1.clone() == field.0 { value = pair.4[1].clone() }
+                    }
+                    if value < 0 {
+                        tasks.push(("default", id.clone(), field.1, 0, 0, ""))
+                    } else {
+                        tasks.push(("eval", value, field.1, 0, 0, ""))
+                    }
+                }
+            } else if kind == "unary" {
+                operand := node.4[0].clone()
+                if node.1 == "!" {
+                    tasks.push(("not", id.clone(), "", 0, 0, ""))
+                    tasks.push(("eval", operand, "bool", 0, 0, ""))
+                } else if node.1 == "-" && want != "byte" &&
+                        negatable_literal(src.nodes[operand.clone()].clone()) &&
+                        !wide_literal("-" + src.nodes[operand.clone()].1.clone()) {
+                    # A negated decimal literal is one constant, so the most
+                    # negative int needs no positive counterpart.
+                    slot, type_name, problem := literal(ctx, strings, "-" +
+                            src.nodes[operand.clone()].1.clone(), "int")
+                    if problem != noerr { return 0, "", problem }
+                    values.push((slot, type_name))
+                } else if node.1 == "-" {
+                    numeric := want == "int" || want == "byte" || want == "float"
+                    tasks.push(("neg", id.clone(), "", 0, 0, ""))
+                    tasks.push(("eval", operand, if numeric { want } else { "" }, 0, 0, ""))
+                } else if node.1 == "&" {
+                    tasks.push(("eval", operand, strip_reference(want), 0, 0, ""))
+                } else {
+                    target := src.nodes[operand.clone()].clone()
+                    if target.0 != "name" {
+                        tasks.push(("mut-ref", id.clone(), "", 0, 0, ""))
+                        tasks.push(("place", operand, "", 0, 0, ""))
+                    } else {
+                        found := lookup(ctx, target.1.clone())
+                        if !found.is_some { return 0, "", error("E002 %d..%d name %s is not defined", target.2, target.3, target.1) }
+                        if found.is_some {
+                            slot      := found.value
+                            type_name := ctx.types[slot.clone()].clone()
+                            if type_name.starts_with("&mut ") {
+                                values.push((slot, type_name))
+                            } else {
+                                reference := new_slot(ctx, "&mut " + type_name)
+                                emit(ctx, "addr", reference.clone(), slot, 0, "", [])
+                                values.push((reference, "&mut " + type_name))
+                            }
+                        }
+                    }
+                }
+            } else if kind == "binary" {
+                left       := src.nodes[node.4[0].clone()].clone()
+                right      := src.nodes[node.4[1].clone()].clone()
+                operator   := node.1.clone()
+                comparison := ["<", "<=", ">", ">=", "==", "!="].contains(operator.clone())
+                if operator == "&&" || operator == "||" {
+                    result := new_slot(ctx, "bool")
+                    tasks.push(("logic", id.clone(), "", result, 0, ""))
+                    tasks.push(("eval", node.4[0].clone(), "bool", 0, 0, ""))
+                } else if comparison && left.0 == "literal" && right.0 != "literal" {
+                    tasks.push(("binary-swapped-left", id.clone(), "", 0, 0, ""))
+                    tasks.push(("eval", node.4[1].clone(), "", 0, 0, ""))
+                } else {
+                    tasks.push(("binary-right", id.clone(), "", 0, 0, ""))
+                    tasks.push(("eval", node.4[0].clone(), if comparison { "" } else { want }, 0, 0, ""))
+                }
+            } else if kind == "if-expression" {
+                result := new_slot(ctx, want.clone())
+                tasks.push(("if-then", id.clone(), want, result, 0, ""))
+                tasks.push(("eval", node.4[0].clone(), "bool", 0, 0, ""))
+            } else if kind == "case" {
+                tasks.push(("case", id.clone(), want, 0, 0, ""))
+                tasks.push(("eval", node.4[0].clone(), "", 0, 0, ""))
+            } else if kind == "index" {
+                tasks.push(("index-key", id.clone(), "", 0, 0, ""))
+                tasks.push(("eval", node.4[0].clone(), "", 0, 0, ""))
+            } else if kind == "projection" && node.1.starts_with(".") {
+                base := src.nodes[node.4[0].clone()].clone()
+                name := node.1.slice(1, node.1.len())
+                if free_name(ctx, base.clone(), "opt") && name == "none" {
+                    slot := new_slot(ctx, if want.starts_with("opt<") { want } else { "opt<>" })
+                    emit(ctx, "const", slot.clone(), tag_opt, 0, "", [])
+                    values.push((slot.clone(), ctx.types[slot].clone()))
+                } else if free_name(ctx, base.clone(), "opt") && name == "some" {
+                    elem := ""
+                    if want.starts_with("func(") {
+                        p_list, r_list := func_signature_parts(want.clone())
+                        if p_list.len() == 1 { elem = p_list[0].clone() }
+                    }
+                    label := label_name(src.module.clone(), "wrap$opt_some$" + id.to_str())
+                    fn_ty := func_type_string([elem.clone()], ["opt<" + elem.clone() + ">"])
+                    ctx.synth.push((label.clone(), "some", [elem.clone()], ["opt<" + elem + ">"],
+                            id.clone(), ""))
+                    slot := new_slot(ctx, fn_ty.clone())
+                    emit(ctx, "fn-addr", slot.clone(), 0, 0, label, [])
+                    values.push((slot, fn_ty))
+                } else {
+                    cbase, is_choice := choice_base_name(ctx, src, base)
+                    if is_choice {
+                        position, payload := variant_index(src, cbase.clone(), name.clone())
+                        if position < 0 { return 0, "", error("%d..%d unknown variant %s", node.2, node.3, name) }
+                        if payload.len() > 0 {
+                            label  := label_name(src.module.clone(), "wrap$choice$" + id.to_str())
+                            detail := choice_descriptor(src, strings, cbase.clone()) + " " +
+                                    position.to_str()
+                            fn_ty := func_type_string(payload.clone(), [cbase.clone()])
+                            ctx.synth.push((label.clone(), "choice", payload, [cbase],
+                                    id.clone(), detail))
+                            slot := new_slot(ctx, fn_ty.clone())
+                            emit(ctx, "fn-addr", slot.clone(), 0, 0, label, [])
+                            values.push((slot, fn_ty))
+                        } else {
+                            slot := new_slot(ctx, cbase.clone())
+                            emit(ctx, "record", slot.clone(), tag_choice, position,
+                                    choice_descriptor(src, strings, cbase.clone()), [])
+                            values.push((slot, cbase))
+                        }
+                    } else {
+                        tasks.push(("project", id.clone(), "", 0, 0, name))
+                        tasks.push(("eval", node.4[0].clone(), "", 0, 0, ""))
+                    }
+                }
+            } else if kind == "projection" && node.1.starts_with("::") {
+                base := src.nodes[node.4[0].clone()].clone()
+                name := node.1.slice(2, node.1.len())
+                target, info := callee_info(src, node.clone())
+                if info.is_some {
+                    params, results := info.value
+                    fn_ty := func_type_string(params, results)
+                    slot  := new_slot(ctx, fn_ty.clone())
+                    emit(ctx, "fn-addr", slot.clone(), 0, 0, target, [])
+                    values.push((slot, fn_ty))
+                } else if free_name(ctx, base.clone(), "opt") && name == "none" {
+                    slot := new_slot(ctx, if want.starts_with("opt<") { want } else { "opt<>" })
+                    emit(ctx, "const", slot.clone(), tag_opt, 0, "", [])
+                    values.push((slot.clone(), ctx.types[slot].clone()))
+                } else {
+                    cbase, is_choice := choice_base_name(ctx, src, base)
+                    if is_choice {
+                        position, payload := variant_index(src, cbase.clone(), name.clone())
+                        if position < 0 { return 0, "", error("%d..%d unknown variant %s", node.2, node.3, name) }
+                        if payload.len() > 0 {
+                            label  := label_name(src.module.clone(), "wrap$choice$" + id.to_str())
+                            detail := choice_descriptor(src, strings, cbase.clone()) + " " +
+                                    position.to_str()
+                            fn_ty := func_type_string(payload.clone(), [cbase.clone()])
+                            ctx.synth.push((label.clone(), "choice", payload, [cbase],
+                                    id.clone(), detail))
+                            slot := new_slot(ctx, fn_ty.clone())
+                            emit(ctx, "fn-addr", slot.clone(), 0, 0, label, [])
+                            values.push((slot, fn_ty))
+                        } else {
+                            slot := new_slot(ctx, cbase.clone())
+                            emit(ctx, "record", slot.clone(), tag_choice, position,
+                                    choice_descriptor(src, strings, cbase.clone()), [])
+                            values.push((slot, cbase))
+                        }
+                    } else {
+                        return 0, "", error("%d..%d projection %s is not supported yet", node.2,
+                                node.3,
+                                node.1)
+                    }
+                }
+            } else if kind == "anonymous-function" {
+                param_nodes := src.nodes[node.4[0].clone()].4.clone()
+                params: list<str>
+                for pn in param_nodes {
+                    p_item := src.nodes[pn].clone()
+                    ann    := src.annotations.get(p_item.4[0].clone())
+                    params.push(if ann.is_some { ann.value } else { "" })
+                }
+                ret_id   := node.4[1].clone()
+                ret_node := src.nodes[ret_id.clone()].clone()
+                results: list<str>
+                if ret_node.0 != "no-result" {
+                    ann    := src.annotations.get(ret_id)
+                    ret_ty := if ann.is_some { ann.value } else { "" }
+                    if ret_node.0 == "type-arguments" && ret_node.1 == "(" {
+                        results = components(ret_ty)
+                    } else if ret_ty != "" {
+                        results = [ret_ty]
+                    }
+                }
+                label := label_name(src.module.clone(), "anon$" + id.to_str())
+                fn_ty := func_type_string(params.clone(), results.clone())
+                ctx.synth.push((label.clone(), "anon", params, results, id.clone(), ""))
+                slot := new_slot(ctx, fn_ty.clone())
+                emit(ctx, "fn-addr", slot.clone(), 0, 0, label, [])
+                values.push((slot, fn_ty))
+            } else if kind == "call" {
+                callee    := src.nodes[node.4[0].clone()].clone()
+                arguments := node.4.slice(1, node.4.len())
+                problem   := call(ctx, src, strings, &mut tasks, &mut values, id.clone(),
+                        node.clone(), callee, arguments, want)
+                if problem != noerr { return 0, "", problem }
+            } else {
+                return 0, "", error("%d..%d %s expressions are not supported yet", node.2, node.3,
+                        kind)
+            }
+            continue
+        }
+        if action == "place" {
+            # Evaluate every index key first, then walk the place with no
+            # program code between its steps. A step makes the object it
+            # enters unique and keeps a pointer into it; a key evaluated
+            # after that step could share the object again, and the next
+            # step would then write into storage another value holds.
+            chain: list<int>
+            current := id.clone()
+            for true {
+                step := src.nodes[current.clone()].clone()
+                if !(step.0 == "projection" && step.1.starts_with(".")) && step.0 != "index" && !(step.0 == "tuple" && step.4.len() == 1) { break }
+                chain.push(current.clone())
+                current = step.4[0].clone()
+            }
+            root_node := src.nodes[current.clone()].clone()
+            if root_node.0 != "name" { return 0, "", error("%d..%d %s is not assignable", root_node.2, root_node.3, root_node.0) }
+            found := lookup(ctx, root_node.1.clone())
+            if !found.is_some { return 0, "", error("E002 %d..%d name %s is not defined", root_node.2, root_node.3, root_node.1) }
+            owner := ""
+            if found.is_some { owner = strip_reference(ctx.types[found.value.clone()].clone()) }
+            keys: list<(int, str)>
+            for position := chain.len() - 1; position >= 0; position = position - 1 {
+                step := src.nodes[chain[position.clone()].clone()].clone()
+                if step.0 == "projection" {
+                    offset, type_name := member(src, owner.clone(), step.1.slice(1, step.1.len()))
+                    if type_name == "" { return 0, "", error("%d..%d cannot resolve %s on %s", step.2, step.3, step.1, owner) }
+                    owner = type_name
+                } else if step.0 == "index" {
+                    key_type := "int"
+                    element  := element_type(owner.clone())
+                    if owner.starts_with("map<") {
+                        map_key, map_value := map_types(owner.clone())
+                        key_type = map_key
+                        element = map_value
+                    }
+                    keys.push((step.4[1].clone(), key_type))
+                    owner = element
+                }
+            }
+            tasks.push(("place-walk", id.clone(), "", keys.len(), 0, ""))
+            for position := keys.len() - 1; position >= 0; position = position - 1 {
+                key, key_type := keys[position.clone()].clone()
+                tasks.push(("eval", key, key_type, 0, 0, ""))
+            }
+            continue
+        }
+        if action == "mut-ref" {
+            place_slot, pointee_type := take(ctx, &mut values)
+            values.push((place_slot, "&mut " + pointee_type))
+            continue
+        }
+        if action == "not" || action == "neg" {
+            source, type_name := take(ctx, &mut values)
+            result_type_name := if action == "not" { "bool" } else { type_name }
+            result           := new_slot(ctx, result_type_name.clone())
+            emit(ctx, action.clone(), result.clone(), source, 0, "", [])
+            values.push((result, result_type_name))
+        } else if action == "binary-right" {
+            left_type := ""
+            if values.len() != 0 { left_type = values[values.len() - 1].1.clone() }
+            tasks.push(("binary", id.clone(), "", 0, 0, ""))
+            tasks.push(("eval", node.4[1].clone(), left_type, 0, 0, ""))
+        } else if action == "binary-swapped-left" {
+            right_type := ""
+            if values.len() != 0 { right_type = values[values.len() - 1].1.clone() }
+            tasks.push(("binary", id.clone(), "", 1, 0, ""))
+            tasks.push(("eval", node.4[0].clone(), right_type, 0, 0, ""))
+        } else if action == "binary" {
+            later, later_type := take(ctx, &mut values)
+            earlier, earlier_type := take(ctx, &mut values)
+            # A swapped comparison evaluated its right operand first.
+            left       := if first == 1 { later.clone() } else { earlier.clone() }
+            right      := if first == 1 { earlier } else { later }
+            left_type  := if first == 1 { later_type } else { earlier_type }
+            comparison := ["<", "<=", ">", ">=", "==", "!="].contains(node.1.clone())
+            type_name  := if comparison { "bool" } else { left_type }
+            result     := new_slot(ctx, type_name.clone())
+            emit(ctx, "binary", result.clone(), left, right, node.1, [])
+            values.push((result, type_name))
+        } else if action == "logic" {
+            left, left_type := take(ctx, &mut values)
+            emit(ctx, "copy", first.clone(), left, 0, "", [])
+            rest  := new_label(ctx)
+            after := new_label(ctx)
+            if node.1 == "&&" {
+                emit(ctx, "branch", first.clone(), 0, 0, rest.clone() + " " + after.clone(), [])
+            } else {
+                emit(ctx, "branch", first.clone(), 0, 0, after.clone() + " " + rest.clone(), [])
+            }
+            emit(ctx, "label", 0, 0, 0, rest, [])
+            tasks.push(("logic-end", id.clone(), "", first, 0, after))
+            tasks.push(("eval", node.4[1].clone(), "bool", 0, 0, ""))
+        } else if action == "logic-end" {
+            right, right_type := take(ctx, &mut values)
+            emit(ctx, "copy", first.clone(), right, 0, "", [])
+            emit(ctx, "label", 0, 0, 0, text, [])
+            values.push((first, "bool"))
+        } else if action == "if-then" {
+            condition, condition_type := take(ctx, &mut values)
+            yes   := new_label(ctx)
+            no    := new_label(ctx)
+            after := new_label(ctx)
+            emit(ctx, "branch", condition, 0, 0, yes.clone() + " " + no.clone(), [])
+            emit(ctx, "label", 0, 0, 0, yes, [])
+            tasks.push(("if-else", id.clone(), want.clone(), first, 0, no + " " + after))
+            tasks.push(("eval", node.4[1].clone(), want, 0, 0, ""))
+        } else if action == "if-else" {
+            chosen, chosen_type := take(ctx, &mut values)
+            emit(ctx, "copy", first.clone(), chosen, 0, "", [])
+            if ctx.types[first.clone()].clone() == "" { ctx.types[first.clone()] = chosen_type.clone() }
+            labels := text.split(" ")
+            emit(ctx, "jump", 0, 0, 0, labels[1].clone(), [])
+            emit(ctx, "label", 0, 0, 0, labels[0].clone(), [])
+            tasks.push(("if-end", id.clone(), "", first, 0, labels[1].clone()))
+            tasks.push(("eval", node.4[2].clone(), chosen_type, 0, 0, ""))
+        } else if action == "if-end" {
+            chosen, chosen_type := take(ctx, &mut values)
+            emit(ctx, "copy", first.clone(), chosen, 0, "", [])
+            emit(ctx, "label", 0, 0, 0, text, [])
+            values.push((first.clone(), ctx.types[first].clone()))
+        } else if action == "case" {
+            scrutinee, scrutinee_type := take(ctx, &mut values)
+            result   := new_slot(ctx, want.clone())
+            selector := new_slot(ctx, "int")
+            if scrutinee_type.starts_with("opt<") {
+                emit(ctx, "is_some", selector.clone(), scrutinee.clone(), 0, "", [])
+            } else if scrutinee_type == "bool" {
+                emit(ctx, "copy", selector.clone(), scrutinee.clone(), 0, "", [])
+            } else {
+                emit(ctx, "variant", selector.clone(), scrutinee.clone(), 0, "", [])
+            }
+            after := new_label(ctx)
+            tasks.push(("case-arm", id.clone(), want, result, 1,
+                    scrutinee.to_str() + " " + selector.to_str() + " " + after + " " +
+                    scrutinee_type))
+        } else if action == "case-arm" {
+            parts     := text.split(" ")
+            scrutinee := number(parts[0].clone())
+            selector  := number(parts[1].clone())
+            after     := parts[2].clone()
+            owner     := parts[3].clone()
+            if second >= node.4.len() {
+                emit(ctx, "label", 0, 0, 0, after, [])
+                values.push((first.clone(), ctx.types[first].clone()))
+                continue
+            }
+            if true {
+                arm     := src.nodes[node.4[second.clone()].clone()].clone()
+                pattern := src.nodes[arm.4[0].clone()].clone()
+                name    := pattern.1.clone()
+                binders: list<int>
+                if pattern.0 == "call" {
+                    name = src.nodes[pattern.4[0].clone()].1.clone()
+                    binders = pattern.4.slice(1, pattern.4.len())
+                }
+                position := 0
+                payload: list<str>
+                selector_tag := tag_bool
+                if owner.starts_with("opt<") {
+                    position = if name == "some" { 1 } else { 0 }
+                    payload = [option_type(owner.clone())]
+                } else if owner == "bool" {
+                    position = if name == "true" { 1 } else { 0 }
+                } else {
+                    found_position, found_payload := variant_index(src, owner.clone(), name.clone())
+                    position = found_position
+                    payload = found_payload
+                    selector_tag = tag_int
+                }
+                next := new_label(ctx)
+                ctx.marks.push(ctx.names.len())
+                if name != "_" {
+                    expected_value := new_slot(ctx, "int")
+                    emit(ctx, "const", expected_value.clone(), selector_tag, position, "", [])
+                    test := new_slot(ctx, "bool")
+                    emit(ctx, "binary", test.clone(), selector.clone(), expected_value, "==", [])
+                    matched := new_label(ctx)
+                    emit(ctx, "branch", test, 0, 0, matched.clone() + " " + next.clone(), [])
+                    emit(ctx, "label", 0, 0, 0, matched, [])
+                }
+                base := if owner.starts_with("opt<") { 16 } else { 32 }
+                for binder, index in binders {
+                    binder_name := src.nodes[binder].1.clone()
+                    binder_type := if index < payload.len() { payload[index.clone()].clone() } else { "" }
+                    slot := new_slot(ctx, "~" + binder_type)
+                    emit(ctx, "field", slot.clone(), scrutinee.clone(), base + 16 * index, "", [])
+                    declare(ctx, binder_name, slot)
+                }
+                tasks.push(("case-arm-end", id.clone(), want.clone(), first, second, text + " " +
+                        next))
+                tasks.push(("eval", arm.4[1].clone(), want, 0, 0, ""))
+            }
+        } else if action == "case-arm-end" {
+            chosen, chosen_type := take(ctx, &mut values)
+            emit(ctx, "copy", first.clone(), chosen, 0, "", [])
+            if ctx.types[first.clone()].clone() == "" { ctx.types[first.clone()] = chosen_type }
+            mark := ctx.marks.pop()
+            if mark.is_some { ctx.names = ctx.names.slice(0, mark.value) }
+            parts := text.split(" ")
+            emit(ctx, "jump", 0, 0, 0, parts[2].clone(), [])
+            emit(ctx, "label", 0, 0, 0, parts[4].clone(), [])
+            tasks.push(("case-arm", id.clone(), want, first, second + 1,
+                    parts[0].clone() + " " + parts[1].clone() + " " + parts[2].clone() + " " +
+                    parts[3].clone()))
+        } else if action == "record" {
+            operands: list<int>
+            types: list<str>
+            for index := 0; index < second; index = index + 1 {
+                slot, type_name := take(ctx, &mut values)
+                operands.push(slot)
+                types.push(type_name)
+            }
+            operands.reverse()
+            types.reverse()
+            type_name := want.clone()
+            if type_name == "" && first == tag_tuple { type_name = result_type(types.clone()) }
+            if type_name == "" && first == tag_list && types.len() > 0 { type_name = "list<" + types[0].clone() + ">" }
+            descriptor := ""
+            variant    := 0
+            if text != "" {
+                pieces := text.split(" ")
+                descriptor = pieces[0].clone()
+                found := pieces[1].to_int()
+                if found.is_some { variant = found.value }
+            }
+            result := new_slot(ctx, type_name.clone())
+            if first == tag_list && (type_name == "list<byte>" ||
+                    (type_name == "" && types.len() > 0 && types[0] == "byte")) {
+                variant = 1
+            }
+            emit(ctx, "record", result.clone(), first, variant, descriptor, operands)
+            values.push((result, type_name))
+        } else if action == "default" {
+            slot, problem := default_value(ctx, src, strings, want)
+            if problem != noerr { return 0, "", error("%d..%d %s", node.2, node.3, problem) }
+            values.push((slot.clone(), ctx.types[slot].clone()))
+        } else if action == "project" {
+            base, base_type := take(ctx, &mut values)
+            owner := strip_reference(base_type)
+            if text == "is_some" && owner.starts_with("opt<") {
+                result := new_slot(ctx, "bool")
+                emit(ctx, "is_some", result.clone(), base, 0, "", [])
+                values.push((result, "bool"))
+                continue
+            }
+            offset, type_name := member(src, owner.clone(), text.clone())
+            if type_name == "" { return 0, "", error("%d..%d cannot resolve .%s on %s", node.2, node.3, text, owner) }
+            result := new_slot(ctx, "~" + type_name)
+            emit(ctx, "field", result.clone(), base, offset, "", [])
+            values.push((result, type_name))
+        } else if action == "index-key" {
+            base_type := ""
+            if values.len() != 0 { base_type = values[values.len() - 1].1.clone() }
+            key_type := "int"
+            if base_type.starts_with("map<") {
+                key, value := map_types(base_type)
+                key_type = key
+            }
+            tasks.push(("index", id.clone(), "", 0, 0, ""))
+            tasks.push(("eval", node.4[1].clone(), key_type, 0, 0, ""))
+        } else if action == "index" {
+            key, key_type := take(ctx, &mut values)
+            base, base_type := take(ctx, &mut values)
+            type_name := element_type(base_type.clone())
+            if base_type.starts_with("map<") {
+                map_key, map_value := map_types(base_type)
+                type_name = map_value
+            }
+            values.push((runtime_call(ctx, src, "index", type_name.clone(), [base, key]),
+                    type_name))
+        } else if action == "place-walk" {
+            # The keys are on the value stack, the first key deepest.
+            keys: list<(int, str)>
+            for count := 0; count < first; count = count + 1 {
+                key, key_type := take(ctx, &mut values)
+                keys.push((key, key_type))
+            }
+            chain: list<int>
+            current := id.clone()
+            for true {
+                step := src.nodes[current.clone()].clone()
+                if !(step.0 == "projection" && step.1.starts_with(".")) && step.0 != "index" && !(step.0 == "tuple" && step.4.len() == 1) { break }
+                chain.push(current.clone())
+                current = step.4[0].clone()
+            }
+            slot  := 0
+            found := lookup(ctx, src.nodes[current].1.clone())
+            if found.is_some { slot = found.value }
+            owner := ctx.types[slot.clone()].clone()
+            base  := slot.clone()
+            if owner.starts_with("&mut ") {
+                owner = strip_reference(owner)
+            } else {
+                base = new_slot(ctx, "&mut " + owner.clone())
+                emit(ctx, "addr", base.clone(), slot, 0, "", [])
+            }
+            next := keys.len() - 1
+            steps: list<int> = [base.clone()]
+            for position := chain.len() - 1; position >= 0; position = position - 1 {
+                step := src.nodes[chain[position.clone()].clone()].clone()
+                if step.0 == "projection" {
+                    offset, type_name := member(src, owner.clone(), step.1.slice(1, step.1.len()))
+                    constant := int_const(ctx, offset)
+                    base = runtime_call(ctx, src, "place_field", "&mut " + type_name.clone(), [base,
+                            constant])
+                    owner = type_name
+                } else if step.0 == "index" {
+                    key, key_type := keys[next.clone()].clone()
+                    next = next - 1
+                    type_name := element_type(owner.clone())
+                    if owner.starts_with("map<") {
+                        map_key, map_value := map_types(owner.clone())
+                        type_name = map_value
+                    }
+                    base = runtime_call(ctx, src, "place_index", "&mut " + type_name.clone(), [base,
+                            key])
+                    owner = type_name
+                }
+                steps.push(base.clone())
+            }
+            if checked_storage == 1 { ctx.walks.push((base.clone(), steps)) }
+            values.push((base, owner))
+        } else if action == "method-args" {
+            receiver_type := ""
+            if values.len() != 0 { receiver_type = values[values.len() - 1].1.clone() }
+            wants     := method_wants(receiver_type, text.clone())
+            arguments := node.4.slice(1, node.4.len())
+            tasks.push(("method", id.clone(), "", first, second, text))
+            for index := arguments.len() - 1; index >= 0; index = index - 1 {
+                argument_want := if index < wants.len() { wants[index.clone()].clone() } else { "" }
+                tasks.push(("eval", arguments[index.clone()].clone(), argument_want, 0, 0, ""))
+            }
+        } else if action == "method" {
+            operands: list<int>
+            for index := 0; index < first; index = index + 1 {
+                slot, type_name := take(ctx, &mut values)
+                operands.push(slot)
+            }
+            receiver, receiver_type := take(ctx, &mut values)
+            if mutating(text.clone()) { check_walk(ctx, src, receiver.clone(), operands.clone()) }
+            operands.push(receiver)
+            operands.reverse()
+            type_name := method_type(receiver_type, text.clone())
+            values.push((runtime_call(ctx, src, method_routine(text), type_name.clone(), operands),
+                    type_name))
+        } else if action == "print" {
+            argument, argument_type := take(ctx, &mut values)
+            result := new_slot(ctx, "err")
+            emit(ctx, "print", result.clone(), first, argument, "", [])
+            values.push((result, "err"))
+        } else if action == "clone" {
+            # A copy shares the object; the runtime copies on write.
+            argument, argument_type := take(ctx, &mut values)
+            result := new_slot(ctx, argument_type.clone())
+            emit(ctx, "copy", result.clone(), argument, 0, "", [])
+            values.push((result, argument_type))
+        } else if action == "to_str" {
+            argument, argument_type := take(ctx, &mut values)
+            result := new_slot(ctx, "str")
+            emit(ctx, "to_str", result.clone(), argument, 0, "", [])
+            values.push((result, "str"))
+        } else if action == "error" {
+            # error(format, arguments...): format the arguments in a list.
+            arguments: list<int>
+            for index := 0; index < first - 1; index = index + 1 {
+                slot, type_name := take(ctx, &mut values)
+                arguments.push(slot)
+            }
+            arguments.reverse()
+            format, format_type := take(ctx, &mut values)
+            list := new_slot(ctx, "list<>")
+            emit(ctx, "record", list.clone(), tag_list, 0, "", arguments)
+            if text == "sprintf" {
+                # sprintf returns two values in consecutive slots.
+                text_slot := new_slot(ctx, "str")
+                ignored   := new_slot(ctx, "err")
+                emit(ctx, "rt", 0, text_slot.clone(), 2, src.runtime.clone() + "sprintf", [format,
+                        list])
+                values.push((text_slot, "*(str,err)"))
+            } else {
+                values.push((runtime_call(ctx, src, "error_text", "err", [format, list]), "err"))
+            }
+        } else if action == "filter" {
+            base, base_type := take(ctx, &mut values)
+            collection := new_slot(ctx, base_type.clone())
+            emit(ctx, "copy", collection.clone(), base, 0, "", [])
+            result := runtime_call(ctx, src,
+                    if base_type == "list<byte>" { "empty_bytes" } else { "empty_ints" },
+                    base_type.clone(), [])
+            counter := int_const(ctx, 0)
+            length  := runtime_call(ctx, src, "len", "int", [collection.clone()])
+            top     := new_label(ctx)
+            body    := new_label(ctx)
+            keep    := new_label(ctx)
+            step    := new_label(ctx)
+            after   := new_label(ctx)
+            emit(ctx, "label", 0, 0, 0, top.clone(), [])
+            test := new_slot(ctx, "bool")
+            emit(ctx, "binary", test.clone(), counter.clone(), length, "<", [])
+            emit(ctx, "branch", test, 0, 0, body.clone() + " " + after.clone(), [])
+            emit(ctx, "label", 0, 0, 0, body, [])
+            item := runtime_call(ctx, src, "index", element_type(base_type.clone()), [collection,
+                    counter.clone()])
+            chosen := new_slot(ctx, "bool")
+            emit(ctx, "call", 0, chosen.clone(), 1, text, [item.clone()])
+            emit(ctx, "branch", chosen, 0, 0, keep.clone() + " " + step.clone(), [])
+            emit(ctx, "label", 0, 0, 0, keep, [])
+            reference := new_slot(ctx, "&mut " + base_type.clone())
+            emit(ctx, "addr", reference.clone(), result.clone(), 0, "", [])
+            pushed := runtime_call(ctx, src, "push_item", "unit", [reference, item])
+            emit(ctx, "label", 0, 0, 0, step, [])
+            one  := int_const(ctx, 1)
+            next := new_slot(ctx, "int")
+            emit(ctx, "binary", next.clone(), counter.clone(), one, "+", [])
+            emit(ctx, "copy", counter, next, 0, "", [])
+            emit(ctx, "jump", 0, 0, 0, top, [])
+            emit(ctx, "label", 0, 0, 0, after, [])
+            values.push((result, base_type))
+        } else if action == "filter-fn" {
+            pred_slot, pred_type := take(ctx, &mut values)
+            base, base_type := take(ctx, &mut values)
+            collection := new_slot(ctx, base_type.clone())
+            emit(ctx, "copy", collection.clone(), base, 0, "", [])
+            result := runtime_call(ctx, src,
+                    if base_type == "list<byte>" { "empty_bytes" } else { "empty_ints" },
+                    base_type.clone(), [])
+            counter := int_const(ctx, 0)
+            length  := runtime_call(ctx, src, "len", "int", [collection.clone()])
+            top     := new_label(ctx)
+            body    := new_label(ctx)
+            keep    := new_label(ctx)
+            step    := new_label(ctx)
+            after   := new_label(ctx)
+            emit(ctx, "label", 0, 0, 0, top.clone(), [])
+            test := new_slot(ctx, "bool")
+            emit(ctx, "binary", test.clone(), counter.clone(), length, "<", [])
+            emit(ctx, "branch", test, 0, 0, body.clone() + " " + after.clone(), [])
+            emit(ctx, "label", 0, 0, 0, body, [])
+            item := runtime_call(ctx, src, "index", element_type(base_type.clone()), [collection,
+                    counter.clone()])
+            chosen := new_slot(ctx, "bool")
+            emit(ctx, "call-indirect", pred_slot, chosen.clone(), 1, "", [item.clone()])
+            emit(ctx, "branch", chosen, 0, 0, keep.clone() + " " + step.clone(), [])
+            emit(ctx, "label", 0, 0, 0, keep, [])
+            reference := new_slot(ctx, "&mut " + base_type.clone())
+            emit(ctx, "addr", reference.clone(), result.clone(), 0, "", [])
+            pushed := runtime_call(ctx, src, "push_item", "unit", [reference, item])
+            emit(ctx, "label", 0, 0, 0, step, [])
+            one  := int_const(ctx, 1)
+            next := new_slot(ctx, "int")
+            emit(ctx, "binary", next.clone(), counter.clone(), one, "+", [])
+            emit(ctx, "copy", counter, next, 0, "", [])
+            emit(ctx, "jump", 0, 0, 0, top, [])
+            emit(ctx, "label", 0, 0, 0, after, [])
+            values.push((result, base_type))
+        } else if action == "map-fn" {
+            fn_slot, fn_type := take(ctx, &mut values)
+            base, base_type := take(ctx, &mut values)
+            p_list, r_list := func_signature_parts(fn_type)
+            out_elem   := if r_list.len() > 0 { r_list[0].clone() } else { "unit" }
+            out_type   := "list<" + out_elem.clone() + ">"
+            collection := new_slot(ctx, base_type.clone())
+            emit(ctx, "copy", collection.clone(), base, 0, "", [])
+            result  := runtime_call(ctx, src, "empty_ints", out_type.clone(), [])
+            counter := int_const(ctx, 0)
+            length  := runtime_call(ctx, src, "len", "int", [collection.clone()])
+            top     := new_label(ctx)
+            body    := new_label(ctx)
+            after   := new_label(ctx)
+            emit(ctx, "label", 0, 0, 0, top.clone(), [])
+            test := new_slot(ctx, "bool")
+            emit(ctx, "binary", test.clone(), counter.clone(), length, "<", [])
+            emit(ctx, "branch", test, 0, 0, body.clone() + " " + after.clone(), [])
+            emit(ctx, "label", 0, 0, 0, body, [])
+            item := runtime_call(ctx, src, "index", element_type(base_type.clone()), [collection,
+                    counter.clone()])
+            mapped := new_slot(ctx, out_elem)
+            emit(ctx, "call-indirect", fn_slot, mapped.clone(), 1, "", [item])
+            reference := new_slot(ctx, "&mut " + out_type.clone())
+            emit(ctx, "addr", reference.clone(), result.clone(), 0, "", [])
+            pushed := runtime_call(ctx, src, "push_item", "unit", [reference, mapped])
+            one    := int_const(ctx, 1)
+            next   := new_slot(ctx, "int")
+            emit(ctx, "binary", next.clone(), counter.clone(), one, "+", [])
+            emit(ctx, "copy", counter, next, 0, "", [])
+            emit(ctx, "jump", 0, 0, 0, top, [])
+            emit(ctx, "label", 0, 0, 0, after, [])
+            values.push((result, out_type))
+        } else if action == "reduce-fn" {
+            fn_slot, fn_type := take(ctx, &mut values)
+            init_slot, init_type := take(ctx, &mut values)
+            base, base_type := take(ctx, &mut values)
+            collection := new_slot(ctx, base_type.clone())
+            emit(ctx, "copy", collection.clone(), base, 0, "", [])
+            acc := new_slot(ctx, init_type.clone())
+            emit(ctx, "copy", acc.clone(), init_slot, 0, "", [])
+            counter := int_const(ctx, 0)
+            length  := runtime_call(ctx, src, "len", "int", [collection.clone()])
+            top     := new_label(ctx)
+            body    := new_label(ctx)
+            after   := new_label(ctx)
+            emit(ctx, "label", 0, 0, 0, top.clone(), [])
+            test := new_slot(ctx, "bool")
+            emit(ctx, "binary", test.clone(), counter.clone(), length, "<", [])
+            emit(ctx, "branch", test, 0, 0, body.clone() + " " + after.clone(), [])
+            emit(ctx, "label", 0, 0, 0, body, [])
+            item := runtime_call(ctx, src, "index", element_type(base_type.clone()), [collection,
+                    counter.clone()])
+            next_acc := new_slot(ctx, init_type.clone())
+            emit(ctx, "call-indirect", fn_slot, next_acc.clone(), 1, "", [acc.clone(), item])
+            emit(ctx, "copy", acc.clone(), next_acc, 0, "", [])
+            one  := int_const(ctx, 1)
+            next := new_slot(ctx, "int")
+            emit(ctx, "binary", next.clone(), counter.clone(), one, "+", [])
+            emit(ctx, "copy", counter, next, 0, "", [])
+            emit(ctx, "jump", 0, 0, 0, top, [])
+            emit(ctx, "label", 0, 0, 0, after, [])
+            values.push((acc, init_type))
+        } else if action == "host" {
+            operands: list<int>
+            for index := 0; index < first; index = index + 1 {
+                slot, type_name := take(ctx, &mut values)
+                operands.push(slot)
+            }
+            operands.reverse()
+            results := want.split("|")
+            start   := ctx.types.len()
+            for result in results.clone() {
+                ignored := new_slot(ctx, result)
+            }
+            emit(ctx, "rt", 0, start.clone(), second, src.runtime.clone() + text, operands)
+            values.push((start, if results.len() == 1 { results[0].clone() } else { "*" + result_type(results) }))
+        } else if action == "join" {
+            parts, parts_type := take(ctx, &mut values)
+            separator, separator_type := take(ctx, &mut values)
+            values.push((runtime_call(ctx, src, "join", "str", [separator, parts]), "str"))
+        } else if action == "some" {
+            value, value_type := take(ctx, &mut values)
+            type_name := if want.starts_with("opt<") { want } else { "opt<" + value_type + ">" }
+            result    := new_slot(ctx, type_name.clone())
+            emit(ctx, "record", result.clone(), tag_opt, 0, "", [value])
+            values.push((result, type_name))
+        } else if action == "raw" {
+            operands: list<int>
+            for index := 0; index < first; index = index + 1 {
+                slot, type_name := take(ctx, &mut values)
+                operands.push(slot)
+            }
+            operands.reverse()
+            res_type := if want != "" { want } else { "int" }
+            result   := new_slot(ctx, res_type.clone())
+            emit(ctx, "raw", result.clone(), 0, 0, text, operands)
+            values.push((result, res_type))
+        } else if action == "call" {
+            arguments: list<int>
+            for index := 0; index < first; index = index + 1 {
+                argument, argument_type := take(ctx, &mut values)
+                arguments.push(argument)
+            }
+            arguments.reverse()
+            results: list<str>
+            if want != "" { results = want.split("|") }
+            start := ctx.types.len()
+            for result in results.clone() {
+                ignored := new_slot(ctx, result)
+            }
+            emit(ctx, "call", 0, start.clone(), second, text, arguments)
+            type_name := ""
+            if results.len() == 1 { type_name = results[0].clone() }
+            if results.len() > 1 { type_name = "*" + result_type(results.clone()) }
+            if results.len() == 0 {
+                # A call with no results still leaves a value on the stack.
+                type_name = "unit"
+                start = new_slot(ctx, "unit")
+            }
+            values.push((start, type_name))
+        } else if action == "call-indirect-args" {
+            callee_slot, callee_type := values[values.len() - 1].clone()
+            params, results := func_signature_parts(callee_type)
+            if params.len() != first { return 0, "", error("%d..%d expected %d arguments", node.2, node.3, params.len()) }
+            arguments := node.4.slice(1, node.4.len())
+            tasks.push(("call-indirect", id.clone(), join_types(results.clone()), first,
+                    results.len(), ""))
+            for index := arguments.len() - 1; index >= 0; index = index - 1 {
+                tasks.push(("eval", arguments[index.clone()].clone(), params[index].clone(), 0, 0,
+                        ""))
+            }
+        } else if action == "call-indirect" {
+            arguments: list<int>
+            for index := 0; index < first; index = index + 1 {
+                argument, argument_type := take(ctx, &mut values)
+                arguments.push(argument)
+            }
+            arguments.reverse()
+            callee_slot, callee_type := take(ctx, &mut values)
+            results: list<str>
+            if want != "" { results = want.split("|") }
+            start := ctx.types.len()
+            for result in results.clone() {
+                ignored := new_slot(ctx, result)
+            }
+            emit(ctx, "call-indirect", callee_slot, start.clone(), second, "", arguments)
+            type_name := ""
+            if results.len() == 1 { type_name = results[0].clone() }
+            if results.len() > 1 { type_name = "*" + result_type(results.clone()) }
+            if results.len() == 0 {
+                type_name = "unit"
+                start = new_slot(ctx, "unit")
+            }
+            values.push((start, type_name))
+        } else if action == "join-call" {
+            arg_slot, arg_type := take(ctx, &mut values)
+            steps: list<(int, str)>
+            for index := 0; index < first; index = index + 1 {
+                step_slot, step_type := take(ctx, &mut values)
+                steps.push((step_slot, step_type))
+            }
+            steps.reverse()
+            cur_val := new_slot(ctx, arg_type.clone())
+            emit(ctx, "copy", cur_val.clone(), arg_slot, 0, "", [])
+            err_slot := new_slot(ctx, "err")
+            emit(ctx, "const", err_slot.clone(), tag_err, 0, "", [])
+            noerr_slot := new_slot(ctx, "err")
+            emit(ctx, "const", noerr_slot.clone(), tag_err, 0, "", [])
+            finished := new_label(ctx)
+            for step in steps {
+                step_val := new_slot(ctx, arg_type.clone())
+                step_err := new_slot(ctx, "err")
+                emit(ctx, "call-indirect", step.0, step_val.clone(), 2, "", [cur_val.clone()])
+                emit(ctx, "copy", cur_val.clone(), step_val, 0, "", [])
+                emit(ctx, "copy", err_slot.clone(), step_err, 0, "", [])
+                ok_test := new_slot(ctx, "bool")
+                emit(ctx, "binary", ok_test.clone(), err_slot.clone(), noerr_slot.clone(), "==", [])
+                cont := new_label(ctx)
+                emit(ctx, "branch", ok_test, 0, 0, cont.clone() + " " + finished.clone(), [])
+                emit(ctx, "label", 0, 0, 0, cont, [])
+            }
+            emit(ctx, "label", 0, 0, 0, finished, [])
+            # Ensure cur_val and err_slot occupy consecutive slots for *(T,err).
+            out_val := new_slot(ctx, arg_type.clone())
+            out_err := new_slot(ctx, "err")
+            emit(ctx, "copy", out_val.clone(), cur_val, 0, "", [])
+            emit(ctx, "copy", out_err, err_slot, 0, "", [])
+            values.push((out_val, "*(" + arg_type + ",err)"))
+        } else {
+            return 0, "", error("internal expression action %s", action)
+        }
+    }
+    if values.len() != 1 { return 0, "", error("internal expression stack has %d values", values.len()) }
+    return values[0].0.clone(), values[0].1.clone(), noerr
+}
+
+# Schedule the lowering of a call node.
+func call(
+    ctx:       &mut Lowering,
+    src:       &Source,
+    strings:   &mut list<str>,
+    tasks:     &mut list<ExprTask>,
+    values:    &mut list<(int, str)>,
+    id:        int,
+    node:      Node,
+    callee:    Node,
+    arguments: list<int>,
+    want:      str
+) err {
+    if free_name(ctx, callee.clone(), "error") {
+        format := src.nodes[arguments[0].clone()].clone()
+        if arguments.len() == 1 && format.0 == "literal" && format.1.starts_with("\"") &&
+                !format.1.contains("%") {
+            slot := new_slot(ctx, "err")
+            emit(ctx, "str", slot.clone(), tag_err, intern(strings, string_text(format.1)), "", [])
+            values.push((slot, "err"))
+            return noerr
+        }
+        tasks.push(("error", id.clone(), "", arguments.len(), 0, ""))
+        for index := arguments.len() - 1; index >= 0; index = index - 1 {
+            tasks.push(("eval", arguments[index.clone()].clone(), if index == 0 { "str" } else { "" }, 0, 0, ""))
+        }
+        return noerr
+    }
+    if std_alias(src, callee.clone(), "std/io", "print") || std_alias(src, callee.clone(), "std/io",
+            "eprint") {
+        descriptor := if callee.1 == "::print" { 1 } else { 2 }
+        tasks.push(("print", id.clone(), "", descriptor, 0, ""))
+        tasks.push(("eval", arguments[0].clone(), "str", 0, 0, ""))
+        return noerr
+    }
+    if std_alias(src, callee.clone(), "std/fmt", "sprintf") {
+        tasks.push(("error", id.clone(), "", arguments.len(), 0, "sprintf"))
+        for index := arguments.len() - 1; index >= 0; index = index - 1 {
+            tasks.push(("eval", arguments[index.clone()].clone(), if index == 0 { "str" } else { "" }, 0, 0, ""))
+        }
+        return noerr
+    }
+    hosts := [("std/io", "read_file", "str|err", "str"),
+            ("std/io", "read_bytes", "list<byte>|err", "str"),
+            ("std/io", "canonical_file",
+            "opt<str>|err", "str"),
+            ("std/io", "exists", "bool", "str"), ("std/io", "create_executable", "err",
+            "str|list<byte>"),
+            ("std/io", "create_bytes", "err", "str|list<byte>"), ("std/io", "remove", "err", "str"),
+            ("std/io", "rename", "err", "str|str"),
+            ("std/io", "write_file", "err", "str|str"), ("std/io", "append_file", "err", "str|str"),
+            ("std/io", "input", "str|err", ""),
+            ("std/text", "newline", "str", ""),
+            ("host/text", "from_utf8", "str|err", "list<byte>"),
+            ("std/time", "now", "int|err", ""), ("std/time", "now_ns", "int|err", ""),
+            ("std/time", "monotonic_ns", "int|err", ""),
+            ("std/time", "sleep", "err", "Duration"),
+            ("host/os", "env_get", "opt<str>|err", "str"),
+            ("host/os", "env_list", "list<str>|err", ""),
+            ("host/os", "fd_open", "int|err", "str|int|int"),
+            ("host/os", "fd_read", "list<byte>|err", "int|int"),
+            ("host/os", "fd_write", "int|err", "int|list<byte>"),
+            ("host/os", "fd_seek", "int|err", "int|int|int"),
+            ("host/os", "fd_close", "err", "int"),
+            ("host/os", "fd_stat_size", "int|err", "int"),
+            ("host/os", "file_size", "int|err", "str"),
+            ("host/os", "chdir", "err", "str"),
+            ("host/os", "pid", "int", ""),
+            ("host/os", "write_bytes", "err", "str|list<byte>"),
+            ("host/net", "tcp_listen", "int|int|err", "str|int|int"),
+            ("host/net", "tcp_accept", "int|str|int|err", "int"),
+            ("host/net", "tcp_connect", "int|err", "str|int"),
+            ("host/net", "udp_bind", "int|int|err", "str|int"),
+            ("host/net", "udp_send_to", "int|err", "int|str|int|list<byte>"),
+            ("host/net", "udp_recv_from", "list<byte>|str|int|err", "int|int"),
+            ("host/net", "unix_connect", "int|err", "str"),
+            ("host/net", "sock_read", "list<byte>|err", "int|int"),
+            ("host/net", "sock_write", "int|err", "int|list<byte>"),
+            ("host/net", "sock_poll", "int|err", "int|int|int"),
+            ("host/net", "sock_poll_many", "list<int>|err", "list<int>|list<int>|int"),
+            ("host/net", "sock_close", "err", "int"),
+            ("host/net", "sock_shutdown", "err", "int|int"),
+            ("host/net", "sock_set_nonblock", "err", "int|bool"),
+            ("host/net", "epoll_create", "int|err", ""),
+            ("host/net", "epoll_ctl", "err", "int|int|int|int|int"),
+            ("host/net", "epoll_wait", "list<int>|list<int>|err", "int|int|int"),
+            ("host/net", "tcp_accept_nb", "int|str|int|bool|err", "int"),
+            ("host/net", "sock_read_nb", "list<byte>|bool|err", "int|int"),
+            ("host/net", "sock_write_nb", "int|bool|err", "int|list<byte>"),
+            ("host/rand", "fill_bytes", "list<byte>|err", "int"),
+            ("host/math", "float_to_bits", "int", "float"),
+            ("host/math", "bits_to_float", "float", "int"),
+            ("host/math", "int_to_float", "float", "int"),
+            ("host/math", "float_to_int", "int|err", "float"),
+            ("std/hash", "hash_str", "int", "str"), ("std/hash", "hash_int", "int", "int"),
+            ("std/hash", "hash_bytes", "int", "list<byte>"),
+            ("std/json", "tokens", "list<JsonToken>|err", "str"),
+            ("std/json", "scalar_text", "str|err", "json"),
+            ("std/process", "args", "list<str>|err", ""),
+            ("std/process", "paths", "list<str>|err", "str"), ("std/list", "sum", "int",
+            "list<int>"),
+            ("std/list", "sort_ints", "list<int>", "list<int>"), ("std/io", "create_dir", "err",
+            "str"),
+            ("std/io", "remove_dir", "err", "str"), ("std/io", "list_dir", "list<str>|err", "str"),
+            ("std/io", "kind", "str", "str|bool"), ("std/process", "current_dir", "str|err", ""),
+            ("std/process", "run", "int|err", "str|list<str>"),
+            ("std/process", "output", "int|str|str|err", "str|list<str>"), ("std/process", "exit",
+            "err", "int")]
+    for host in hosts {
+        module, name, results, params := host
+        if !std_alias(src, callee.clone(), module, name.clone()) { continue }
+        wants: list<str>
+        if params != "" { wants = params.split("|") }
+        if wants.len() != arguments.len() { return error("%d..%d expected %d arguments", node.2, node.3, wants.len()) }
+        routine := name.clone()
+        if name == "tokens" { routine = "json_tokens" }
+        if name == "scalar_text" { routine = "json_scalar_text" }
+        tasks.push(("host", id.clone(), results.clone(), arguments.len(), results.split("|").len(),
+                routine))
+        for index := arguments.len() - 1; index >= 0; index = index - 1 {
+            tasks.push(("eval", arguments[index.clone()].clone(), wants[index.clone()].clone(), 0,
+                    0, ""))
+        }
+        return noerr
+    }
+    if std_alias(src, callee.clone(), "std/str", "join") {
+        tasks.push(("join", id.clone(), "", 0, 0, ""))
+        tasks.push(("eval", arguments[1].clone(), "list<str>", 0, 0, ""))
+        tasks.push(("eval", arguments[0].clone(), "str", 0, 0, ""))
+        return noerr
+    }
+    bit_ops := [("byte_to_int", "byte_val", "int", "byte"),
+            ("low_byte", "low_byte", "byte", "int"),
+            ("bit_and", "bit_and", "int", "int"),
+            ("bit_or", "bit_or", "int", "int"),
+            ("bit_xor", "bit_xor", "int", "int"),
+            ("shl", "bit_shl", "int", "int"),
+            ("shr", "bit_shr", "int", "int")]
+    for bit_op in bit_ops {
+        b_name, b_raw, b_ret, b_arg := bit_op
+        if !std_alias(src, callee.clone(), "std/math/bits", b_name) { continue }
+        tasks.push(("raw", id.clone(), b_ret, arguments.len(), 0, b_raw))
+        for index := arguments.len() - 1; index >= 0; index = index - 1 {
+            tasks.push(("eval", arguments[index.clone()].clone(), b_arg.clone(), 0, 0, ""))
+        }
+        return noerr
+    }
+    if callee.0 == "projection" && callee.1.starts_with("::") {
+        base := src.nodes[callee.4[0].clone()].clone()
+        if base.0 == "name" && base.1 == "raw" &&
+                callee.1 == "::compiler_hash" && src.imports.contains("runtime/raw") {
+            values.push((runtime_call(ctx, src, "executable_hash", "str", []), "str"))
+            return noerr
+        }
+        if base.0 == "name" && base.1 == "raw" &&
+                callee.1 == "::read_bytes" && src.imports.contains("runtime/raw") {
+            tasks.push(("host", id.clone(), "list<byte>|err", 1, 2, "read_bytes"))
+            tasks.push(("eval", arguments[0].clone(), "str", 0, 0, ""))
+            return noerr
+        }
+        if base.0 == "name" && base.1 == "raw" &&
+                callee.1 == "::slice_str" && src.imports.contains("runtime/raw") {
+            tasks.push(("host", id.clone(), "str|bool", 3, 2, "slice_str"))
+            tasks.push(("eval", arguments[2].clone(), "int", 0, 0, ""))
+            tasks.push(("eval", arguments[1].clone(), "int", 0, 0, ""))
+            tasks.push(("eval", arguments[0].clone(), "&list<byte>", 0, 0, ""))
+            return noerr
+        }
+        if base.0 == "name" && base.1 == "raw" &&
+                callee.1 == "::hash_str256" && src.imports.contains("runtime/raw") {
+            tasks.push(("host", id.clone(), "str", 1, 1, "hash_str256"))
+            tasks.push(("eval", arguments[0].clone(), "str", 0, 0, ""))
+            return noerr
+        }
+        if base.0 == "name" && base.1 == "raw" &&
+                callee.1 == "::env_get" && src.imports.contains("runtime/raw") {
+            tasks.push(("host", id.clone(), "opt<str>|err", 1, 2, "env_get"))
+            tasks.push(("eval", arguments[0].clone(), "str", 0, 0, ""))
+            return noerr
+        }
+        if base.0 == "name" && base.1 == "raw" &&
+                callee.1 == "::tcp_connect" && src.imports.contains("runtime/raw") {
+            tasks.push(("host", id.clone(), "int|err", 2, 2, "tcp_connect"))
+            tasks.push(("eval", arguments[1].clone(), "int", 0, 0, ""))
+            tasks.push(("eval", arguments[0].clone(), "str", 0, 0, ""))
+            return noerr
+        }
+        if base.0 == "name" && base.1 == "raw" &&
+                callee.1 == "::sock_write" && src.imports.contains("runtime/raw") {
+            tasks.push(("host", id.clone(), "int|err", 2, 2, "sock_write"))
+            tasks.push(("eval", arguments[1].clone(), "list<byte>", 0, 0, ""))
+            tasks.push(("eval", arguments[0].clone(), "int", 0, 0, ""))
+            return noerr
+        }
+        if base.0 == "name" && base.1 == "raw" &&
+                callee.1 == "::sock_read" && src.imports.contains("runtime/raw") {
+            tasks.push(("host", id.clone(), "list<byte>|err", 2, 2, "sock_read"))
+            tasks.push(("eval", arguments[1].clone(), "int", 0, 0, ""))
+            tasks.push(("eval", arguments[0].clone(), "int", 0, 0, ""))
+            return noerr
+        }
+        if base.0 == "name" && base.1 == "raw" &&
+                callee.1 == "::sock_close" && src.imports.contains("runtime/raw") {
+            tasks.push(("host", id.clone(), "err", 1, 1, "sock_close"))
+            tasks.push(("eval", arguments[0].clone(), "int", 0, 0, ""))
+            return noerr
+        }
+        if base.0 == "name" && base.1 == "raw" &&
+                callee.1 == "::emit_patched_elf" && src.imports.contains("runtime/raw") {
+            tasks.push(("host", id.clone(), "err", 6, 1, "emit_patched_elf"))
+            tasks.push(("eval", arguments[5].clone(), "str", 0, 0, ""))
+            tasks.push(("eval", arguments[4].clone(), "list<int>", 0, 0, ""))
+            tasks.push(("eval", arguments[3].clone(), "list<int>", 0, 0, ""))
+            tasks.push(("eval", arguments[2].clone(), "list<byte>", 0, 0, ""))
+            tasks.push(("eval", arguments[1].clone(), "list<byte>", 0, 0, ""))
+            tasks.push(("eval", arguments[0].clone(), "str", 0, 0, ""))
+            return noerr
+        }
+        if base.0 == "name" && base.1 == "raw" &&
+                callee.1 == "::rename_file" && src.imports.contains("runtime/raw") {
+            tasks.push(("host", id.clone(), "err", 2, 1, "rename"))
+            for index := arguments.len() - 1; index >= 0; index = index - 1 {
+                tasks.push(("eval", arguments[index.clone()].clone(), "str", 0, 0, ""))
+            }
+            return noerr
+        }
+        if base.0 == "name" && base.1 == "raw" &&
+                callee.1 == "::ext" && src.is_runtime.clone() {
+            if arguments.len() == 0 {
+                return error("%d..%d raw::ext requires a symbol name", node.2, node.3)
+            }
+            sym_node := src.nodes[arguments[0].clone()].clone()
+            if !sym_node.1.starts_with("\"") {
+                return error("%d..%d raw::ext symbol must be a string literal", sym_node.2,
+                        sym_node.3)
+            }
+            sym := string_text(sym_node.1)
+            tasks.push(("raw", id.clone(), "", arguments.len() - 1, 0, "ext:" + sym))
+            for index := arguments.len() - 1; index >= 1; index = index - 1 {
+                tasks.push(("eval", arguments[index.clone()].clone(), "int", 0, 0, ""))
+            }
+            return noerr
+        }
+        if base.0 == "name" && base.1 == "raw" &&
+                (src.is_runtime.clone() || ((callee.1 == "::arch" || callee.1 == "::os" ||
+                callee.1 == "::bit_and" || callee.1 == "::bit_or" || callee.1 == "::bit_xor" ||
+                callee.1 == "::bit_shl" || callee.1 == "::bit_shr" || callee.1 == "::byte_val") &&
+                src.imports.contains("runtime/raw"))) {
+            tasks.push(("raw", id.clone(), "", arguments.len(), 0, callee.1.slice(2,
+                    callee.1.len())))
+            for index := arguments.len() - 1; index >= 0; index = index - 1 {
+                arg_ty := if index == 0 && callee.1 == "::fault" {
+                    "str"
+                } else {
+                    if callee.1 == "::byte_val" { "byte" } else { "int" }
+                }
+                tasks.push(("eval", arguments[index.clone()].clone(), arg_ty, 0, 0, ""))
+            }
+            return noerr
+        }
+    }
+    if callee.0 == "type-apply" {
+        ann  := src.annotations.get(callee.4[1].clone())
+        elem := if ann.is_some { ann.value } else { "" }
+        if elem == "" { return error("%d..%d missing channel element type", node.2, node.3) }
+        tasks.push(("channel-new", id.clone(), elem, 0, 0, ""))
+        tasks.push(("eval", arguments[0].clone(), "int", 0, 0, ""))
+        return noerr
+    }
+    is_spawn := false
+    if free_name(ctx, callee.clone(), "spawn") &&
+            !src.infos[src.module.clone()].get("spawn").is_some {
+        is_spawn = true
+    } else if callee.0 == "projection" && (callee.1 == "::spawn" || callee.1 == ".spawn") {
+        base := src.nodes[callee.4[0].clone()].clone()
+        if free_name(ctx, base, "sync") { is_spawn = true }
+    }
+    if is_spawn && arguments.len() > 0 {
+        tasks.push(("thread-spawn", id.clone(), want, arguments.len() - 1, 0, ""))
+        for index := arguments.len() - 1; index >= 0; index = index - 1 {
+            tasks.push(("eval", arguments[index.clone()].clone(), "", 0, 0, ""))
+        }
+        return noerr
+    }
+    if callee.0 == "call" {
+        inner := src.nodes[callee.4[0].clone()].clone()
+        if free_name(ctx, inner, "join") && arguments.len() == 1 {
+            steps := callee.4.slice(1, callee.4.len())
+            tasks.push(("join-call", id.clone(), want, steps.len(), 0, ""))
+            tasks.push(("eval", arguments[0].clone(), "", 0, 0, ""))
+            for index := steps.len() - 1; index >= 0; index = index - 1 {
+                tasks.push(("eval", steps[index.clone()].clone(), "", 0, 0, ""))
+            }
+            return noerr
+        }
+        tasks.push(("call-indirect-args", id.clone(), want, arguments.len(), 0, ""))
+        tasks.push(("eval", node.4[0].clone(), "", 0, 0, ""))
+        return noerr
+    }
+    if callee.0 == "anonymous-function" {
+        tasks.push(("call-indirect-args", id.clone(), want, arguments.len(), 0, ""))
+        tasks.push(("eval", node.4[0].clone(), "", 0, 0, ""))
+        return noerr
+    }
+    if callee.0 == "name" {
+        local := lookup(ctx, callee.1.clone())
+        if local.is_some {
+            tasks.push(("call-indirect-args", id.clone(), want, arguments.len(), 0, ""))
+            tasks.push(("eval", node.4[0].clone(), "", 0, 0, ""))
+            return noerr
+        }
+    }
+    if callee.0 == "projection" && callee.1.starts_with("::") {
+        mod_target, mod_info := callee_info(src, callee.clone())
+        if !mod_info.is_some {
+            base := src.nodes[callee.4[0].clone()].clone()
+            name := callee.1.slice(2, callee.1.len())
+            cbase, is_choice := choice_base_name(ctx, src, base)
+            if is_choice {
+                position, payload := variant_index(src, cbase.clone(), name.clone())
+                if position < 0 { return error("%d..%d unknown variant %s", node.2, node.3, name) }
+                tasks.push(("record", id.clone(), cbase.clone(), tag_choice, arguments.len(),
+                        choice_descriptor(src, strings, cbase) + " " + position.to_str()))
+                for index := arguments.len() - 1; index >= 0; index = index - 1 {
+                    part := if index < payload.len() { payload[index.clone()].clone() } else { "" }
+                    tasks.push(("eval", arguments[index.clone()].clone(), part, 0, 0, ""))
+                }
+                return noerr
+            }
+        }
+    }
+    if callee.0 == "projection" && callee.1.starts_with(".") {
+        base := src.nodes[callee.4[0].clone()].clone()
+        name := callee.1.slice(1, callee.1.len())
+        if free_name(ctx, base.clone(), "opt") && name == "some" {
+            tasks.push(("some", id.clone(), want.clone(), 0, 0, ""))
+            tasks.push(("eval", arguments[0].clone(), option_type(want), 0, 0, ""))
+            return noerr
+        }
+        cbase, is_choice := choice_base_name(ctx, src, base)
+        if is_choice {
+            position, payload := variant_index(src, cbase.clone(), name.clone())
+            if position < 0 { return error("%d..%d unknown variant %s", node.2, node.3, name) }
+            tasks.push(("record", id.clone(), cbase.clone(), tag_choice, arguments.len(),
+                    choice_descriptor(src, strings, cbase) + " " + position.to_str()))
+            for index := arguments.len() - 1; index >= 0; index = index - 1 {
+                part := if index < payload.len() { payload[index.clone()].clone() } else { "" }
+                tasks.push(("eval", arguments[index.clone()].clone(), part, 0, 0, ""))
+            }
+            return noerr
+        }
+        if name == "clone" && arguments.len() == 0 {
+            tasks.push(("clone", id.clone(), "", 0, 0, ""))
+            tasks.push(("eval", callee.4[0].clone(), want, 0, 0, ""))
+            return noerr
+        }
+        if name == "to_str" {
+            tasks.push(("to_str", id, "", 0, 0, ""))
+            tasks.push(("eval", callee.4[0].clone(), "", 0, 0, ""))
+            return noerr
+        }
+        if name == "filter" && arguments.len() == 1 {
+            predicate := src.nodes[arguments[0].clone()].clone()
+            target, info := callee_info(src, predicate.clone())
+            local := predicate.0 == "name" && lookup(ctx, predicate.1.clone()).is_some
+            if info.is_some {
+                params, results := info.value
+                if !local && params.len() == 1 && results.len() == 1 {
+                    tasks.push(("filter", id.clone(), "", 0, 0, target))
+                    tasks.push(("eval", callee.4[0].clone(), "", 0, 0, ""))
+                    return noerr
+                }
+            }
+            tasks.push(("filter-fn", id.clone(), "", 0, 0, ""))
+            tasks.push(("eval", arguments[0].clone(), "", 0, 0, ""))
+            tasks.push(("eval", callee.4[0].clone(), "", 0, 0, ""))
+            return noerr
+        }
+        if name == "map" && arguments.len() == 1 {
+            tasks.push(("map-fn", id.clone(), "", 0, 0, ""))
+            tasks.push(("eval", arguments[0].clone(), "", 0, 0, ""))
+            tasks.push(("eval", callee.4[0].clone(), "", 0, 0, ""))
+            return noerr
+        }
+        if name == "reduce" && arguments.len() == 2 {
+            tasks.push(("reduce-fn", id.clone(), "", 0, 0, ""))
+            tasks.push(("eval", arguments[1].clone(), "", 0, 0, ""))
+            tasks.push(("eval", arguments[0].clone(), "", 0, 0, ""))
+            tasks.push(("eval", callee.4[0].clone(), "", 0, 0, ""))
+            return noerr
+        }
+        if name == "recv" && arguments.len() == 0 {
+            tasks.push(("channel-recv", id.clone(), "", 0, 0, ""))
+            tasks.push(("eval", callee.4[0].clone(), "", 0, 0, ""))
+            return noerr
+        }
+        if name == "join" && arguments.len() == 0 {
+            tasks.push(("thread-join", id.clone(), "", 0, 0, ""))
+            tasks.push(("eval", callee.4[0].clone(), "", 0, 0, ""))
+            return noerr
+        }
+        if supported_method(name.clone()) {
+            tasks.push(("method-args", id.clone(), "", arguments.len(), 0, name.clone()))
+            tasks.push((if mutating(name) { "place" } else { "eval" }, callee.4[0].clone(), "", 0, 0, ""))
+            return noerr
+        }
+        # Fall back to calling a function-valued struct/tuple field.
+        tasks.push(("call-indirect-args", id.clone(), want, arguments.len(), 0, ""))
+        tasks.push(("eval", node.4[0].clone(), "", 0, 0, ""))
+        return noerr
+    }
+    target, info := callee_info(src, callee.clone())
+    if !info.is_some { return error("%d..%d call to %s is not supported yet", node.2, node.3, callee.1) }
+    if info.is_some {
+        params, results := info.value
+        if params.len() != arguments.len() { return error("%d..%d expected %d arguments", node.2, node.3, params.len()) }
+        joined := ""
+        for result, index in results.clone() {
+            if index != 0 { joined = joined + "|" }
+            joined = joined + result
+        }
+        tasks.push(("call", id.clone(), joined, arguments.len(), results.len(), target))
+        for index := arguments.len() - 1; index >= 0; index = index - 1 {
+            tasks.push(("eval", arguments[index.clone()].clone(), params[index].clone(), 0, 0, ""))
+        }
+    }
+    return noerr
+}
+
+func expression(
+    ctx:      &mut Lowering,
+    src:      &Source,
+    strings:  &mut list<str>,
+    root:     int,
+    expected: str
+) (int, str, err) {
+    return run(ctx, src, strings, root, expected, "eval")
+}
+
+# Pack multi-result call slots ("*(T1, T2)") into a single tuple record when used as one value.
+func pack_multi(ctx: &mut Lowering, slot: int, type_name: str) (int, str) {
+    if type_name.starts_with("*") {
+        parts := value_types(type_name)
+        operands: list<int>
+        for index := 0; index < parts.len(); index = index + 1 { operands.push(slot.clone() + index) }
+        tuple := new_slot(ctx, result_type(parts.clone()))
+        emit(ctx, "record", tuple.clone(), tag_tuple, 0, "", operands)
+        return tuple, result_type(parts)
+    }
+    return slot, type_name
+}
+
+# Pop the top value of an expression stack. The lowering always pushes an
+# operand before the action that consumes it.
+# Pop one value. The results of a call that returns several form a tuple
+# when an expression uses them as one value.
+func take(ctx: &mut Lowering, values: &mut list<(int, str)>) (int, str) {
+    if values.len() == 0 { return 0, "" }
+    slot, type_name := values[values.len() - 1].clone()
+    values.pop()
+    return pack_multi(ctx, slot, type_name)
+}
+
+# The slots holding each of `count` values. Several results of a call already
+# occupy consecutive slots; a tuple value is split into borrowed components.
+func spread(ctx: &mut Lowering, slot: int, type_name: str, count: int) list<int> {
+    slots: list<int>
+    if count == 1 { return [slot] }
+    if type_name.starts_with("*") {
+        for index := 0; index < count; index = index + 1 { slots.push(slot + index) }
+        return slots
+    }
+    parts := components(type_name)
+    for index := 0; index < count; index = index + 1 {
+        part      := if index < parts.len() { parts[index.clone()].clone() } else { "" }
+        component := new_slot(ctx, "~" + part)
+        emit(ctx, "field", component.clone(), slot.clone(), 16 + 16 * index, "", [])
+        slots.push(component)
+    }
+    return slots
+}
+
+func value_types(type_name: str) list<str> {
+    if type_name.starts_with("*") { return components(type_name.slice(1, type_name.len())) }
+    return components(type_name)
+}
+
+# Store a value into a new local, moving it when it is an owned temporary.
+func bind_local(ctx: &mut Lowering, name: str, slot: int, type_name: str) {
+    local       := new_slot(ctx, type_name)
+    source_type := ctx.types[slot.clone()].clone()
+    if !ctx.pinned[slot.clone()].clone() && !source_type.starts_with("~") &&
+            !source_type.starts_with("&") {
+        emit(ctx, "move", local.clone(), slot, 0, "", [])
+    } else {
+        emit(ctx, "copy", local.clone(), slot, 0, "", [])
+    }
+    declare(ctx, name, local)
+}
+
+func source(
+    module:      &Module,
+    infos:       &list<map<str, FunctionInfo>>,
+    index:       int,
+    runtime:     str,
+    is_runtime:  bool,
+    std_modules: &map<str, int>
+) Source {
+    empty_structs: map<str, list<Field>>
+    empty_choices: map<str, list<Variant>>
+    empty_map: map<str, str>
+    empty_prefixes: list<str>
+    empty_locals: list<map<str, int>>
+    return source_with_imports(module, infos, index, runtime, is_runtime, std_modules,
+            &empty_structs, &empty_choices, &empty_map, &empty_prefixes, &empty_locals)
+}
+
+func source_with_imports(
+    module:          &Module,
+    infos:           &list<map<str, FunctionInfo>>,
+    index:           int,
+    runtime:         str,
+    is_runtime:      bool,
+    std_modules:     &map<str, int>,
+    ext_structs:     &map<str, list<Field>>,
+    ext_choices:     &map<str, list<Variant>>,
+    type_map:        &map<str, str>,
+    module_prefixes: &list<str>,
+    module_locals:   &list<map<str, int>>
+) Source {
+    structs: map<str, list<Field>>
+    choices: map<str, list<Variant>>
+    constants: map<str, int>
+    for sname in ext_structs.keys() {
+        found := ext_structs.get(sname.clone())
+        if found.is_some { structs.put(sname, found.value) }
+    }
+    for cname in ext_choices.keys() {
+        found := ext_choices.get(cname.clone())
+        if found.is_some { choices.put(cname, found.value) }
+    }
+    for root in module.2.clone() {
+        item := module.1[root.clone()].clone()
+        if item.0 == "struct" {
+            fields: list<Field>
+            for member_id in item.4.clone() {
+                field     := module.1[member_id].clone()
+                type_name := ""
+                if field.4.len() > 0 {
+                    annotation := module.6.get(field.4[0].clone())
+                    if annotation.is_some { type_name = annotation.value }
+                }
+                fields.push((field.1, type_name))
+            }
+            structs.put(item.1, fields)
+        } else if item.0 == "choice" {
+            variants: list<Variant>
+            for member_id in item.4.clone() {
+                variant := module.1[member_id].clone()
+                payload: list<str>
+                for type_node in variant.4.clone() {
+                    annotation := module.6.get(type_node)
+                    payload.push(if annotation.is_some { annotation.value } else { "" })
+                }
+                variants.push((variant.1, payload))
+            }
+            choices.put(item.1, variants)
+        } else if item.0 == "constant" {
+            constants.put(item.1, item.4[0].clone())
+        }
+    }
+    if module.4.contains("std/json") || module.4.contains("std/encoding/json") ||
+            module.4.contains("host/json") {
+        if !choices.get("json").is_some {
+            choices.put("json", [("jnull", []), ("jbool", ["bool"]), ("jnum", ["float"]),
+                    ("jstr", ["str"]), ("jarr", ["list<json>"]), ("jobj", ["map<str,json>"])])
+        }
+    }
+    if module.4.contains("std/time") || module.4.contains("host/time") {
+        if !choices.get("unit").is_some {
+            choices.put("unit", [("ns", []), ("us", []), ("ms", []), ("s", []), ("min", []), ("hr",
+                    [])])
+        }
+        if !structs.get("Duration").is_some {
+            structs.put("Duration", [("nanoseconds", "int")])
+        }
+    }
+    return Source{nodes: module.1.clone(), annotations: module.6.clone(), edges: module.3.clone(),
+            imports: module.4.clone(), module: index, infos: infos.clone(), runtime: runtime,
+            is_runtime: is_runtime, structs: structs, choices: choices, constants: constants,
+            std_modules: std_modules.clone(), type_map: type_map.clone(),
+            module_prefixes: module_prefixes.clone(), module_locals: module_locals.clone()}
+}
+
+# Whether every path through a statement list ends in a return, following
+# if/else chains, as the seed's checker requires of a function with results.
+func body_exits(src: &Source, body: list<int>) bool {
+    work := [body]
+    for work.len() != 0 {
+        block := work[work.len() - 1].clone()
+        work.pop()
+        if block.len() == 0 { return false }
+        last := src.nodes[block[block.len() - 1].clone()].clone()
+        if last.0 == "return" { continue }
+        if last.0 == "block" {
+            work.push(last.4.clone())
+            continue
+        }
+        if last.0 == "for" && last.4.len() == 1 && !breaks(src, last.4[0].clone()) { continue }
+        if last.0 != "if" || last.4.len() != 3 { return false }
+        for branch in last.4.slice(1, 3) {
+            arm := src.nodes[branch.clone()].clone()
+            if arm.0 == "block" { work.push(arm.4.clone()) } else { work.push([branch]) }
+        }
+    }
+    return true
+}
+
+# Whether a loop body contains a break that leaves that loop. Breaks inside
+# nested loops belong to those loops.
+func breaks(src: &Source, body: int) bool {
+    work := [body]
+    for work.len() != 0 {
+        id := work[work.len() - 1].clone()
+        work.pop()
+        node := src.nodes[id].clone()
+        if node.0 == "break" { return true }
+        if node.0 == "for" { continue }
+        for child in node.4 { work.push(child) }
+    }
+    return false
+}
+
+# The count of values a return statement gives must match the results.
+func return_shape(results: &list<str>, count: int) err {
+    if results.len() == 0 {
+        if count != 0 { return error("E003 unexpected return value") }
+        return noerr
+    }
+    fallible := results[results.len() - 1] == "err"
+    if count == 0 {
+        if fallible { return error("E006 return is missing an err value") }
+        return error("E003 expected a return value")
+    }
+    # A single result may be a tuple alias, which a return can list element by element.
+    if count == 1 || count == results.len() || results.len() == 1 { return noerr }
+    if fallible && count + 1 == results.len() { return error("E006 return is missing its final err value") }
+    return error("E004 expected %d results", results.len())
+}
+
+func function(
+    src:     &Source,
+    root:    int,
+    strings: &mut list<str>,
+    synth:   &mut list<SynthFn>
+) (Function, err) {
+    item := src.nodes[root.clone()].clone()
+    info := src.infos[src.module.clone()].get(item.1.clone())
+    empty: Function = ("", 0, 0, 0, [], [])
+    if !info.is_some { return empty, error("missing signature for %s", item.1) }
+    params: list<str>
+    results: list<str>
+    if info.is_some {
+        params = info.value.0.clone()
+        results = info.value.1.clone()
+    }
+    return lower_body(src, root, label_name(src.module.clone(), item.1.clone()), params, results,
+            strings, synth)
+}
+
+func lower_body(
+    src:     &Source,
+    root:    int,
+    label:   str,
+    params:  list<str>,
+    results: list<str>,
+    strings: &mut list<str>,
+    synth:   &mut list<SynthFn>
+) (Function, err) {
+    item := src.nodes[root.clone()].clone()
+    empty: Function = ("", 0, 0, 0, [], [])
+    if results.len() > 1 && results.slice(0, results.len() - 1).contains("err") {
+        return empty, error("E006 err must be the final return element")
+    }
+    if results.len() > 0 && !body_exits(src, item.4.slice(2, item.4.len())) {
+        if results[results.len() - 1] == "err" { return empty, error("E006 function must return err on every path") }
+        return empty, error("E003 function must return a value on every path")
+    }
+    ctx := Lowering{code: [], types: [], pinned: [], names: [], marks: [], loops: [], labels: 0,
+            prefix: label, results: results.clone(), walks: [], synth: []}
+    parameters := src.nodes[item.4[0].clone()].4.clone()
+    for parameter, position in parameters {
+        slot := new_slot(&mut ctx, params[position].clone())
+        declare(&mut ctx, src.nodes[parameter].1.clone(), slot)
+    }
+    tasks: list<StmtTask>
+    for position := item.4.len() - 1; position >= 2; position = position - 1 {
+        tasks.push(("stmt", item.4[position.clone()].clone(), ""))
+    }
+    for tasks.len() != 0 {
+        action, id, text := tasks[tasks.len() - 1].clone()
+        tasks.pop()
+        if action == "label" {
+            emit(&mut ctx, "label", 0, 0, 0, text, [])
+            continue
+        }
+        if action == "jump" {
+            emit(&mut ctx, "jump", 0, 0, 0, text, [])
+            continue
+        }
+        if action == "clear" {
+            clear_temps(&mut ctx, id)
+            continue
+        }
+        if action == "scope-end" {
+            mark := ctx.marks.pop()
+            if mark.is_some { ctx.names = ctx.names.slice(0, mark.value) }
+            continue
+        }
+        if action == "loop-push" {
+            labels := text.split(" ")
+            ctx.loops.push((labels[0].clone(), labels[1].clone()))
+            continue
+        }
+        if action == "loop-pop" {
+            ctx.loops.pop()
+            continue
+        }
+        if action == "increment" {
+            one  := int_const(&mut ctx, 1)
+            next := new_slot(&mut ctx, "int")
+            emit(&mut ctx, "binary", next.clone(), id.clone(), one, "+", [])
+            emit(&mut ctx, "copy", id, next, 0, "", [])
+            continue
+        }
+        node  := src.nodes[id.clone()].clone()
+        kind  := node.0.clone()
+        start := ctx.types.len()
+        if action == "for-condition" {
+            # The initializer has run. Test, body, step, then test again.
+            top   := new_label(&mut ctx)
+            body  := new_label(&mut ctx)
+            step  := new_label(&mut ctx)
+            after := new_label(&mut ctx)
+            emit(&mut ctx, "label", 0, 0, 0, top.clone(), [])
+            condition := node.4[1].clone()
+            if src.nodes[condition.clone()].0.clone() != "omitted" {
+                slot, type_name, problem := expression(&mut ctx, src, strings, condition, "bool")
+                if problem != noerr { return empty, problem }
+                emit(&mut ctx, "branch", slot, 0, 0, body.clone() + " " + after.clone(), [])
+            }
+            emit(&mut ctx, "label", 0, 0, 0, body, [])
+            clear_temps(&mut ctx, start.clone())
+            tasks.push(("scope-end", 0, ""))
+            tasks.push(("clear", start, ""))
+            tasks.push(("label", 0, after.clone()))
+            tasks.push(("loop-pop", 0, ""))
+            tasks.push(("jump", 0, top))
+            if src.nodes[node.4[2].clone()].0.clone() != "omitted" { tasks.push(("stmt", node.4[2].clone(), "")) }
+            tasks.push(("label", 0, step.clone()))
+            tasks.push(("stmt", node.4[3].clone(), ""))
+            tasks.push(("loop-push", 0, after + " " + step))
+            continue
+        }
+        if kind == "block" {
+            ctx.marks.push(ctx.names.len())
+            tasks.push(("scope-end", 0, ""))
+            for position := node.4.len() - 1; position >= 0; position = position - 1 {
+                tasks.push(("stmt", node.4[position.clone()].clone(), ""))
+            }
+        } else if kind == "bind" {
+            slot, type_name, problem := expression(&mut ctx, src, strings, node.4[0].clone(), "")
+            if problem != noerr { return empty, problem }
+            packed, packed_type := pack_multi(&mut ctx, slot, type_name)
+            bind_local(&mut ctx, node.1, packed, packed_type)
+            clear_temps(&mut ctx, start)
+        } else if kind == "typed-binding" {
+            annotation := src.annotations.get(node.4[0].clone())
+            type_name  := ""
+            if annotation.is_some { type_name = annotation.value }
+            if node.4.len() > 1 {
+                slot, val_type, problem := expression(&mut ctx, src, strings, node.4[1].clone(),
+                        type_name.clone())
+                if problem != noerr { return empty, problem }
+                packed, packed_type := pack_multi(&mut ctx, slot, val_type)
+                bind_local(&mut ctx, node.1, packed, type_name)
+            } else {
+                slot, problem := default_value(&mut ctx, src, strings, type_name.clone())
+                if problem != noerr { return empty, error("%d..%d %s", node.2, node.3, problem) }
+                bind_local(&mut ctx, node.1, slot, type_name)
+            }
+            clear_temps(&mut ctx, start)
+        } else if kind == "binding-group" {
+            names   := node.4.slice(0, node.4.len() - 1)
+            sources := src.nodes[node.4[node.4.len() - 1].clone()].4.clone()
+            slots: list<int>
+            types: list<str>
+            if sources.len() == 1 {
+                slot, type_name, problem := expression(&mut ctx, src, strings, sources[0].clone(),
+                        "")
+                if problem != noerr { return empty, problem }
+                parts := value_types(type_name.clone())
+                if parts.len() != names.len() { return empty, error("%d..%d expected %d values", node.2, node.3, names.len()) }
+                slots = spread(&mut ctx, slot, type_name, names.len())
+                types = parts
+            } else {
+                for source in sources {
+                    slot, type_name, problem := expression(&mut ctx, src, strings, source, "")
+                    if problem != noerr { return empty, problem }
+                    slots.push(slot)
+                    types.push(type_name)
+                }
+            }
+            for name, position in names {
+                bind_local(&mut ctx, src.nodes[name].1.clone(), slots[position.clone()].clone(),
+                        types[position].clone())
+            }
+            clear_temps(&mut ctx, start)
+        } else if kind == "assign" {
+            target := src.nodes[node.4[0].clone()].clone()
+            if target.0 == "name" {
+                found := lookup(&mut ctx, target.1.clone())
+                if !found.is_some { return empty, error("E002 %d..%d name %s is not defined", target.2, target.3, target.1) }
+                if found.is_some {
+                    local     := found.value
+                    type_name := ctx.types[local.clone()].clone()
+                    if type_name.starts_with("&mut ") {
+                        slot, ignored, problem := expression(&mut ctx, src, strings,
+                                node.4[1].clone(), type_name.clone())
+                        if problem != noerr { return empty, problem }
+                        emit(&mut ctx, "copy", local, slot, 0, "", [])
+                    } else {
+                        raw_slot, val_type, problem := expression(&mut ctx, src, strings,
+                                node.4[1].clone(), strip_reference(type_name.clone()))
+                        if problem != noerr { return empty, problem }
+                        slot, packed_type := pack_multi(&mut ctx, raw_slot, val_type)
+                        source_type := ctx.types[slot.clone()].clone()
+                        if slot >= start && !ctx.pinned[slot.clone()].clone() &&
+                                !source_type.starts_with("~") {
+                            emit(&mut ctx, "move", local, slot, 0, "", [])
+                        } else {
+                            emit(&mut ctx, "copy", local, slot, 0, "", [])
+                        }
+                    }
+                }
+            } else {
+                # Evaluate the value, then the place, then store through it,
+                # as the seed does. A trial lowering of the place, rolled
+                # back, gives the type the value is lowered against.
+                code_mark  := ctx.code.len()
+                slot_mark  := ctx.types.len()
+                walks_mark := ctx.walks.len()
+                synth_mark := ctx.synth.len()
+                probe, probe_type, probe_problem := run(&mut ctx, src, strings, node.4[0].clone(),
+                        "", "place")
+                if probe_problem != noerr { return empty, probe_problem }
+                is_byte_list_assign := false
+                if ctx.code.len() > code_mark {
+                    last_ins := ctx.code[ctx.code.len() - 1].clone()
+                    if last_ins.0 == "rt" && last_ins.4 == src.runtime.clone() + "place_index" &&
+                            last_ins.5.len() == 2 {
+                        base_t := strip_reference(ctx.types[last_ins.5[0].clone()].clone())
+                        if base_t == "list<byte>" { is_byte_list_assign = true }
+                    }
+                }
+                for ctx.code.len() > code_mark { ctx.code.pop() }
+                for ctx.types.len() > slot_mark {
+                    ctx.types.pop()
+                    ctx.pinned.pop()
+                }
+                for ctx.walks.len() > walks_mark { ctx.walks.pop() }
+                for ctx.synth.len() > synth_mark { ctx.synth.pop() }
+                raw_slot, val_type, problem := expression(&mut ctx, src, strings, node.4[1].clone(),
+                        probe_type)
+                if problem != noerr { return empty, problem }
+                slot, packed_type := pack_multi(&mut ctx, raw_slot, val_type)
+                if is_byte_list_assign {
+                    idx_id := node.4[0].clone()
+                    for true {
+                        cand := src.nodes[idx_id.clone()].clone()
+                        if cand.0 == "tuple" && cand.4.len() == 1 {
+                            idx_id = cand.4[0].clone()
+                        } else {
+                            break
+                        }
+                    }
+                    idx_node := src.nodes[idx_id].clone()
+                    key_slot, key_type, key_problem := expression(&mut ctx, src, strings,
+                            idx_node.4[1].clone(), "int")
+                    if key_problem != noerr { return empty, key_problem }
+                    base_place, base_place_type, base_problem := run(&mut ctx, src, strings,
+                            idx_node.4[0].clone(), "", "place")
+                    if base_problem != noerr { return empty, base_problem }
+                    check_walk(&mut ctx, src, base_place.clone(), [slot.clone()])
+                    ignored := runtime_call(&mut ctx, src, "bytes_set", "unit",
+                            [base_place, key_slot, slot])
+                } else {
+                    place, place_type, place_problem := run(&mut ctx, src, strings,
+                            node.4[0].clone(),
+                            "", "place")
+                    if place_problem != noerr { return empty, place_problem }
+                    check_walk(&mut ctx, src, place.clone(), [slot.clone()])
+                    emit(&mut ctx, "store-ref", place, slot, 0, "", [])
+                }
+            }
+            clear_temps(&mut ctx, start)
+        } else if kind == "expression-statement" {
+            slot, type_name, problem := expression(&mut ctx, src, strings, node.4[0].clone(), "")
+            if problem != noerr { return empty, problem }
+            clear_temps(&mut ctx, start)
+        } else if kind == "if" {
+            slot, type_name, problem := expression(&mut ctx, src, strings, node.4[0].clone(),
+                    "bool")
+            if problem != noerr { return empty, problem }
+            yes   := new_label(&mut ctx)
+            no    := new_label(&mut ctx)
+            after := new_label(&mut ctx)
+            emit(&mut ctx, "branch", slot, 0, 0, yes.clone() + " " + no.clone(), [])
+            emit(&mut ctx, "label", 0, 0, 0, yes, [])
+            clear_temps(&mut ctx, start.clone())
+            tasks.push(("label", 0, after.clone()))
+            if node.4.len() > 2 { tasks.push(("stmt", node.4[2].clone(), "")) }
+            tasks.push(("clear", start, ""))
+            tasks.push(("label", 0, no))
+            tasks.push(("jump", 0, after))
+            tasks.push(("stmt", node.4[1].clone(), ""))
+        } else if kind == "for" {
+            first := src.nodes[node.4[0].clone()].0.clone()
+            if first == "range-name" {
+                problem := range_loop(&mut ctx, src, strings, &mut tasks, node)
+                if problem != noerr { return empty, problem }
+            } else if node.4.len() == 4 {
+                ctx.marks.push(ctx.names.len())
+                tasks.push(("for-condition", id.clone(), ""))
+                if first != "omitted" { tasks.push(("stmt", node.4[0].clone(), "")) }
+            } else {
+                top   := new_label(&mut ctx)
+                body  := new_label(&mut ctx)
+                after := new_label(&mut ctx)
+                emit(&mut ctx, "label", 0, 0, 0, top.clone(), [])
+                if node.4.len() == 2 {
+                    slot, type_name, problem := expression(&mut ctx, src, strings,
+                            node.4[0].clone(), "bool")
+                    if problem != noerr { return empty, problem }
+                    emit(&mut ctx, "branch", slot, 0, 0, body.clone() + " " + after.clone(), [])
+                }
+                emit(&mut ctx, "label", 0, 0, 0, body, [])
+                clear_temps(&mut ctx, start.clone())
+                tasks.push(("clear", start, ""))
+                tasks.push(("label", 0, after.clone()))
+                tasks.push(("loop-pop", 0, ""))
+                tasks.push(("jump", 0, top.clone()))
+                tasks.push(("stmt", node.4[node.4.len() - 1].clone(), ""))
+                tasks.push(("loop-push", 0, after + " " + top))
+            }
+        } else if kind == "break" || kind == "continue" {
+            if ctx.loops.len() == 0 { return empty, error("%d..%d %s outside a loop", node.2, node.3, kind) }
+            current := ctx.loops[ctx.loops.len() - 1].clone()
+            emit(&mut ctx, "jump", 0, 0, 0, if kind == "break" { current.0 } else { current.1 }, [])
+        } else if kind == "return" {
+            problem := return_shape(&results, node.4.len())
+            if problem != noerr { return empty, problem }
+            slots: list<int>
+            if node.4.len() == 1 && results.len() > 1 {
+                slot, type_name, problem := expression(&mut ctx, src, strings, node.4[0].clone(),
+                        result_type(results.clone()))
+                if problem != noerr { return empty, problem }
+                if value_types(type_name.clone()).len() != results.len() {
+                    return empty, error("%d..%d expected %d results", node.2, node.3, results.len())
+                }
+                slots = spread(&mut ctx, slot, type_name, results.len())
+            } else if node.4.len() > 1 && results.len() == 1 {
+                # A single tuple result listed element by element: build the tuple.
+                parts := components(results[0].clone())
+                operands: list<int>
+                for value, position in node.4.clone() {
+                    expected := if parts.len() == node.4.len() { parts[position.clone()].clone() } else { "" }
+                    slot, type_name, problem := expression(&mut ctx, src, strings, value, expected)
+                    if problem != noerr { return empty, problem }
+                    operands.push(slot)
+                }
+                tuple := new_slot(&mut ctx, results[0].clone())
+                emit(&mut ctx, "record", tuple.clone(), tag_tuple, 0, "", operands)
+                slots.push(tuple)
+            } else {
+                for value, position in node.4.clone() {
+                    expected := if position < results.len() { results[position.clone()].clone() } else { "" }
+                    place := src.nodes[value.clone()].clone()
+                    raw_slot, raw_type, problem := expression(&mut ctx, src, strings, value,
+                            expected.clone())
+                    if problem != noerr { return empty, problem }
+                    slot, type_name := pack_multi(&mut ctx, raw_slot, raw_type)
+                    if expected == "err" && scalar_type(type_name.clone()) {
+                        return empty,
+                                error("E006 %d..%d return is missing an err value ⇒ supply the declared return values ending in noerr or error",
+                                place.2, place.3)
+                    }
+                    slots.push(slot)
+                }
+            }
+            emit(&mut ctx, "return", 0, 0, 0, "", slots)
+        } else {
+            return empty, error("%d..%d %s statements are not supported yet", node.2, node.3, kind)
+        }
+    }
+    emit(&mut ctx, "return", 0, 0, 0, "", [])
+    for item in ctx.synth { synth.push(item) }
+    return (ctx.prefix.clone(), params.len(), results.len(), ctx.types.len(), ctx.code.clone(),
+            ctx.types.clone()), noerr
+}
+
+func synth_wrapper(item: SynthFn) Function {
+    label, kind, params, results, node_id, detail := item
+    types: list<str>
+    for p in params.clone() { types.push(p) }
+    code: list<Instr>
+    operands: list<int>
+    for i := 0; i < params.len(); i = i + 1 { operands.push(i.clone()) }
+    out := types.len()
+    if kind == "some" {
+        types.push(results[0].clone())
+        code.push(("record", out.clone(), tag_opt, 0, "", operands))
+    } else {
+        pieces     := detail.split(" ")
+        descriptor := pieces[0].clone()
+        variant    := number(pieces[1].clone())
+        types.push(results[0].clone())
+        code.push(("record", out.clone(), tag_choice, variant, descriptor, operands))
+    }
+    code.push(("return", 0, 0, 0, "", [out]))
+    return (label, params.len(), 1, types.len(), code, types)
+}
+
+# for a in xs, for a, i in xs and for k, v in m. The loop holds its own
+# reference to the collection, as the seed's range takes the value.
+func range_loop(
+    ctx:     &mut Lowering,
+    src:     &Source,
+    strings: &mut list<str>,
+    tasks:   &mut list<StmtTask>,
+    node:    Node
+) err {
+    names    := node.4.slice(0, node.4.len() - 2)
+    iterable := node.4[node.4.len() - 2].clone()
+    block    := node.4[node.4.len() - 1].clone()
+    ctx.marks.push(ctx.names.len())
+    value, value_type, problem := expression(ctx, src, strings, iterable, "")
+    if problem != noerr { return problem }
+    collection := new_slot(ctx, value_type.clone())
+    emit(ctx, "copy", collection.clone(), value, 0, "", [])
+    ctx.pinned[collection.clone()] = true
+    if value_type.starts_with("channel<") {
+        elem  := inner_type(value_type, "channel<")
+        start := ctx.types.len()
+        top   := new_label(ctx)
+        body  := new_label(ctx)
+        after := new_label(ctx)
+        emit(ctx, "label", 0, 0, 0, top.clone(), [])
+        got  := new_slot(ctx, "bool")
+        item := new_slot(ctx, elem)
+        emit(ctx, "rt", 0, got.clone(), 2, src.runtime.clone() + "channel_iter_next", [collection])
+        emit(ctx, "branch", got, 0, 0, body.clone() + " " + after.clone(), [])
+        emit(ctx, "label", 0, 0, 0, body, [])
+        declare(ctx, src.nodes[names[0].clone()].1.clone(), item)
+        if names.len() > 1 {
+            unit_slot := new_slot(ctx, "unit")
+            emit(ctx, "const", unit_slot.clone(), tag_unit, 0, "", [])
+            declare(ctx, src.nodes[names[1].clone()].1.clone(), unit_slot)
+        }
+        tasks.push(("scope-end", 0, ""))
+        tasks.push(("clear", start, ""))
+        tasks.push(("label", 0, after.clone()))
+        tasks.push(("loop-pop", 0, ""))
+        tasks.push(("jump", 0, top.clone()))
+        tasks.push(("stmt", block, ""))
+        tasks.push(("loop-push", 0, after + " " + top))
+        return noerr
+    }
+    if value_type.starts_with("map<") {
+        pos := new_slot(ctx, "int")
+        emit(ctx, "const", pos.clone(), tag_int, 0, "", [])
+        ctx.pinned[pos.clone()] = true
+        start := ctx.types.len()
+        top   := new_label(ctx)
+        body  := new_label(ctx)
+        step  := new_label(ctx)
+        after := new_label(ctx)
+        emit(ctx, "label", 0, 0, 0, top.clone(), [])
+        next_pos := runtime_call(ctx, src, "map_next_pos", "int", [collection.clone(), pos.clone()])
+        emit(ctx, "copy", pos.clone(), next_pos.clone(), 0, "", [])
+        zero := int_const(ctx, 0)
+        test := new_slot(ctx, "bool")
+        emit(ctx, "binary", test.clone(), pos.clone(), zero, ">=", [])
+        emit(ctx, "branch", test, 0, 0, body.clone() + " " + after.clone(), [])
+        emit(ctx, "label", 0, 0, 0, body, [])
+        key_type, item_type := map_types(value_type)
+        key     := new_slot(ctx, key_type)
+        ignored := new_slot(ctx, item_type)
+        emit(ctx, "rt", 0, key.clone(), 2, src.runtime.clone() + "entry", [collection,
+                pos.clone()])
+        declare(ctx, src.nodes[names[0].clone()].1.clone(), key.clone())
+        if names.len() > 1 { declare(ctx, src.nodes[names[1].clone()].1.clone(), key + 1) }
+        tasks.push(("scope-end", 0, ""))
+        tasks.push(("clear", start, ""))
+        tasks.push(("label", 0, after.clone()))
+        tasks.push(("loop-pop", 0, ""))
+        tasks.push(("jump", 0, top))
+        tasks.push(("increment", pos, ""))
+        tasks.push(("label", 0, step.clone()))
+        tasks.push(("stmt", block, ""))
+        tasks.push(("loop-push", 0, after + " " + step))
+        return noerr
+    }
+    counter := new_slot(ctx, "int")
+    emit(ctx, "const", counter.clone(), tag_int, 0, "", [])
+    ctx.pinned[counter.clone()] = true
+    length := new_slot(ctx, "int")
+    emit(ctx, "rt", 0, length.clone(), 1, src.runtime.clone() + "len", [collection.clone()])
+    ctx.pinned[length.clone()] = true
+    start := ctx.types.len()
+    top   := new_label(ctx)
+    body  := new_label(ctx)
+    step  := new_label(ctx)
+    after := new_label(ctx)
+    emit(ctx, "label", 0, 0, 0, top.clone(), [])
+    test := new_slot(ctx, "bool")
+    emit(ctx, "binary", test.clone(), counter.clone(), length, "<", [])
+    emit(ctx, "branch", test, 0, 0, body.clone() + " " + after.clone(), [])
+    emit(ctx, "label", 0, 0, 0, body, [])
+    item := new_slot(ctx, element_type(value_type))
+    emit(ctx, "rt", 0, item.clone(), 1, src.runtime.clone() + "index", [collection,
+            counter.clone()])
+    declare(ctx, src.nodes[names[0].clone()].1.clone(), item)
+    if names.len() > 1 {
+        position := new_slot(ctx, "int")
+        emit(ctx, "copy", position.clone(), counter.clone(), 0, "", [])
+        declare(ctx, src.nodes[names[1].clone()].1.clone(), position)
+    }
+    tasks.push(("scope-end", 0, ""))
+    tasks.push(("clear", start, ""))
+    tasks.push(("label", 0, after.clone()))
+    tasks.push(("loop-pop", 0, ""))
+    tasks.push(("jump", 0, top))
+    tasks.push(("increment", counter, ""))
+    tasks.push(("label", 0, step.clone()))
+    tasks.push(("stmt", block, ""))
+    tasks.push(("loop-push", 0, after + " " + step))
+    return noerr
+}
+
+# Lower every function declared in a module. `infos` must already hold this
+# module's entry and those of its dependencies. `runtime` is the label prefix
+# of the runtime module's functions.
+# Scalar types that can never stand in for an err result.
+func scalar_type(name: str) bool {
+    return name == "int" || name == "str" || name == "bool" || name == "byte" || name == "float"
+}
+
+# A checker diagnostic (Ennn ...) is reported alone, with its file.
+func diagnostic(text: str) bool {
+    if text.len() < 5 || text.slice(0, 1) != "E" || text.slice(4, 5) != " " { return false }
+    for index := 1; index < 4; index = index + 1 {
+        digit := text.slice(index.clone(), index + 1)
+        if digit < "0" || digit > "9" { return false }
+    }
+    return true
+}
+
+func module_functions(
+    module:      &Module,
+    infos:       &list<map<str, FunctionInfo>>,
+    index:       int,
+    strings:     &mut list<str>,
+    runtime:     str,
+    is_runtime:  bool,
+    std_modules: &map<str, int>
+) (list<Function>, err) {
+    empty_structs: map<str, list<Field>>
+    empty_choices: map<str, list<Variant>>
+    empty_map: map<str, str>
+    empty_prefixes: list<str>
+    empty_locals: list<map<str, int>>
+    return module_functions_with_imports(module, infos, index, strings, runtime, is_runtime,
+            std_modules, &empty_structs, &empty_choices, &empty_map, &empty_prefixes, &empty_locals)
+}
+
+func module_functions_with_imports(
+    module:          &Module,
+    infos:           &list<map<str, FunctionInfo>>,
+    index:           int,
+    strings:         &mut list<str>,
+    runtime:         str,
+    is_runtime:      bool,
+    std_modules:     &map<str, int>,
+    ext_structs:     &map<str, list<Field>>,
+    ext_choices:     &map<str, list<Variant>>,
+    type_map:        &map<str, str>,
+    module_prefixes: &list<str>,
+    module_locals:   &list<map<str, int>>
+) (list<Function>, err) {
+    src := source_with_imports(module, infos, index, runtime, is_runtime, std_modules,
+            ext_structs, ext_choices, type_map, module_prefixes, module_locals)
+    functions: list<Function>
+    synth: list<SynthFn>
+    emitted: list<str>
+    problems := ""
+    count    := 0
+    for root in module.2.clone() {
+        if src.nodes[root.clone()].0.clone() != "function" { continue }
+        function, problem := function(&src, root.clone(), strings, &mut synth)
+        if problem != noerr {
+            if diagnostic(problem.to_str()) { return [], error("%s: %s", module.0.clone(), problem) }
+            count = count + 1
+            if count <= 20 { problems = problems + "; " + src.nodes[root].1.clone() + ": " + problem.to_str() }
+            continue
+        }
+        functions.push(function)
+    }
+    for cursor := 0; cursor < synth.len(); cursor = cursor + 1 {
+        item := synth[cursor.clone()].clone()
+        if emitted.contains(item.0.clone()) { continue }
+        emitted.push(item.0.clone())
+        if item.1 == "anon" {
+            function, problem := lower_body(&src, item.4.clone(), item.0.clone(), item.2.clone(),
+                    item.3.clone(), strings, &mut synth)
+            if problem != noerr {
+                if diagnostic(problem.to_str()) { return [], error("%s: %s", module.0.clone(), problem) }
+                count = count + 1
+                if count <= 20 { problems = problems + "; " + item.0 + ": " + problem.to_str() }
+                continue
+            }
+            functions.push(function)
+        } else {
+            functions.push(synth_wrapper(item))
+        }
+    }
+    if count > 0 { return [], error("%s: %d functions failed%s", module.0.clone(), count, problems) }
+    return functions, noerr
+}

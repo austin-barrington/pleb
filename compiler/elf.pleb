@@ -1,0 +1,30 @@
+import binary
+
+# ELF64 little-endian headers. The executable maps its image as one RX segment.
+func header(machine: int, code_len: int) (list<byte>, err) {
+    entry_offset := 64 + 2 * 56
+    base         := 0x400000
+    size         := entry_offset + code_len
+    fields: list<(int, int)> = [
+            (2, 2), (machine, 2), (1, 4), (base + entry_offset, 8),
+            (64, 8), (0, 8), (0, 4), (64, 2), (56, 2), (2, 2),
+            (0, 2), (0, 2), (0, 2),
+            # PT_LOAD, read and execute
+            (1, 4), (5, 4), (0, 8), (base.clone(), 8), (base, 8),
+            (size.clone(), 8), (size, 8), (4096, 8),
+            # PT_GNU_STACK, read and write
+            (0x6474e551, 4), (6, 4), (0, 8), (0, 8), (0, 8),
+            (0, 8), (0, 8), (16, 8),
+    ]
+    headers, problem := binary::little_endian(fields)
+    if problem != noerr { return [], problem }
+    ident: list<byte> = [0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00]
+    return ident + headers, noerr
+}
+
+func image(machine: int, code: list<byte>) (list<byte>, err) {
+    hdr, problem := header(machine, code.len())
+    if problem != noerr { return [], problem }
+    return hdr + code, noerr
+}

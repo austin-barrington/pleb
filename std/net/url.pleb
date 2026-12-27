@@ -1,0 +1,242 @@
+# RFC 3986 URL parsing, percent-encoding, query string codecs, and serialization.
+
+import std/bytes
+import std/encoding/hex
+import std/math/bits
+import std/sort
+import std/str
+import std/strconv
+
+# Parsed URL components.
+struct Url {
+    scheme:   str,
+    host:     str,
+    port:     int,
+    path:     str,
+    query:    str,
+    fragment: str,
+}
+
+# Pure helper: returns true when ASCII byte b is an RFC 3986 unreserved character.
+func is_unreserved(b: int) bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126
+}
+
+# Pure helper: returns default port for well-known schemes (80 for http, 443 for https, 0 otherwise).
+func default_port(scheme: str) int {
+    if scheme == "http" { return 80 }
+    if scheme == "https" { return 443 }
+    return 0
+}
+
+# Pure helper: percent-encoded output length of a single byte (1 if unreserved, 3 if escaped).
+func encoded_byte_width(b: int) int {
+    if is_unreserved(b) { return 1 }
+    return 3
+}
+
+# Percent-encodes text according to RFC 3986 (leaving unreserved characters untouched).
+func escape(text: str) str {
+    bs := text.bytes()
+    out: list<byte>
+    for i := 0; i < bs.len(); i = i + 1 {
+        v := bits::byte_to_int(bs[i.clone()].clone())
+        if is_unreserved(v.clone()) {
+            out.push(bs[i.clone()].clone())
+        } else {
+            out.push(0x25)
+            one := [bs[i.clone()].clone()]
+            h   := hex::encode(&one).to_upper()
+            for hb in h.bytes() { out.push(hb) }
+        }
+    }
+    s, serr := bytes::to_str(out)
+    if serr != noerr { return text }
+    return s
+}
+
+# Decodes a percent-encoded string (also converting '+' to space when query_mode is true).
+func unescape_mode(text: str, query_mode: bool) (str, err) {
+    bs := text.bytes()
+    n  := bs.len()
+    out: list<byte>
+    i := 0
+    for i < n {
+        v := bits::byte_to_int(bs[i.clone()].clone())
+        if query_mode && v == 43 {
+            out.push(0x20)
+            i = i + 1
+        } else if v == 37 {
+            if i + 2 >= n { return "", error("url: truncated percent escape") }
+            hi := hex::hex_to_nibble(bits::byte_to_int(bs[i.clone() + 1].clone()))
+            lo := hex::hex_to_nibble(bits::byte_to_int(bs[i.clone() + 2].clone()))
+            if hi < 0 || lo < 0 { return "", error("url: invalid hex digit in percent escape") }
+            out.push(bits::low_byte(hi * 16 + lo))
+            i = i + 3
+        } else {
+            out.push(bs[i.clone()].clone())
+            i = i + 1
+        }
+    }
+    return bytes::to_str(out)
+}
+
+# Decodes an RFC 3986 percent-encoded string.
+func unescape(text: str) (str, err) {
+    return unescape_mode(text, false)
+}
+
+# Parses an HTTP/HTTPS or relative URL into a Url struct.
+func parse(raw: str) (Url, err) {
+    empty := Url{scheme: "", host: "", port: 0, path: "", query: "", fragment: ""}
+    if raw == "" { return empty, error("url: empty URL") }
+    rest     := raw
+    fragment := ""
+    fidx     := str::index_of(rest.clone(), "#")
+    if fidx >= 0 {
+        fragment = rest.slice(fidx.clone() + 1, rest.len())
+        rest = rest.slice(0, fidx)
+    }
+    query := ""
+    qidx  := str::index_of(rest.clone(), "?")
+    if qidx >= 0 {
+        query = rest.slice(qidx.clone() + 1, rest.len())
+        rest = rest.slice(0, qidx)
+    }
+    scheme := ""
+    host   := ""
+    port   := 0
+    path   := rest.clone()
+    sidx   := str::index_of(rest.clone(), "://")
+    if sidx >= 0 {
+        scheme = rest.slice(0, sidx.clone()).to_lower()
+        after := rest.slice(sidx + 3, rest.len())
+        slash := str::index_of(after.clone(), "/")
+        auth  := if slash >= 0 { after.slice(0, slash.clone()) } else { after.clone() }
+        path = if slash >= 0 { after.slice(slash, after.len()) } else { "/" }
+        colon := str::last_index_of(auth.clone(), ":")
+        if colon >= 0 {
+            host = auth.slice(0, colon.clone())
+            p, perr := strconv::atoi(auth.slice(colon + 1, auth.len()))
+            if perr != noerr || p <= 0 || p > 65535 { return empty, error("url: invalid port") }
+            port = p
+        } else {
+            host = auth
+            port = default_port(scheme.clone())
+        }
+    }
+    return Url{
+            scheme: scheme,
+            host: host,
+            port: port,
+            path: path,
+            query: query,
+            fragment: fragment,
+    }, noerr
+}
+
+# Serializes a Url struct back into canonical URL string form.
+func format(u: &Url) str {
+    out := ""
+    if u.scheme != "" {
+        out = u.scheme.clone() + "://" + u.host.clone()
+        dp := default_port(u.scheme.clone())
+        if u.port > 0 && u.port != dp {
+            out = out + ":" + u.port.to_str()
+        }
+    }
+    out = out + u.path.clone()
+    if u.query != "" { out = out + "?" + u.query.clone() }
+    if u.fragment != "" { out = out + "#" + u.fragment.clone() }
+    return out
+}
+
+# Parses an application/x-www-form-urlencoded query string into a key->value map.
+func parse_query(query: str) (map<str, str>, err) {
+    out: map<str, str>
+    if query == "" { return out, noerr }
+    for pair in query.split("&") {
+        if pair == "" { continue }
+        eq := str::index_of(pair.clone(), "=")
+        if eq < 0 {
+            k, kerr := unescape_mode(pair, true)
+            if kerr != noerr { return map<str, str>{}, kerr }
+            out.put(k, "")
+        } else {
+            k, kerr := unescape_mode(pair.slice(0, eq.clone()), true)
+            if kerr != noerr { return map<str, str>{}, kerr }
+            v, verr := unescape_mode(pair.slice(eq + 1, pair.len()), true)
+            if verr != noerr { return map<str, str>{}, verr }
+            out.put(k, v)
+        }
+    }
+    return out, noerr
+}
+
+# Deterministically encodes a query parameter map in sorted key order.
+func encode_query(params: &map<str, str>) str {
+    keys := sort::strs(params.keys())
+    parts: list<str>
+    for k in keys {
+        vopt := params.get(k.clone())
+        if vopt.is_some {
+            parts.push(escape(k) + "=" + escape(vopt.value))
+        }
+    }
+    return str::join("&", parts)
+}
+
+law default_ports_standard {
+    default_port("http") == 80 && default_port("https") == 443 && default_port("ftp") == 0
+}
+proof {
+    done
+}
+
+law unreserved_alpha_digits {
+    is_unreserved(65) && is_unreserved(90) && is_unreserved(97) && is_unreserved(122) &&
+            is_unreserved(48) && is_unreserved(57)
+}
+proof {
+    done
+}
+
+law unreserved_symbols_and_reserved {
+    is_unreserved(45) && is_unreserved(46) && is_unreserved(95) && is_unreserved(126) &&
+            !is_unreserved(32) && !is_unreserved(37) && !is_unreserved(47) && !is_unreserved(63)
+}
+proof {
+    done
+}
+
+law encoded_byte_width_bounds {
+    for b: int: encoded_byte_width(b) == 1 || encoded_byte_width(b) == 3
+}
+proof {
+    case is_unreserved(b) {
+        done
+    }
+    case !is_unreserved(b) {
+        done
+    }
+}
+
+law encoded_byte_width_samples {
+    encoded_byte_width(65) == 1 && encoded_byte_width(32) == 3 && encoded_byte_width(37) == 3
+}
+proof {
+    done
+}
+
+law encoded_byte_width_ge_one {
+    for b: int: encoded_byte_width(b) >= 1 && encoded_byte_width(b) <= 3
+}
+proof {
+    case is_unreserved(b) {
+        done
+    }
+    case !is_unreserved(b) {
+        done
+    }
+}

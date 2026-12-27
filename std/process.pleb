@@ -1,0 +1,8 @@
+import host/process
+
+func args() (list<str>, err) { return process::args() }
+func paths(name: str) (list<str>, err) { return process::paths(name) }
+func current_dir() (str, err) { return process::current_dir() }
+func run(path: str, args: list<str>) (int, err) { return process::run(path, args) }
+func output(path: str, args: list<str>) (int, str, str, err) { return process::output(path, args) }
+func exit(status: int) err { return process::exit(status) }

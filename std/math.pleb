@@ -1,0 +1,549 @@
+import std/math/bits
+
+# IEEE-754 double-precision math functions and integer arithmetic utilities.
+
+import host/math
+
+# Mathematical constants.
+func pi() float { return 3.141592653589793 }
+func tau() float { return 6.283185307179586 }
+func half_pi() float { return 1.5707963267948966 }
+func e() float { return 2.718281828459045 }
+func ln2() float { return 0.6931471805599453 }
+func sqrt2() float { return 1.4142135623730951 }
+
+# IEEE-754 special values.
+func inf() float { return math::bits_to_float(9218868437227405312) }
+func neg_inf() float { return 0.0 - inf() }
+func nan() float { return math::bits_to_float(9221120237041090561) }
+
+# Reinterprets a float as its unsigned 64-bit IEEE-754 bit pattern.
+func float_to_bits(x: float) int { return math::float_to_bits(x) }
+
+# Reinterprets a 64-bit integer bit pattern as an IEEE-754 float.
+func bits_to_float(b: int) float { return math::bits_to_float(b) }
+
+# Converts an integer to the nearest IEEE-754 float.
+func from_int(n: int) float { return math::int_to_float(n) }
+
+# Truncates a finite float toward zero to an integer, returning an error for NaN or +/-Inf.
+func trunc_int(x: float) (int, err) { return math::float_to_int(x) }
+
+# Returns true when x is IEEE-754 NaN.
+func is_nan(x: float) bool { return x != x }
+
+# Returns true when x is +Inf or -Inf.
+func is_inf(x: float) bool {
+    return x == inf() || x == neg_inf()
+}
+
+# Returns true when x is neither NaN nor infinite.
+func is_finite(x: float) bool {
+    return !is_nan(x.clone()) && !is_inf(x)
+}
+
+# Returns true when the IEEE-754 sign bit of x is set (including -0.0).
+func signbit(x: float) bool {
+    return float_to_bits(x) >= 9223372036854775808
+}
+
+# Returns a float with the magnitude of x and the sign of y.
+func copysign(x: float, y: float) float {
+    xb  := float_to_bits(x)
+    yb  := float_to_bits(y)
+    mag := if xb >= 9223372036854775808 { xb - 9223372036854775808 } else { xb }
+    if yb >= 9223372036854775808 { return bits_to_float(mag + 9223372036854775808) }
+    return bits_to_float(mag)
+}
+
+# Pure integer math helpers (law-verified).
+func abs_int(n: int) int {
+    if n < 0 { return 0 - n }
+    return n
+}
+
+func min_int(a: int, b: int) int {
+    if a <= b { return a }
+    return b
+}
+
+func max_int(a: int, b: int) int {
+    if a >= b { return a }
+    return b
+}
+
+func clamp_int(x: int, lo: int, hi: int) int {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+func sign_int(n: int) int {
+    if n < 0 { return -1 }
+    if n > 0 { return 1 }
+    return 0
+}
+
+# Absolute value of a float (clears sign bit).
+func abs(x: float) float {
+    return copysign(x, 1.0)
+}
+
+# Minimum of two floats (propagating NaN).
+func min(a: float, b: float) float {
+    if is_nan(a.clone()) { return a }
+    if is_nan(b.clone()) { return b }
+    if a < b { return a }
+    return b
+}
+
+# Maximum of two floats (propagating NaN).
+func max(a: float, b: float) float {
+    if is_nan(a.clone()) { return a }
+    if is_nan(b.clone()) { return b }
+    if a > b { return a }
+    return b
+}
+
+# Clamps x into [lo, hi].
+func clamp(x: float, lo: float, hi: float) float {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+# Truncates x toward zero.
+func trunc(x: float) float {
+    if !is_finite(x.clone()) { return x }
+    if abs(x.clone()) >= 4503599627370496.0 { return x }
+    iv, problem := trunc_int(x.clone())
+    if problem != noerr { return x }
+    return copysign(from_int(iv), x)
+}
+
+# Largest integer <= x as float.
+func floor(x: float) float {
+    if !is_finite(x.clone()) { return x }
+    t := trunc(x.clone())
+    if x < t { return t - 1.0 }
+    return t
+}
+
+# Smallest integer >= x as float.
+func ceil(x: float) float {
+    if !is_finite(x.clone()) { return x }
+    t := trunc(x.clone())
+    if x > t { return t + 1.0 }
+    return t
+}
+
+# Rounds x to nearest integer, ties away from zero.
+func round(x: float) float {
+    if !is_finite(x.clone()) { return x }
+    if x >= 0.0 { return floor(x + 0.5) }
+    return ceil(x - 0.5)
+}
+
+# Floating-point remainder of x / y.
+func fmod(x: float, y: float) float {
+    if !is_finite(x.clone()) || is_nan(y.clone()) || y == 0.0 { return nan() }
+    return x % y
+}
+
+# Double-precision square root using Newton-Raphson iterations from exact exponent seed.
+func sqrt(x: float) float {
+    if is_nan(x.clone()) { return x }
+    if x < 0.0 { return nan() }
+    if x == 0.0 || is_inf(x.clone()) { return x }
+    # Seed initial guess by halving IEEE-754 exponent.
+    xb   := float_to_bits(x.clone())
+    exp  := (xb / 4503599627370496) - 1023
+    half := if exp >= 0 { exp / 2 } else { (exp - 1) / 2 }
+    g    := bits_to_float((half + 1023) * 4503599627370496)
+    if g <= 0.0 { g = 1.0 }
+    for i := 0; i < 8; i = i + 1 {
+        g = 0.5 * (g.clone() + x.clone() / g)
+    }
+    return g
+}
+
+# Cube root of x via Newton-Raphson.
+func cbrt(x: float) float {
+    if !is_finite(x.clone()) || x == 0.0 { return x }
+    neg := x < 0.0
+    ax  := abs(x)
+    g   := 1.0
+    if ax > 1.0 { g = ax.clone() / 3.0 } else { g = ax.clone() }
+    for i := 0; i < 40; i = i + 1 {
+        g = (2.0 * g.clone() + ax.clone() / (g.clone() * g)) / 3.0
+    }
+    if neg { return 0.0 - g }
+    return g
+}
+
+# Overflow-safe Euclidean distance sqrt(x^2 + y^2).
+func hypot(x: float, y: float) float {
+    ax := abs(x)
+    ay := abs(y)
+    if ax == 0.0 { return ay }
+    if ay == 0.0 { return ax }
+    if ax > ay {
+        r := ay / ax.clone()
+        return ax * sqrt(1.0 + r.clone() * r)
+    }
+    r := ax / ay.clone()
+    return ay * sqrt(1.0 + r.clone() * r)
+}
+
+# Exponential function e^x using range reduction x = k*ln(2) + r, |r| <= ln(2)/2.
+func exp(x: float) float {
+    if is_nan(x.clone()) { return x }
+    if x > 709.782712893384 { return inf() }
+    if x < -745.1332191019412 { return 0.0 }
+    kf := round(x.clone() / ln2())
+    k, ke := trunc_int(kf.clone())
+    if ke != noerr { return nan() }
+    r    := x - kf * ln2()
+    term := 1.0
+    sum  := 1.0
+    for i := 1; i <= 18; i = i + 1 {
+        term = term * r.clone() / from_int(i.clone())
+        sum = sum + term.clone()
+    }
+    # Scale sum by 2^k via exact IEEE-754 exponent multiply (split when |k| > 1000).
+    if k >= -1022 && k <= 1023 {
+        scale := bits_to_float((k + 1023) * 4503599627370496)
+        return sum * scale
+    }
+    half_k := k.clone() / 2
+    rem_k  := k - half_k.clone()
+    s1     := bits_to_float((half_k + 1023) * 4503599627370496)
+    s2     := bits_to_float((rem_k + 1023) * 4503599627370496)
+    return sum * s1 * s2
+}
+
+# Natural logarithm ln(x) using mantissa extraction + atanh series.
+func ln(x: float) float {
+    if is_nan(x.clone()) || x < 0.0 { return nan() }
+    if x == 0.0 { return neg_inf() }
+    if is_inf(x.clone()) { return inf() }
+    # Normalize subnormals by multiplying by 2^52.
+    adj := 0
+    v   := x
+    if v < 2.2250738585072014e-308 {
+        v = v * 4503599627370496.0
+        adj = -52
+    }
+    vb   := float_to_bits(v)
+    exp  := (vb.clone() / 4503599627370496) - 1023 + adj
+    frac := vb % 4503599627370496
+    m    := bits_to_float(1023 * 4503599627370496 + frac)
+    if m > sqrt2() {
+        m = m * 0.5
+        exp = exp + 1
+    }
+    y    := (m.clone() - 1.0) / (m + 1.0)
+    y2   := y.clone() * y.clone()
+    term := y
+    sum  := 0.0
+    for i := 1; i <= 25; i = i + 2 {
+        sum = sum + term.clone() / from_int(i.clone())
+        term = term * y2.clone()
+    }
+    return 2.0 * sum + from_int(exp) * ln2()
+}
+
+# Base-2 logarithm.
+func log2(x: float) float {
+    return ln(x) / ln2()
+}
+
+# Base-10 logarithm.
+func log10(x: float) float {
+    return ln(x) / 2.302585092994046
+}
+
+# Power function base^exponent.
+func pow(base: float, exponent: float) float {
+    if exponent == 0.0 { return 1.0 }
+    if base == 1.0 { return 1.0 }
+    if is_nan(base.clone()) || is_nan(exponent.clone()) { return nan() }
+    if base == 0.0 {
+        if exponent > 0.0 { return 0.0 }
+        return inf()
+    }
+    if base < 0.0 {
+        ti := trunc(exponent.clone())
+        if ti != exponent { return nan() }
+        iv, ie := trunc_int(ti)
+        if ie != noerr { return nan() }
+        mag := exp(exponent * ln(0.0 - base))
+        if iv % 2 != 0 { return 0.0 - mag }
+        return mag
+    }
+    return exp(exponent * ln(base))
+}
+
+func trig_reduce(x: float) (float, int) {
+    qf := round(x.clone() / half_pi())
+    q, qe := trunc_int(qf.clone())
+    if qe != noerr { return 0.0, 0 }
+    r    := x - qf * half_pi()
+    quad := q % 4
+    if quad < 0 { quad = quad + 4 }
+    return r, quad
+}
+
+func sin_poly(r: float) float {
+    r2   := r.clone() * r.clone()
+    term := r.clone()
+    sum  := r
+    for k := 1; k <= 9; k = k + 1 {
+        d1 := from_int(2 * k.clone())
+        d2 := from_int(2 * k.clone() + 1)
+        term = (0.0 - term) * r2.clone() / (d1 * d2)
+        sum = sum + term.clone()
+    }
+    return sum
+}
+
+func cos_poly(r: float) float {
+    r2   := r.clone() * r.clone()
+    term := 1.0
+    sum  := 1.0
+    for k := 1; k <= 9; k = k + 1 {
+        d1 := from_int(2 * k.clone() - 1)
+        d2 := from_int(2 * k.clone())
+        term = (0.0 - term) * r2.clone() / (d1 * d2)
+        sum = sum + term.clone()
+    }
+    return sum
+}
+
+# Sine of x (radians).
+func sin(x: float) float {
+    if !is_finite(x.clone()) { return nan() }
+    r, quad := trig_reduce(x)
+    if quad == 0 { return sin_poly(r) }
+    if quad == 1 { return cos_poly(r) }
+    if quad == 2 { return 0.0 - sin_poly(r) }
+    return 0.0 - cos_poly(r)
+}
+
+# Cosine of x (radians).
+func cos(x: float) float {
+    if !is_finite(x.clone()) { return nan() }
+    r, quad := trig_reduce(x)
+    if quad == 0 { return cos_poly(r) }
+    if quad == 1 { return 0.0 - sin_poly(r) }
+    if quad == 2 { return 0.0 - cos_poly(r) }
+    return sin_poly(r)
+}
+
+# Tangent of x (radians).
+func tan(x: float) float {
+    if !is_finite(x.clone()) { return nan() }
+    return sin(x.clone()) / cos(x)
+}
+
+# Arctangent in (-pi/2, pi/2) using double argument reduction + Taylor series.
+func atan(x: float) float {
+    if is_nan(x.clone()) { return x }
+    if x == inf() { return half_pi() }
+    if x == neg_inf() { return 0.0 - half_pi() }
+    neg := x < 0.0
+    ax  := abs(x)
+    inv := ax > 1.0
+    v   := if inv { 1.0 / ax } else { ax }
+    # Apply halving identity twice so |t| <= tan(pi/16) ~ 0.1989 for rapid convergence.
+    v = v.clone() / (1.0 + sqrt(1.0 + v.clone() * v))
+    v = v.clone() / (1.0 + sqrt(1.0 + v.clone() * v))
+    v2   := v.clone() * v.clone()
+    term := v
+    sum  := 0.0
+    for i := 1; i <= 21; i = i + 2 {
+        if ((i.clone() - 1) / 2) % 2 == 0 {
+            sum = sum + term.clone() / from_int(i.clone())
+        } else {
+            sum = sum - term.clone() / from_int(i.clone())
+        }
+        term = term * v2.clone()
+    }
+    res := 4.0 * sum
+    if inv { res = half_pi() - res }
+    if neg { return 0.0 - res }
+    return res
+}
+
+# Two-argument arctangent returning angle in [-pi, pi].
+func atan2(y: float, x: float) float {
+    if is_nan(y.clone()) || is_nan(x.clone()) { return nan() }
+    if x > 0.0 { return atan(y / x) }
+    if x < 0.0 {
+        if y >= 0.0 { return atan(y / x) + pi() }
+        return atan(y / x) - pi()
+    }
+    if y > 0.0 { return half_pi() }
+    if y < 0.0 { return 0.0 - half_pi() }
+    return 0.0
+}
+
+# Arcsine in [-pi/2, pi/2].
+func asin(x: float) float {
+    if is_nan(x.clone()) || x < -1.0 || x > 1.0 { return nan() }
+    if x == 1.0 { return half_pi() }
+    if x == -1.0 { return 0.0 - half_pi() }
+    return atan(x.clone() / sqrt(1.0 - x.clone() * x))
+}
+
+# Arccosine in [0, pi].
+func acos(x: float) float {
+    if is_nan(x.clone()) || x < -1.0 || x > 1.0 { return nan() }
+    return half_pi() - asin(x)
+}
+
+law abs_int_cases {
+    for n: int: if n < 0 { abs_int(n) == 0 - n } else { abs_int(n) == n }
+}
+proof {
+    case n < 0 {
+        done
+    }
+    case n >= 0 {
+        done
+    }
+}
+
+law abs_int_samples {
+    abs_int(0) == 0 && abs_int(42) == 42 && abs_int(-42) == 42 &&
+            abs_int(abs_int(-7)) == 7 && abs_int(-1) == abs_int(1)
+}
+proof {
+    done
+}
+
+law abs_int_zero {
+    abs_int(0) == 0
+}
+proof {
+    done
+}
+
+law min_int_comm {
+    for a: int, b: int: min_int(a, b) == min_int(b, a)
+}
+proof {
+    case a <= b {
+        case b <= a {
+            done
+        }
+        case b > a {
+            done
+        }
+    }
+    case a > b {
+        done
+    }
+}
+
+law max_int_comm {
+    for a: int, b: int: max_int(a, b) == max_int(b, a)
+}
+proof {
+    case a >= b {
+        case b >= a {
+            done
+        }
+        case b < a {
+            done
+        }
+    }
+    case a < b {
+        done
+    }
+}
+
+law min_plus_max_eq_sum {
+    for a: int, b: int: min_int(a, b) + max_int(a, b) == a + b
+}
+proof {
+    case a <= b {
+        done
+    }
+    case a > b {
+        done
+    }
+}
+
+law clamp_int_in_bounds {
+    for x: int, lo: int, hi: int: if lo <= hi {
+        clamp_int(x, lo, hi) >= lo && clamp_int(x, lo, hi) <= hi
+    } else { true }
+}
+proof {
+    case lo > hi {
+        done
+    }
+    case lo <= hi {
+        case x < lo {
+            done
+        }
+        case x >= lo {
+            case x > hi {
+                done
+            }
+            case x <= hi {
+                done
+            }
+        }
+    }
+}
+
+law clamp_int_idempotent {
+    for x: int, lo: int, hi: int: if lo <= hi {
+        clamp_int(clamp_int(x, lo, hi), lo, hi) == clamp_int(x, lo, hi)
+    } else { true }
+}
+proof {
+    case lo > hi {
+        done
+    }
+    case lo <= hi {
+        case x < lo {
+            done
+        }
+        case x >= lo {
+            case x > hi {
+                done
+            }
+            case x <= hi {
+                done
+            }
+        }
+    }
+}
+
+law sign_int_bounds {
+    for n: int: sign_int(n) >= -1 && sign_int(n) <= 1
+}
+proof {
+    case n < 0 {
+        done
+    }
+    case n >= 0 {
+        case n > 0 {
+            done
+        }
+        case n <= 0 {
+            done
+        }
+    }
+}
+
+law sign_times_abs_samples {
+    sign_int(0) * abs_int(0) == 0 && sign_int(17) * abs_int(17) == 17 &&
+            sign_int(-17) * abs_int(-17) == -17 && sign_int(-1) == -1 && sign_int(1) == 1
+}
+proof {
+    done
+}

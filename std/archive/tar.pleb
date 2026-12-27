@@ -1,0 +1,214 @@
+# POSIX USTAR tar archive reader and writer (512-byte blocks).
+
+import std/bytes
+import std/math/bits
+import std/strconv
+
+# A single file or directory entry inside a POSIX USTAR tar archive.
+struct Entry {
+    name:     str,
+    mode:     int,
+    size:     int,
+    mtime:    int,
+    typeflag: byte,
+    data:     list<byte>,
+}
+
+# Pure helper: rounds byte size up to the next 512-byte tar block boundary.
+func pad512(size: int) int {
+    if size <= 0 { return 0 }
+    rem := size.clone() % 512
+    if rem == 0 { return size }
+    return size + (512 - rem)
+}
+
+# Pure helper: computes total tar bytes needed for a single entry (header + padded payload).
+func entry_block_bytes(size: int) int {
+    return 512 + pad512(size)
+}
+
+# Pure helper: validates octal digit ASCII byte ('0'..'7').
+func is_octal_byte(b: int) bool {
+    return b >= 48 && b <= 55
+}
+
+func put_str_field(hdr: &mut list<byte>, offset: int, max_len: int, text: str) {
+    bs := text.bytes()
+    n  := if bs.len() < max_len { bs.len() } else { max_len }
+    for i := 0; i < n; i = i + 1 {
+        hdr[offset.clone() + i.clone()] = bs[i.clone()].clone()
+    }
+}
+
+func put_octal_field(hdr: &mut list<byte>, offset: int, width: int, value: int) err {
+    if value < 0 { return error("tar: negative octal header field") }
+    oct, problem := strconv::format_int(value, 8)
+    if problem != noerr { return problem }
+    digits := width.clone() - 1
+    if oct.len() > digits { return error("tar: octal field overflows header width") }
+    pad := digits - oct.len()
+    for i := 0; i < pad; i = i + 1 { hdr[offset.clone() + i.clone()] = 0x30 }
+    bs := oct.bytes()
+    for i := 0; i < bs.len(); i = i + 1 {
+        hdr[offset.clone() + pad.clone() + i.clone()] = bs[i.clone()].clone()
+    }
+    hdr[offset + width - 1] = 0x00
+    return noerr
+}
+
+func read_cstr_field(data: &list<byte>, offset: int, width: int) (str, err) {
+    end := 0
+    for end < width && data[offset.clone() + end.clone()] != 0x00 { end = end + 1 }
+    return bytes::to_str(bytes::slice(data, offset.clone(), offset + end))
+}
+
+func read_octal_field(data: &list<byte>, offset: int, width: int) (int, err) {
+    acc := 0
+    saw := false
+    for i := 0; i < width; i = i + 1 {
+        b := bits::byte_to_int(data[offset.clone() + i.clone()].clone())
+        if b == 0 || b == 32 {
+            if saw { break }
+            continue
+        }
+        if !is_octal_byte(b.clone()) { return 0, error("tar: invalid octal digit in header") }
+        acc = acc * 8 + (b - 48)
+        saw = true
+    }
+    return acc, noerr
+}
+
+func header_checksum(block: &list<byte>, offset: int) int {
+    sum := 0
+    for i := 0; i < 512; i = i + 1 {
+        if i >= 148 && i < 156 {
+            sum = sum + 32
+        } else {
+            sum = sum + bits::byte_to_int(block[offset.clone() + i.clone()].clone())
+        }
+    }
+    return sum
+}
+
+func is_zero_block(data: &list<byte>, offset: int) bool {
+    for i := 0; i < 512; i = i + 1 {
+        if data[offset.clone() + i.clone()] != 0x00 { return false }
+    }
+    return true
+}
+
+# Creates a POSIX USTAR tar archive from entries.
+func write(entries: &list<Entry>) (list<byte>, err) {
+    out: list<byte>
+    for idx := 0; idx < entries.len(); idx = idx + 1 {
+        ent := entries[idx.clone()].clone()
+        if ent.name.len() == 0 || ent.name.len() > 100 {
+            return [], error("tar: entry name must be 1..100 bytes")
+        }
+        hdr: list<byte>
+        for i := 0; i < 512; i = i + 1 { hdr.push(0x00) }
+        put_str_field(&mut hdr, 0, 100, ent.name)
+        e1 := put_octal_field(&mut hdr, 100, 8, ent.mode)
+        if e1 != noerr { return [], e1 }
+        e2 := put_octal_field(&mut hdr, 108, 8, 0)
+        if e2 != noerr { return [], e2 }
+        e3 := put_octal_field(&mut hdr, 116, 8, 0)
+        if e3 != noerr { return [], e3 }
+        e4 := put_octal_field(&mut hdr, 124, 12, ent.data.len())
+        if e4 != noerr { return [], e4 }
+        e5 := put_octal_field(&mut hdr, 136, 12, ent.mtime)
+        if e5 != noerr { return [], e5 }
+        for i := 148; i < 156; i = i + 1 { hdr[i.clone()] = 0x20 }
+        hdr[156] = ent.typeflag
+        put_str_field(&mut hdr, 257, 6, "ustar")
+        hdr[263] = 0x30
+        hdr[264] = 0x30
+        chk := header_checksum(&hdr, 0)
+        e6  := put_octal_field(&mut hdr, 148, 7, chk)
+        if e6 != noerr { return [], e6 }
+        hdr[155] = 0x20
+        for b in hdr { out.push(b) }
+        for b in ent.data.clone() { out.push(b) }
+        padded := pad512(ent.data.len())
+        for p := ent.data.len(); p < padded; p = p + 1 { out.push(0x00) }
+    }
+    # Two 512-byte zero blocks terminate a tar archive.
+    for i := 0; i < 1024; i = i + 1 { out.push(0x00) }
+    return out, noerr
+}
+
+# Parses a POSIX USTAR tar archive into its list of entries, verifying header checksums.
+func read(data: &list<byte>) (list<Entry>, err) {
+    n := data.len()
+    if n < 512 || n % 512 != 0 { return [], error("tar: archive size must be a multiple of 512") }
+    entries: list<Entry>
+    pos := 0
+    for pos + 512 <= n {
+        if is_zero_block(data, pos.clone()) { break }
+        want_chk, cerr := read_octal_field(data, pos.clone() + 148, 8)
+        if cerr != noerr { return [], cerr }
+        got_chk := header_checksum(data, pos.clone())
+        if want_chk != got_chk { return [], error("tar: header checksum mismatch") }
+        name, nerr := read_cstr_field(data, pos.clone(), 100)
+        if nerr != noerr { return [], nerr }
+        prefix, perr := read_cstr_field(data, pos.clone() + 345, 155)
+        if perr != noerr { return [], perr }
+        full_name := if prefix != "" { prefix + "/" + name } else { name }
+        mode, merr := read_octal_field(data, pos.clone() + 100, 8)
+        if merr != noerr { return [], merr }
+        size, serr := read_octal_field(data, pos.clone() + 124, 12)
+        if serr != noerr { return [], serr }
+        mtime, terr := read_octal_field(data, pos.clone() + 136, 12)
+        if terr != noerr { return [], terr }
+        tf      := data[pos.clone() + 156].clone()
+        payload := pos.clone() + 512
+        if payload + size > n { return [], error("tar: truncated entry payload") }
+        body := bytes::slice(data, payload.clone(), payload + size.clone())
+        if tf != 0x78 && tf != 0x67 {
+            entries.push(Entry{
+                    name: full_name,
+                    mode: mode,
+                    size: size.clone(),
+                    mtime: mtime,
+                    typeflag: tf,
+                    data: body,
+                    })
+        }
+        pos = pos + entry_block_bytes(size)
+    }
+    return entries, noerr
+}
+
+law pad512_nonpos_zero {
+    for n: int: if n <= 0 { pad512(n) == 0 } else { true }
+}
+proof {
+    case n <= 0 {
+        done
+    }
+    case n > 0 {
+        done
+    }
+}
+
+law pad512_samples {
+    pad512(0) == 0 && pad512(1) == 512 && pad512(512) == 512 &&
+            pad512(513) == 1024 && pad512(1024) == 1024
+}
+proof {
+    done
+}
+
+law entry_block_bytes_samples {
+    entry_block_bytes(0) == 512 && entry_block_bytes(1) == 1024 && entry_block_bytes(512) == 1024
+}
+proof {
+    done
+}
+
+law octal_digit_boundaries {
+    is_octal_byte(48) && is_octal_byte(55) && !is_octal_byte(47) && !is_octal_byte(56)
+}
+proof {
+    done
+}

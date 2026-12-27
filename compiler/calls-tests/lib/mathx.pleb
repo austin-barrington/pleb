@@ -1,0 +1,12 @@
+func divmod(a: int, b: int) (int, int) {
+    if b == 0 { return 0, 0 }
+    return a / b, a % b
+}
+
+func low_nibble(value: byte) byte {
+    return value % 0x10
+}
+
+func is_hex_letter(value: byte) bool {
+    return value >= 0x0a && value <= 0x0f
+}

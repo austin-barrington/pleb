@@ -1,0 +1,107 @@
+# Pure 2D tilemap and spatial-grid bounds invariants proved and replayed in Lean 4.34.0.
+
+# Pure helper: returns true iff tile coordinate (gx, gy) lies within a (w x h) grid.
+func in_grid(w: int, h: int, gx: int, gy: int) bool {
+    return gx >= 0 && gy >= 0 && gx < w && gy < h
+}
+
+# Pure helper: computes row-major linear cell index for (gx, gy) in a grid of width w.
+func grid_index(w: int, gx: int, gy: int) int {
+    return gy * w + gx
+}
+
+# Pure helper: returns true iff (gx, gy) is a solid perimeter wall or out of bounds.
+func is_wall_tile(w: int, h: int, gx: int, gy: int) bool {
+    if !in_grid(w.clone(), h.clone(), gx.clone(), gy.clone()) { return true }
+    return gx.clone() == 0 || gy.clone() == 0 || gx == w - 1 || gy == h - 1
+}
+
+# Pure helper: returns true iff an entity can occupy tile (gx, gy).
+func cell_walkable(w: int, h: int, gx: int, gy: int) bool {
+    return !is_wall_tile(w, h, gx, gy)
+}
+
+law grid_rejects_negative_coords {
+    for w: int, h: int, gx: int, gy: int: if gx < 0 { !in_grid(w, h, gx, gy) } else { true }
+}
+proof {
+    case gx < 0 {
+        done
+    }
+    case gx >= 0 {
+        done
+    }
+}
+
+law grid_index_next_col {
+    for w: int, x: int, y: int: grid_index(w, x + 1, y) == grid_index(w, x, y) + 1
+}
+proof {
+    done
+}
+
+law grid_index_first_row {
+    for w: int, x: int: grid_index(w, x, 0) == x
+}
+proof {
+    done
+}
+
+law grid_index_next_row_samples {
+    grid_index(16, 0, 1) == grid_index(16, 0, 0) + 16 &&
+            grid_index(16, 5, 4) == grid_index(16, 5, 3) + 16 &&
+            grid_index(16, 15, 11) == grid_index(16, 15, 10) + 16
+}
+proof {
+    done
+}
+
+law grid_border_is_wall {
+    is_wall_tile(16, 12, 0, 5) &&
+            is_wall_tile(16, 12, 15, 5) &&
+            is_wall_tile(16, 12, 5, 0) &&
+            is_wall_tile(16, 12, 5, 11) &&
+            is_wall_tile(16, 12, -1, 5) &&
+            cell_walkable(16, 12, 8, 6)
+}
+proof {
+    done
+}
+
+law walkable_implies_in_grid {
+    for w: int, h: int, gx: int, gy: int: if cell_walkable(w, h, gx, gy) {
+        in_grid(w, h, gx, gy)
+    } else { true }
+}
+proof {
+    case gx < 0 {
+        done
+    }
+    case gx >= 0 {
+        case gy < 0 {
+            done
+        }
+        case gy >= 0 {
+            case gx < w {
+                case gy < h {
+                    done
+                }
+                case gy >= h {
+                    done
+                }
+            }
+            case gx >= w {
+                done
+            }
+        }
+    }
+}
+
+law arena_index_bounds_samples {
+    grid_index(16, 0, 0) == 0 &&
+            grid_index(16, 15, 11) == 191 &&
+            grid_index(16, 8, 6) == 104
+}
+proof {
+    done
+}

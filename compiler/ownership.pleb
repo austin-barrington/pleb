@@ -1,0 +1,1560 @@
+# Ownership checks, ported from the seed's ownership.rs: moves (E038),
+# borrows (E030, E031, E032, E041), borrowed and temporary owners (E033,
+# E035), moves out of a borrow (E039) and sends after close (E037).
+#
+# A function body is lowered to a graph of operations, then two dataflow
+# passes run over it: liveness of reference holders, and the forward state
+# of moved places, live loans and closed channels. The first error the
+# forward pass meets, in the seed's worklist order, is the one reported, so
+# every set keeps the seed's ordering. Pleb has no recursion, so the
+# lowering is a task machine.
+
+type Node = (str, str, int, int, list<int>)
+# Code, start, end, message, suggestion. An empty code means no problem.
+type Problem = (str, int, int, str, str)
+# An operation: kind, variable, place fields, second variable or access,
+# and a flag (mutable for a borrow, consume for a transfer).
+#   access     var, fields, access (0 read, 1 move, 2 write)
+#   borrow     origin var, origin fields, dest, mutable
+#   transfer   from, "", to, consume
+#   use, reset, end, close, send, assume-open, nop   var
+type Op = (str, int, str, int, bool)
+# A place: variable and its projections joined by spaces ("" for the root).
+type Place = (int, str)
+# A loan: origin place, mutable, site, and ancestors (holder, site), sorted.
+type Loan = (int, str, bool, int, list<(int, int)>)
+# Loans by holder, sorted by holder.
+type Loans = list<(int, list<Loan>)>
+# Moved places, live loans and closed channels.
+type State = (list<Place>, Loans, list<int>)
+# Action, node, two integers, and text.
+type Task = (str, int, int, int, str)
+
+const read_access = 0
+const move_access = 1
+const write_access = 2
+
+func passed() Problem {
+    return ("", 0, 0, "", "")
+}
+
+func node_of(nodes: &list<Node>, id: int) Node {
+    row := nodes.get(id)
+    if row.is_some { return row.value }
+    empty: list<int>
+    return ("", "", 0, 0, empty)
+}
+
+func stripped(nodes: &list<Node>, id: int) int {
+    current := id
+    for step := 0; step < 4096; step = step + 1 {
+        row := node_of(nodes, current.clone())
+        if row.0 != "tuple" || row.4.len() != 1 { break }
+        current = row.4[0].clone()
+    }
+    return current
+}
+
+func span_of(nodes: &list<Node>, spans: &list<(int, int, bool)>, id: int) (int, int, bool) {
+    current := id
+    for step := 0; step < 4096; step = step + 1 {
+        found := spans.get(current.clone())
+        if found.is_some {
+            span := found.value
+            if span.2 { return span.0, span.1, true }
+        }
+        row := node_of(nodes, current.clone())
+        if row.0 != "tuple" || row.4.len() != 1 { break }
+        current = row.4[0].clone()
+    }
+    return 0, 0, false
+}
+
+func type_of(nodes: &list<Node>, types: &list<str>, id: int) str {
+    found := types.get(id.clone())
+    if found.is_some {
+        if found.value != "" { return found.value }
+    }
+    inner := types.get(stripped(nodes, id))
+    if inner.is_some { return inner.value }
+    return ""
+}
+
+func octet(bytes: &list<byte>, index: int) byte {
+    found := bytes.get(index)
+    if found.is_some { return found.value }
+    return 0x00
+}
+
+# Byte-wise string order.
+func before(left: str, right: str) bool {
+    a := left.bytes()
+    b := right.bytes()
+    for index := 0; index < a.len() && index < b.len(); index = index + 1 {
+        x := octet(&a, index.clone())
+        y := octet(&b, index.clone())
+        if x != y { return x < y }
+    }
+    return a.len() < b.len()
+}
+
+func fields_of(text: str) list<str> {
+    if text == "" {
+        empty: list<str>
+        return empty
+    }
+    return text.split(" ")
+}
+
+# The key of a projection. A tuple selector names a slot by its index, so
+# ".00" and ".0" are the same field; keying by spelling would let two live
+# &mut borrows reach one slot (S1).
+func field_key(text: str) str {
+    if !text.starts_with(".") || text.len() < 2 { return text }
+    digits := text.slice(1, text.len())
+    for octet in digits.bytes() {
+        if octet < 0x30 || octet > 0x39 { return text }
+    }
+    for digits.len() > 1 && digits.starts_with("0") { digits = digits.slice(1, digits.len()) }
+    return "." + digits
+}
+
+func joined(text: str, field: str) str {
+    if text == "" { return field }
+    return text + " " + field
+}
+
+# ---------------------------------------------------------------------------
+# Places and loans
+
+func overlaps(a: Place, b: Place) bool {
+    if a.0 != b.0 { return false }
+    left := fields_of(a.1)
+    right := fields_of(b.1)
+    for index := 0; index < left.len() && index < right.len(); index = index + 1 {
+        x := left[index.clone()].clone()
+        y := right[index.clone()].clone()
+        if x != y && x != "[]" && y != "[]" { return false }
+    }
+    return true
+}
+
+# Whether place a contains place b.
+func contains(a: Place, b: Place) bool {
+    if a.0 != b.0 { return false }
+    left := fields_of(a.1)
+    right := fields_of(b.1)
+    if left.len() > right.len() { return false }
+    for index := 0; index < left.len(); index = index + 1 {
+        x := left[index.clone()].clone()
+        if x != right[index.clone()] || x == "[]" { return false }
+    }
+    return true
+}
+
+func place_less(a: &Place, b: &Place) bool {
+    if a.0 != b.0 { return a.0 < b.0 }
+    return field_list_less(fields_of(a.1.clone()), fields_of(b.1.clone()))
+}
+
+func field_list_less(a: list<str>, b: list<str>) bool {
+    for index := 0; index < a.len() && index < b.len(); index = index + 1 {
+        x := a[index.clone()].clone()
+        y := b[index.clone()].clone()
+        if x != y { return before(x, y) }
+    }
+    return a.len() < b.len()
+}
+
+func pairs_less(a: &list<(int, int)>, b: &list<(int, int)>) bool {
+    for index := 0; index < a.len() && index < b.len(); index = index + 1 {
+        x := a[index.clone()].clone()
+        y := b[index.clone()].clone()
+        if x.0 != y.0 { return x.0 < y.0 }
+        if x.1 != y.1 { return x.1 < y.1 }
+    }
+    return a.len() < b.len()
+}
+
+func loan_less(a: &Loan, b: &Loan) bool {
+    if a.0 != b.0 { return a.0 < b.0 }
+    if a.1 != b.1 { return field_list_less(fields_of(a.1.clone()), fields_of(b.1.clone())) }
+    if a.2 != b.2 { return !a.2 }
+    if a.3 != b.3 { return a.3 < b.3 }
+    return pairs_less(&a.4, &b.4)
+}
+
+func loan_same(a: &Loan, b: &Loan) bool {
+    return a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && a.4 == b.4
+}
+
+func insert_place(set: list<Place>, item: Place) list<Place> {
+    result: list<Place>
+    placed := false
+    for entry in set {
+        if !placed {
+            if entry == item {
+                placed = true
+            } else if place_less(&item, &entry) {
+                result.push(item.clone())
+                placed = true
+            }
+        }
+        result.push(entry)
+    }
+    if !placed { result.push(item) }
+    return result
+}
+
+func insert_loan(set: list<Loan>, item: Loan) list<Loan> {
+    result: list<Loan>
+    placed := false
+    for entry in set {
+        if !placed {
+            if loan_same(&entry, &item) {
+                placed = true
+            } else if loan_less(&item, &entry) {
+                result.push(item.clone())
+                placed = true
+            }
+        }
+        result.push(entry)
+    }
+    if !placed { result.push(item) }
+    return result
+}
+
+func insert_pair(set: list<(int, int)>, item: (int, int)) list<(int, int)> {
+    result: list<(int, int)>
+    placed := false
+    for entry in set {
+        if !placed {
+            if entry == item {
+                placed = true
+            } else if item.0 < entry.0 || (item.0 == entry.0 && item.1 < entry.1) {
+                result.push(item.clone())
+                placed = true
+            }
+        }
+        result.push(entry)
+    }
+    if !placed { result.push(item) }
+    return result
+}
+
+func insert_int(set: list<int>, item: int) list<int> {
+    result: list<int>
+    placed := false
+    for entry in set {
+        if !placed {
+            if entry == item {
+                placed = true
+            } else if item < entry {
+                result.push(item.clone())
+                placed = true
+            }
+        }
+        result.push(entry)
+    }
+    if !placed { result.push(item) }
+    return result
+}
+
+func remove_int(set: list<int>, item: int) list<int> {
+    result: list<int>
+    for entry in set {
+        if entry != item { result.push(entry) }
+    }
+    return result
+}
+
+func loans_of(loans: &Loans, holder: int) (list<Loan>, bool) {
+    for index := 0; index < loans.len(); index = index + 1 {
+        found := loans.get(index.clone())
+        if found.is_some {
+            entry := found.value
+            if entry.0 == holder { return entry.1, true }
+        }
+    }
+    empty: list<Loan>
+    return empty, false
+}
+
+func has_loans(loans: &Loans, holder: int) bool {
+    for index := 0; index < loans.len(); index = index + 1 {
+        found := loans.get(index.clone())
+        if found.is_some { if found.value.0 == holder { return true } }
+    }
+    return false
+}
+
+func set_loans(loans: Loans, holder: int, items: list<Loan>) Loans {
+    result: Loans
+    placed := false
+    for entry in loans {
+        if !placed {
+            if entry.0 == holder {
+                result.push((holder.clone(), items.clone()))
+                placed = true
+                continue
+            }
+            if holder < entry.0 {
+                result.push((holder.clone(), items.clone()))
+                placed = true
+            }
+        }
+        result.push(entry)
+    }
+    if !placed { result.push((holder, items)) }
+    return result
+}
+
+func remove_loans(loans: Loans, holder: int) Loans {
+    result: Loans
+    for entry in loans {
+        if entry.0 != holder { result.push(entry) }
+    }
+    return result
+}
+
+# ---------------------------------------------------------------------------
+# Lowering a body to the operation graph
+
+struct Builder {
+    ops:        list<Op>,
+    successors: list<list<int>>,
+    op_spans:   list<(int, int)>,
+    names:      list<str>,
+    scopes:     list<list<(str, int)>>,
+    declared:   list<list<int>>,
+    current:    int,
+    loops:      list<(int, int, int)>,
+    span:       (int, int),
+    # Saved spans, branch points, loop nodes, places and reference lists.
+    prior:      list<(int, int)>,
+    branches:   list<(int, int)>,
+    heads:      list<(int, int, int)>,
+    places:     list<(int, str, bool)>,
+    references: list<list<int>>,
+    tasks:      list<Task>,
+    problem:    Problem,
+}
+
+func variable(b: &mut Builder, name: str) int {
+    id := b.names.len()
+    b.names.push(name)
+    return id
+}
+
+func add_binding(b: &mut Builder, name: str, id: int) {
+    top := b.scopes.pop()
+    scope: list<(str, int)>
+    if top.is_some { scope = top.value }
+    scope.push((name, id.clone()))
+    b.scopes.push(scope)
+    last := b.declared.pop()
+    declarations: list<int>
+    if last.is_some { declarations = last.value }
+    declarations.push(id)
+    b.declared.push(declarations)
+}
+
+func declare(b: &mut Builder, name: str) int {
+    id := variable(b, name.clone())
+    add_binding(b, name, id.clone())
+    return id
+}
+
+func local(b: &mut Builder, name: str) int {
+    for depth := b.scopes.len() - 1; depth >= 0; depth = depth - 1 {
+        found := b.scopes.get(depth.clone())
+        if found.is_some {
+            scope := found.value
+            for index := scope.len() - 1; index >= 0; index = index - 1 {
+                entry := scope[index.clone()].clone()
+                if entry.0 == name { return entry.1 }
+            }
+        }
+    }
+    return -1
+}
+
+func new_node(b: &mut Builder, op: Op) int {
+    id := b.ops.len()
+    b.ops.push(op)
+    empty: list<int>
+    b.successors.push(empty)
+    b.op_spans.push(b.span.clone())
+    return id
+}
+
+func link(b: &mut Builder, to: int) {
+    from := b.current.clone()
+    if from < 0 { return }
+    found := b.successors.get(from.clone())
+    if found.is_some {
+        next := found.value
+        next.push(to)
+        b.successors[from] = next
+    }
+}
+
+func emit(b: &mut Builder, op: Op) {
+    if b.current.clone() < 0 { return }
+    to := new_node(b, op)
+    link(b, to.clone())
+    b.current = to
+}
+
+func emit_var(b: &mut Builder, kind: str, var: int) {
+    emit(b, (kind, var, "", 0, false))
+}
+
+func push_scope(b: &mut Builder) {
+    names: list<(str, int)>
+    b.scopes.push(names)
+    declarations: list<int>
+    b.declared.push(declarations)
+}
+
+func pop_scope(b: &mut Builder) {
+    b.scopes.pop()
+    b.declared.pop()
+}
+
+# End every variable declared in scopes from depth inward, innermost first.
+func close_to(b: &mut Builder, depth: int) {
+    vars: list<int>
+    for level := b.declared.len() - 1; level >= depth; level = level - 1 {
+        found := b.declared.get(level.clone())
+        if found.is_some {
+            declarations := found.value
+            for index := declarations.len() - 1; index >= 0; index = index - 1 {
+                vars.push(declarations[index.clone()].clone())
+            }
+        }
+    }
+    for var in vars { emit_var(b, "end", var) }
+}
+
+# End the innermost scope's variables and drop the scope.
+func close_scope(b: &mut Builder) {
+    depth := b.scopes.len() - 1
+    close_to(b, depth)
+    pop_scope(b)
+}
+
+func task(b: &mut Builder, action: str, id: int, first: int, second: int, text: str) {
+    b.tasks.push((action, id, first, second, text))
+}
+
+func expr(b: &mut Builder, id: int, access: int, dest: int) {
+    b.tasks.push(("expr", id, access, dest, ""))
+}
+
+# Schedule the place of an expression: a variable and its projections, with
+# any index expressions read in order. The result goes on the place stack.
+func place(b: &mut Builder, nodes: &list<Node>, id: int) {
+    chain: list<int>
+    current := stripped(nodes, id)
+    for step := 0; step < 4096; step = step + 1 {
+        row := node_of(nodes, current.clone())
+        if row.0 != "projection" && row.0 != "index" { break }
+        chain.push(current.clone())
+        current = stripped(nodes, row.4[0].clone())
+    }
+    # The chain runs outermost first; its tasks run innermost first.
+    for element in chain {
+        row := node_of(nodes, element.clone())
+        task(b, "place-field", element.clone(), 0, 0, "")
+        if row.0 == "index" { expr(b, row.4[1].clone(), read_access, -1) }
+    }
+    task(b, "place-root", current, 0, 0, "")
+}
+
+# Whether a place expression's root is a local variable. Otherwise the root
+# is a temporary, which runs before any index on it, so its projections are
+# lowered as expressions rather than through place (S1).
+func known_root(b: &mut Builder, nodes: &list<Node>, id: int) bool {
+    current := stripped(nodes, id)
+    for step := 0; step < 4096; step = step + 1 {
+        row := node_of(nodes, current.clone())
+        if row.0 != "projection" && row.0 != "index" { break }
+        current = stripped(nodes, row.4[0].clone())
+    }
+    root := node_of(nodes, current)
+    if root.0 != "name" { return false }
+    return local(b, root.1.clone()) >= 0
+}
+
+func pop_place(b: &mut Builder) (int, str, bool) {
+    found := b.places.pop()
+    if found.is_some { return found.value }
+    return -1, "", false
+}
+
+func binding_parts(nodes: &list<Node>, id: int) (list<str>, int) {
+    row := node_of(nodes, id)
+    names: list<str>
+    if row.0 == "bind" {
+        names.push(row.1.clone())
+        return names, row.4[0].clone()
+    }
+    if row.0 == "typed-binding" {
+        names.push(row.1.clone())
+        value := if row.4.len() > 1 { row.4[1].clone() } else { -1 }
+        return names, value
+    }
+    last := row.4.len() - 1
+    for index := 0; index < last; index = index + 1 { names.push(node_of(nodes, row.4[index].clone()).1) }
+    values_id := row.4[last].clone()
+    values := node_of(nodes, values_id.clone()).4
+    value := if values.len() == 1 { values[0].clone() } else { values_id }
+    return names, value
+}
+
+func loop_parts(nodes: &list<Node>, id: int) (int, int, int, int, int, list<str>) {
+    row := node_of(nodes, id)
+    count := row.4.len()
+    body := row.4[count - 1].clone()
+    names: list<str>
+    if count == 1 { return -1, -1, -1, -1, body, names }
+    if count == 2 { return row.4[0].clone(), -1, -1, -1, body, names }
+    first := node_of(nodes, row.4[0].clone())
+    if first.0 == "range-name" {
+        for index := 0; index < count - 2; index = index + 1 {
+            names.push(node_of(nodes, row.4[index.clone()].clone()).1)
+        }
+        return -1, row.4[count - 2].clone(), -1, -1, body, names
+    }
+    init := if node_of(nodes, row.4[0].clone()).0 == "omitted" { -1 } else { row.4[0].clone() }
+    condition := if node_of(nodes, row.4[1].clone()).0 == "omitted" { -1 } else { row.4[1].clone() }
+    post := if node_of(nodes, row.4[2].clone()).0 == "omitted" { -1 } else { row.4[2].clone() }
+    return condition, -1, init, post, body, names
+}
+
+func is_reference(ty: str) bool {
+    return ty.starts_with("&")
+}
+
+func fail(b: &mut Builder, code: str, message: str, suggestion: str) err {
+    b.problem = (code, b.span.0.clone(), b.span.1.clone(), message, suggestion)
+    return error("ownership")
+}
+
+# Lower the body and run the tasks. `mode` is "body" for a function's
+# statements from child `first` of `owner`, or "return" for an anonymous
+# function returning the expression `owner`.
+func lower(b: &mut Builder, nodes: &list<Node>, spans: &list<(int, int, bool)>, types: &list<str>,
+        bindings: &list<str>, mode: str, owner: int, first: int) err {
+    if mode == "body" {
+        task(b, "stmts", owner, first, 0, "")
+    } else {
+        task(b, "return-end", 0, 0, 0, "")
+        expr(b, owner, move_access, -1)
+    }
+    for step := 0; step < nodes.len() * 64 + 64; step = step + 1 {
+        popped := b.tasks.pop()
+        if !popped.is_some { break }
+        item := if popped.is_some { popped.value } else { ("", 0, 0, 0, "") }
+        action := item.0.clone()
+        id := item.1.clone()
+        if action == "stmts" {
+            row := node_of(nodes, id.clone())
+            index := item.2.clone()
+            if index < row.4.len() && b.current.clone() >= 0 {
+                task(b, "stmts", id, index + 1, 0, "")
+                task(b, "stmt", row.4[index.clone()].clone(), 0, 0, "")
+            }
+            continue
+        }
+        if action == "block" {
+            push_scope(b)
+            task(b, "block-end", 0, 0, 0, "")
+            task(b, "stmts", id, 0, 0, "")
+            continue
+        }
+        if action == "block-end" {
+            close_scope(b)
+            continue
+        }
+        if action == "restore-span" {
+            found := b.prior.pop()
+            if found.is_some { b.span = found.value }
+            continue
+        }
+        if action == "stmt" {
+            row := node_of(nodes, id.clone())
+            kind := row.0.clone()
+            if kind == "bind" || kind == "typed-binding" || kind == "binding-group" {
+                names, value := binding_parts(nodes, id.clone())
+                recorded := bindings.get(id.clone())
+                text := if recorded.is_some { recorded.value } else { "" }
+                bound: list<str>
+                if text != "" { bound = text.split("|") }
+                if value >= 0 {
+                    start, end, located := span_of(nodes, spans, value.clone())
+                    if located {
+                        b.prior.push(b.span.clone())
+                        b.span = (start, end)
+                        task(b, "restore-span", 0, 0, 0, "")
+                    }
+                }
+                if value >= 0 && bound.len() == 1 && is_reference(bound[0].clone()) {
+                    dest := variable(b, names[0].clone())
+                    task(b, "bind-reference", dest.clone(), 0, 0, names[0].clone())
+                    expr(b, value, move_access, dest)
+                } else {
+                    task(b, "bind-declare", id, 0, 0, "")
+                    if value >= 0 { expr(b, value, move_access, -1) }
+                }
+            } else if kind == "assign" {
+                target := node_of(nodes, stripped(nodes, row.4[0].clone()))
+                var := -1
+                if target.0 == "name" && is_reference(type_of(nodes, types, row.4[0].clone())) {
+                    var = local(b, target.1.clone())
+                }
+                if var >= 0 {
+                    expr(b, row.4[1].clone(), move_access, var)
+                } else {
+                    expr(b, row.4[0].clone(), write_access, -1)
+                    expr(b, row.4[1].clone(), move_access, -1)
+                }
+            } else if kind == "expression-statement" {
+                expr(b, row.4[0].clone(), read_access, -1)
+            } else if kind == "if" {
+                task(b, "if-branch", id, 0, 0, "")
+                expr(b, row.4[0].clone(), read_access, -1)
+            } else if kind == "for" {
+                condition, range, init, post, body, names := loop_parts(nodes, id.clone())
+                push_scope(b)
+                task(b, "loop-head", id.clone(), 0, 0, "")
+                if range >= 0 {
+                    task(b, "loop-declare", id.clone(), 0, 0, "")
+                    ty := type_of(nodes, types, range.clone())
+                    access := if ty.starts_with("channel<") { read_access } else { move_access }
+                    expr(b, range, access, -1)
+                }
+                if init >= 0 { task(b, "stmt", init, 0, 0, "") }
+            } else if kind == "return" {
+                task(b, "return-end", 0, 0, 0, "")
+                for index := row.4.len() - 1; index >= 0; index = index - 1 {
+                    expr(b, row.4[index.clone()].clone(), move_access, -1)
+                }
+            } else if kind == "break" || kind == "continue" {
+                found := b.loops.get(b.loops.len() - 1)
+                if found.is_some {
+                    flow := found.value
+                    close_to(b, flow.2.clone())
+                    link(b, if kind == "break" { flow.0 } else { flow.1 })
+                    b.current = -1
+                }
+            }
+            continue
+        }
+        if action == "bind-reference" {
+            add_binding(b, item.4.clone(), id)
+            continue
+        }
+        if action == "bind-declare" {
+            names, value := binding_parts(nodes, id)
+            for name in names {
+                var := declare(b, name)
+                emit_var(b, "reset", var)
+            }
+            continue
+        }
+        if action == "return-end" {
+            b.current = -1
+            continue
+        }
+        if action == "if-branch" {
+            row := node_of(nodes, id.clone())
+            branch := b.current.clone()
+            join := new_node(b, ("nop", 0, "", 0, false))
+            condition := node_of(nodes, stripped(nodes, row.4[0].clone()))
+            if condition.0 == "call" && condition.4.len() == 1 {
+                callee := node_of(nodes, stripped(nodes, condition.4[0].clone()))
+                if callee.0 == "projection" && callee.1 == ".open" {
+                    base := node_of(nodes, stripped(nodes, callee.4[0].clone()))
+                    if base.0 == "name" {
+                        var := local(b, base.1.clone())
+                        if var >= 0 { emit_var(b, "assume-open", var) }
+                    }
+                }
+            }
+            b.branches.push((branch, join))
+            task(b, "if-else", id, 0, 0, "")
+            task(b, "block", row.4[1].clone(), 0, 0, "")
+            continue
+        }
+        if action == "if-else" {
+            row := node_of(nodes, id.clone())
+            found := b.branches.get(b.branches.len() - 1)
+            pair := if found.is_some { found.value } else { (-1, -1) }
+            link(b, pair.1.clone())
+            b.current = pair.0
+            task(b, "if-end", 0, 0, 0, "")
+            if row.4.len() > 2 { task(b, "block", row.4[2].clone(), 0, 0, "") }
+            continue
+        }
+        if action == "if-end" {
+            popped_pair := b.branches.pop()
+            pair := if popped_pair.is_some { popped_pair.value } else { (-1, -1) }
+            link(b, pair.1.clone())
+            b.current = pair.1
+            continue
+        }
+        if action == "loop-declare" {
+            condition, range, init, post, body, names := loop_parts(nodes, id)
+            for name in names { declare(b, name) }
+            continue
+        }
+        if action == "loop-head" {
+            condition, range, init, post, body, names := loop_parts(nodes, id.clone())
+            head := new_node(b, ("nop", 0, "", 0, false))
+            next := new_node(b, ("nop", 0, "", 0, false))
+            end := new_node(b, ("nop", 0, "", 0, false))
+            link(b, head.clone())
+            b.current = head.clone()
+            b.heads.push((head, next, end.clone()))
+            task(b, "loop-body", id, 0, 0, "")
+            if condition >= 0 {
+                task(b, "link-end", 0, 0, 0, "")
+                expr(b, condition, read_access, -1)
+            } else if range >= 0 {
+                link(b, end)
+            }
+            continue
+        }
+        if action == "link-end" {
+            found := b.heads.get(b.heads.len() - 1)
+            if found.is_some { link(b, found.value.2.clone()) }
+            continue
+        }
+        if action == "loop-body" {
+            condition, range, init, post, body, names := loop_parts(nodes, id.clone())
+            if range >= 0 {
+                for name in names {
+                    var := local(b, name)
+                    emit_var(b, "reset", var)
+                }
+            }
+            found := b.heads.get(b.heads.len() - 1)
+            heads := if found.is_some { found.value } else { (-1, -1, -1) }
+            b.loops.push((heads.2, heads.1, b.scopes.len()))
+            task(b, "loop-tail", id, 0, 0, "")
+            task(b, "block", body, 0, 0, "")
+            continue
+        }
+        if action == "loop-tail" {
+            condition, range, init, post, body, names := loop_parts(nodes, id.clone())
+            b.loops.pop()
+            found := b.heads.get(b.heads.len() - 1)
+            heads := if found.is_some { found.value } else { (-1, -1, -1) }
+            link(b, heads.1.clone())
+            b.current = heads.1
+            task(b, "loop-close", 0, 0, 0, "")
+            if post >= 0 { task(b, "stmt", post, 0, 0, "") }
+            continue
+        }
+        if action == "loop-close" {
+            popped_heads := b.heads.pop()
+            heads := if popped_heads.is_some { popped_heads.value } else { (-1, -1, -1) }
+            link(b, heads.0.clone())
+            b.current = heads.2
+            close_scope(b)
+            continue
+        }
+        if action == "expr" {
+            start, end, located := span_of(nodes, spans, id.clone())
+            if located {
+                b.prior.push(b.span.clone())
+                b.span = (start, end)
+                task(b, "restore-span", 0, 0, 0, "")
+            }
+            task(b, "expression", stripped(nodes, id), item.2.clone(), item.3.clone(), "")
+            continue
+        }
+        if action == "expression" {
+            row := node_of(nodes, id.clone())
+            kind := row.0.clone()
+            access := item.2.clone()
+            dest := item.3.clone()
+            if kind == "name" || known_root(b, nodes, id.clone()) {
+                task(b, "value-place", id.clone(), access, dest, "")
+                place(b, nodes, id)
+            } else if kind == "projection" || kind == "index" {
+                # The temporary base, then the index (the tasks run in reverse).
+                if kind == "index" { expr(b, row.4[1].clone(), read_access, -1) }
+                expr(b, row.4[0].clone(), move_access, -1)
+            } else if kind == "unary" && (row.1 == "&" || row.1 == "&mut") {
+                task(b, "borrow-place", id, dest, 0, "")
+                place(b, nodes, row.4[0].clone())
+            } else if kind == "unary" {
+                expr(b, row.4[0].clone(), read_access, -1)
+            } else if kind == "binary" {
+                task(b, "binary-right", id, 0, 0, "")
+                expr(b, row.4[0].clone(), read_access, -1)
+            } else if kind == "tuple" || kind == "list" || kind == "binding-values" {
+                for index := row.4.len() - 1; index >= 0; index = index - 1 {
+                    expr(b, row.4[index.clone()].clone(), move_access, -1)
+                }
+            } else if kind == "struct" || kind == "map" {
+                for index := row.4.len() - 1; index >= 0; index = index - 1 {
+                    entry := node_of(nodes, row.4[index.clone()].clone())
+                    if entry.0 == "record-entry" && entry.4.len() == 2 {
+                        expr(b, entry.4[1].clone(), move_access, -1)
+                        if kind == "map" { expr(b, entry.4[0].clone(), move_access, -1) }
+                    }
+                }
+            } else if kind == "if-expression" {
+                task(b, "ifx-branch", id, access, dest, "")
+                expr(b, row.4[0].clone(), read_access, -1)
+            } else if kind == "case" {
+                task(b, "case-branch", id, access, dest, "")
+                expr(b, row.4[0].clone(), move_access, -1)
+            } else if kind == "call" {
+                empty: list<int>
+                b.references.push(empty)
+                task(b, "call-arguments", id.clone(), 1, 0, "")
+                callee := node_of(nodes, stripped(nodes, row.4[0].clone()))
+                if callee.0 == "projection" && known_root(b, nodes, callee.4[0].clone()) {
+                    task(b, "receiver-place", id, 0, 0, "")
+                    place(b, nodes, callee.4[0].clone())
+                } else if callee.0 == "projection" {
+                    expr(b, callee.4[0].clone(), read_access, -1)
+                } else {
+                    expr(b, row.4[0].clone(), read_access, -1)
+                }
+            }
+            continue
+        }
+        if action == "place-root" {
+            row := node_of(nodes, id)
+            if row.0 == "name" {
+                var := local(b, row.1.clone())
+                b.places.push((var.clone(), "", var >= 0))
+            } else {
+                b.places.push((-1, "", false))
+            }
+            continue
+        }
+        if action == "place-field" {
+            row := node_of(nodes, id)
+            found := b.places.pop()
+            current := if found.is_some { found.value } else { (-1, "", false) }
+            field := if row.0 == "index" { "[]" } else { field_key(row.1.clone()) }
+            b.places.push((current.0, joined(current.1, field), current.2))
+            continue
+        }
+        if action == "value-place" {
+            var, fields, known := pop_place(b)
+            access := item.2.clone()
+            dest := item.3.clone()
+            if known {
+                if dest >= 0 {
+                    emit(b, ("transfer", var, "", dest, access == move_access))
+                } else {
+                    emit(b, ("access", var, fields, access, false))
+                }
+            } else {
+                row := node_of(nodes, id)
+                if row.0 == "projection" || row.0 == "index" { expr(b, row.4[0].clone(), move_access, -1) }
+            }
+            continue
+        }
+        if action == "borrow-place" {
+            var, fields, known := pop_place(b)
+            if !known {
+                return fail(b, "E035", "cannot borrow a temporary value",
+                        "store the value in a local binding before borrowing it")
+            }
+            row := node_of(nodes, id)
+            dest := item.2.clone()
+            temporary := dest < 0
+            if temporary { dest = variable(b, "temporary borrow") }
+            emit(b, ("borrow", var, fields, dest.clone(), row.1 == "&mut"))
+            if temporary { emit_var(b, "use", dest) }
+            continue
+        }
+        if action == "binary-right" {
+            row := node_of(nodes, id)
+            if row.1 == "&&" || row.1 == "||" {
+                b.branches.push((b.current.clone(), -1))
+                task(b, "binary-join", 0, 0, 0, "")
+            }
+            expr(b, row.4[1].clone(), read_access, -1)
+            continue
+        }
+        if action == "binary-join" {
+            popped_pair := b.branches.pop()
+            pair := if popped_pair.is_some { popped_pair.value } else { (-1, -1) }
+            join := new_node(b, ("nop", 0, "", 0, false))
+            link(b, join.clone())
+            b.current = pair.0
+            link(b, join.clone())
+            b.current = join
+            continue
+        }
+        if action == "ifx-branch" {
+            row := node_of(nodes, id.clone())
+            branch := b.current.clone()
+            join := new_node(b, ("nop", 0, "", 0, false))
+            b.branches.push((branch, join))
+            task(b, "ifx-no", id, item.2.clone(), item.3.clone(), "")
+            expr(b, row.4[1].clone(), item.2.clone(), item.3.clone())
+            continue
+        }
+        if action == "ifx-no" {
+            row := node_of(nodes, id)
+            found := b.branches.get(b.branches.len() - 1)
+            pair := if found.is_some { found.value } else { (-1, -1) }
+            link(b, pair.1.clone())
+            b.current = pair.0
+            task(b, "ifx-end", 0, 0, 0, "")
+            expr(b, row.4[2].clone(), item.2.clone(), item.3.clone())
+            continue
+        }
+        if action == "ifx-end" {
+            popped_pair := b.branches.pop()
+            pair := if popped_pair.is_some { popped_pair.value } else { (-1, -1) }
+            link(b, pair.1.clone())
+            b.current = pair.1
+            continue
+        }
+        if action == "case-branch" {
+            branch := b.current.clone()
+            join := new_node(b, ("nop", 0, "", 0, false))
+            b.branches.push((branch, join))
+            task(b, "case-arm", id, item.2.clone(), item.3.clone(), "1")
+            continue
+        }
+        if action == "case-arm" {
+            row := node_of(nodes, id.clone())
+            found := b.branches.get(b.branches.len() - 1)
+            pair := if found.is_some { found.value } else { (-1, -1) }
+            parsed := item.4.to_int()
+            index := if parsed.is_some { parsed.value } else { row.4.len() }
+            if index >= row.4.len() {
+                b.branches.pop()
+                b.current = pair.1
+            } else {
+                b.current = pair.0
+                push_scope(b)
+                arm := node_of(nodes, row.4[index.clone()].clone())
+                if arm.4.len() == 2 {
+                    pattern := node_of(nodes, stripped(nodes, arm.4[0].clone()))
+                    if pattern.0 == "call" {
+                        for position := 1; position < pattern.4.len(); position = position + 1 {
+                            argument := node_of(nodes, stripped(nodes, pattern.4[position.clone()].clone()))
+                            if argument.0 == "name" {
+                                var := declare(b, argument.1)
+                                emit_var(b, "reset", var)
+                            }
+                        }
+                    }
+                    task(b, "case-arm-end", id.clone(), item.2.clone(), item.3.clone(), (index + 1).to_str())
+                    expr(b, arm.4[1].clone(), item.2.clone(), item.3.clone())
+                } else {
+                    task(b, "case-arm-end", id.clone(), item.2.clone(), item.3.clone(), (index + 1).to_str())
+                }
+            }
+            continue
+        }
+        if action == "case-arm-end" {
+            close_scope(b)
+            found := b.branches.get(b.branches.len() - 1)
+            pair := if found.is_some { found.value } else { (-1, -1) }
+            link(b, pair.1)
+            task(b, "case-arm", id, item.2.clone(), item.3.clone(), item.4.clone())
+            continue
+        }
+        if action == "receiver-place" {
+            var, fields, known := pop_place(b)
+            row := node_of(nodes, id)
+            callee := node_of(nodes, stripped(nodes, row.4[0].clone()))
+            if known {
+                member := callee.1.clone()
+                mutable := [".push", ".pop", ".reverse", ".sort", ".put", ".delete"].contains(member)
+                dest := variable(b, "method receiver")
+                emit(b, ("borrow", var, fields, dest.clone(), mutable))
+                found := b.references.pop()
+                references: list<int>
+                if found.is_some { references = found.value }
+                references.push(dest)
+                b.references.push(references)
+            } else {
+                expr(b, callee.4[0].clone(), read_access, -1)
+            }
+            continue
+        }
+        if action == "call-arguments" {
+            row := node_of(nodes, id.clone())
+            index := item.2.clone()
+            if index < row.4.len() {
+                argument := row.4[index.clone()].clone()
+                task(b, "call-arguments", id, index + 1, 0, "")
+                if is_reference(type_of(nodes, types, argument.clone())) {
+                    dest := variable(b, "call argument")
+                    found := b.references.pop()
+                    references: list<int>
+                    if found.is_some { references = found.value }
+                    references.push(dest.clone())
+                    b.references.push(references)
+                    expr(b, argument, read_access, dest)
+                } else {
+                    expr(b, argument, move_access, -1)
+                }
+            } else {
+                found := b.references.pop()
+                references: list<int>
+                if found.is_some { references = found.value }
+                for reference in references { emit_var(b, "use", reference) }
+                callee := node_of(nodes, stripped(nodes, row.4[0].clone()))
+                if callee.0 == "projection" && type_of(nodes, types, callee.4[0].clone()).starts_with("channel<") {
+                    base := node_of(nodes, stripped(nodes, callee.4[0].clone()))
+                    if base.0 == "name" {
+                        var := local(b, base.1.clone())
+                        if var >= 0 {
+                            if callee.1 == ".close" { emit_var(b, "close", var.clone()) }
+                            if callee.1 == ".send" { emit_var(b, "send", var) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    # Tasks left over mean part of the body was never lowered (S3).
+    if b.tasks.len() > 0 {
+        return fail(b, "E203", "ownership analysis exceeded its finite budget", "split the function into smaller functions")
+    }
+    return noerr
+}
+
+# ---------------------------------------------------------------------------
+# Analysis
+
+struct Analysis {
+    ops:        list<Op>,
+    successors: list<list<int>>,
+    op_spans:   list<(int, int)>,
+    names:      list<str>,
+    span:       (int, int),
+    problem:    Problem,
+}
+
+func name_of(a: &mut Analysis, var: int) str {
+    found := a.names.get(var)
+    if found.is_some { return found.value }
+    return ""
+}
+
+func error_at(a: &mut Analysis, code: str, message: str, suggestion: str) err {
+    a.problem = (code, a.span.0.clone(), a.span.1.clone(), message, suggestion)
+    return error("ownership")
+}
+
+func check_moved(a: &mut Analysis, state: &State, target: Place, code: str) err {
+    for index := 0; index < state.0.len(); index = index + 1 {
+        moved := state.0[index.clone()].clone()
+        if overlaps(moved, target.clone()) {
+            name := name_of(a, target.0.clone())
+            return error_at(a, code, name + " was moved", "clone it before the move, use it earlier, or assign a new value")
+        }
+    }
+    return noerr
+}
+
+func conflicts(a: &mut Analysis, state: &State, candidate: &Loan, ignore: int, borrow_code: str) err {
+    for user_index := 0; user_index < state.1.len(); user_index = user_index + 1 {
+        entry := state.1[user_index.clone()].clone()
+        if entry.0 == ignore { continue }
+        for loan in entry.1 {
+            if candidate.4.contains((entry.0.clone(), loan.3.clone())) { continue }
+            if overlaps((candidate.0.clone(), candidate.1.clone()), (loan.0.clone(), loan.1.clone())) &&
+                    (candidate.2 || loan.2) {
+                code := "E032"
+                if candidate.2 && loan.2 { code = if borrow_code == "" { "E031" } else { borrow_code.clone() } }
+                message := name_of(a, candidate.0.clone()) + " overlaps a live borrow of " + name_of(a, loan.0.clone())
+                return error_at(a, code, message, "move the last use of the earlier borrow before this operation")
+            }
+        }
+    }
+    return noerr
+}
+
+func origins(a: &mut Analysis, state: &State, target: Place, mutable: bool, site: int) (list<Loan>, err) {
+    parents, found := loans_of(&state.1, target.0.clone())
+    result: list<Loan>
+    if found {
+        for parent in parents {
+            if mutable && !parent.2 {
+                return result, error_at(a, "E041", "cannot mutably borrow through a shared reference",
+                        "take an &mut borrow from the owner first")
+            }
+            fields := parent.1.clone()
+            if target.1 != "" { fields = joined(fields, target.1.clone()) }
+            # Keep the first 16 selectors. The prefix is an ancestor of the
+            # real place, and a later projection leaves it unchanged, so the
+            # loan still covers what the reference reaches (S1).
+            parts := fields_of(fields.clone())
+            if parts.len() > 16 {
+                fields = ""
+                for index := 0; index < 16; index = index + 1 { fields = joined(fields, parts[index.clone()].clone()) }
+            }
+            ancestors := insert_pair(parent.4.clone(), (target.0.clone(), parent.3.clone()))
+            result = insert_loan(result, (parent.0.clone(), fields, mutable.clone(), site.clone(), ancestors))
+        }
+        return result, noerr
+    }
+    empty: list<(int, int)>
+    result.push((target.0, target.1, mutable, site, empty))
+    return result, noerr
+}
+
+func reset(state: State, var: int) State {
+    moved: list<Place>
+    for place in state.0 {
+        if place.0 != var { moved.push(place) }
+    }
+    return (moved, remove_loans(state.1, var.clone()), remove_int(state.2, var))
+}
+
+func replace_loans(state: State, holder: int, items: list<Loan>) State {
+    next := reset(state, holder.clone())
+    loans := set_loans(next.1, holder.clone(), items)
+    updated: Loans
+    for entry in loans {
+        kept: list<Loan>
+        for loan in entry.1 {
+            ancestors: list<(int, int)>
+            for pair in loan.4 {
+                if pair.0 != holder { ancestors.push(pair) }
+            }
+            kept = insert_loan(kept, (loan.0, loan.1, loan.2, loan.3, ancestors))
+        }
+        updated.push((entry.0, kept))
+    }
+    return (next.0, updated, next.2)
+}
+
+func access(a: &mut Analysis, state: State, target: Place, kind: int) (State, err) {
+    holder := has_loans(&state.1, target.0.clone())
+    if kind != write_access || target.1 != "" {
+        if kind == write_access && !holder {
+            partial := false
+            for moved in state.0.clone() {
+                if overlaps(moved.clone(), target.clone()) && !contains(target.clone(), moved) { partial = true }
+            }
+            if partial {
+                problem := check_moved(a, &state, target.clone(), "E038")
+                if problem != noerr { return state, problem }
+            }
+        } else {
+            problem := check_moved(a, &state, target.clone(), "E038")
+            if problem != noerr { return state, problem }
+        }
+    }
+    if holder {
+        if kind == move_access && target.1 != "" {
+            owner_name := name_of(a, target.0.clone())
+            return state, error_at(a, "E039", "cannot move a value out of the borrow " + owner_name,
+                    "clone the field or pass a borrow of the field")
+        }
+        loans, problem := origins(a, &state, target, kind == write_access, 0)
+        if problem != noerr { return state, problem }
+        for loan in loans {
+            moved_problem := check_moved(a, &state, (loan.0.clone(), loan.1.clone()), "E038")
+            if moved_problem != noerr { return state, moved_problem }
+            conflict := conflicts(a, &state, &loan, -1, "")
+            if conflict != noerr { return state, conflict }
+        }
+        return state, noerr
+    }
+    empty: list<(int, int)>
+    loan := (target.0.clone(), target.1.clone(), kind != read_access, 0, empty)
+    conflict := conflicts(a, &state, &loan, -1, "")
+    if conflict != noerr { return state, conflict }
+    if kind == move_access {
+        return (insert_place(state.0, target), state.1, state.2), noerr
+    }
+    if kind == write_access {
+        moved: list<Place>
+        for place in state.0 {
+            if !contains(target.clone(), place.clone()) { moved.push(place) }
+        }
+        closed := if target.1 == "" { remove_int(state.2, target.0) } else { state.2 }
+        return (moved, state.1, closed), noerr
+    }
+    return state, noerr
+}
+
+func apply(a: &mut Analysis, site: int, op: Op, state: State) (State, err) {
+    kind := op.0.clone()
+    if kind == "nop" || kind == "send" { return state, noerr }
+    if kind == "close" { return (state.0, state.1, insert_int(state.2, op.1)), noerr }
+    if kind == "assume-open" { return (state.0, state.1, remove_int(state.2, op.1)), noerr }
+    if kind == "reset" { return reset(state, op.1), noerr }
+    if kind == "end" {
+        for entry in state.1.clone() {
+            if entry.0 != op.1 {
+                for loan in entry.1 {
+                    if loan.0 == op.1 {
+                        owner_name := name_of(a, op.1.clone())
+                        return state, error_at(a, "E033", "a borrow of " + owner_name + " outlives its owner",
+                                "keep the owner in the outer scope or move or clone the owned value")
+                    }
+                }
+            }
+        }
+        return reset(state, op.1), noerr
+    }
+    if kind == "use" {
+        problem := check_moved(a, &state, (op.1.clone(), ""), "E038")
+        return state, problem
+    }
+    if kind == "access" { return access(a, state, (op.1, op.2), op.3) }
+    if kind == "borrow" {
+        origin := (op.1.clone(), op.2.clone())
+        moved := check_moved(a, &state, origin.clone(), "E030")
+        if moved != noerr { return state, moved }
+        loans, problem := origins(a, &state, origin, op.4.clone(), site)
+        if problem != noerr { return state, problem }
+        for loan in loans.clone() {
+            loan_moved := check_moved(a, &state, (loan.0.clone(), loan.1.clone()), "E030")
+            if loan_moved != noerr { return state, loan_moved }
+            conflict := conflicts(a, &state, &loan, op.3.clone(), if op.4 { "E031" } else { "E032" })
+            if conflict != noerr { return state, conflict }
+        }
+        return replace_loans(state, op.3, loans), noerr
+    }
+    if kind == "transfer" {
+        from := op.1.clone()
+        to := op.3.clone()
+        moved := check_moved(a, &state, (from.clone(), ""), "E038")
+        if moved != noerr { return state, moved }
+        loans, found := loans_of(&state.1, from.clone())
+        if !found {
+            return state, error_at(a, "E033", "the reference lacks a live owner",
+                    "borrow an owned local before using the reference")
+        }
+        if !op.4 {
+            any_mutable := false
+            for loan in loans.clone() { if loan.2 { any_mutable = true } }
+            derived, problem := origins(a, &state, (from.clone(), ""), any_mutable, site)
+            if problem != noerr { return state, problem }
+            loans = derived
+        }
+        for loan in loans.clone() {
+            conflict := conflicts(a, &state, &loan, from.clone(), if loan.2 { "E031" } else { "E032" })
+            if conflict != noerr { return state, conflict }
+        }
+        next := replace_loans(state, to.clone(), loans)
+        if op.4 && from != to {
+            next = reset(next, from.clone())
+            next = (insert_place(next.0, (from, "")), next.1, next.2)
+        }
+        return next, noerr
+    }
+    return state, noerr
+}
+
+# Keep only loans whose holder is live.
+func retain_live(state: State, live: &list<int>) State {
+    loans: Loans
+    for entry in state.1 {
+        if live.contains(entry.0.clone()) { loans.push(entry) }
+    }
+    return (state.0, loans, state.2)
+}
+
+# Merge other into state at a join. Returns the merged state, whether it
+# changed, a live holder with loans on one side only or -1, and a live holder
+# with shared loans on one side and mutable ones on the other or -1. The
+# soundness proof rules both out: the first may be read with no loans, and
+# the second would mix mutabilities in one entry.
+func merge(state: State, other: &State, live: &list<int>) (State, bool, int, int) {
+    moved := state.0
+    count := moved.len()
+    for place in other.0.clone() { moved = insert_place(moved, place) }
+    closed: list<int>
+    for var in state.2.clone() {
+        if other.2.contains(var.clone()) { closed.push(var) }
+    }
+    changed := moved.len() != count || closed.len() != state.2.len()
+    unbound := -1
+    mixed := -1
+    for entry in state.1.clone() {
+        if live.contains(entry.0.clone()) {
+            other_loans, other_found := loans_of(&other.1, entry.0.clone())
+            if !other_found { unbound = entry.0.clone() }
+        }
+    }
+    loans := state.1
+    for entry in other.1.clone() {
+        if live.contains(entry.0.clone()) {
+            existing, found := loans_of(&loans, entry.0.clone())
+            if !found { unbound = entry.0.clone() }
+            first_existing := existing.get(0)
+            first_other := entry.1.get(0)
+            if first_existing.is_some {
+                if first_other.is_some {
+                    if first_existing.value.2 != first_other.value.2 { mixed = entry.0.clone() }
+                }
+            }
+            size := existing.len()
+            for loan in entry.1 { existing = insert_loan(existing, loan) }
+            changed = changed || existing.len() != size
+            loans = set_loans(loans, entry.0, existing)
+        }
+    }
+    return (moved, loans, closed), changed, unbound, mixed
+}
+
+func analyze(a: &mut Analysis) err {
+    count := a.ops.len()
+    # Reference holders: the only variables that carry loans.
+    holder_flags: list<bool>
+    for index := 0; index < a.names.len(); index = index + 1 { holder_flags.push(false) }
+    for op in a.ops.clone() {
+        if op.0 == "borrow" || op.0 == "transfer" { holder_flags[op.3.clone()] = true }
+    }
+    predecessors: list<list<int>>
+    for index := 0; index < count; index = index + 1 {
+        empty: list<int>
+        predecessors.push(empty)
+    }
+    for from := 0; from < count; from = from + 1 {
+        found := a.successors.get(from.clone())
+        if found.is_some {
+            found_items := found.value
+            for to in found_items {
+                row := predecessors.get(to.clone())
+                if row.is_some {
+                    list := row.value
+                    list.push(from.clone())
+                    predecessors[to] = list
+                }
+            }
+        }
+    }
+    # Liveness of holders, to a fixed point.
+    live_in: list<list<int>>
+    for index := 0; index < count; index = index + 1 {
+        empty: list<int>
+        live_in.push(empty)
+    }
+    work: list<int>
+    for index := count - 1; index >= 0; index = index - 1 { work.push(index.clone()) }
+    head := 0
+    for step := 0; step < count * 256 + 16 && head < work.len(); step = step + 1 {
+        found_id := work.get(head.clone())
+        head = head + 1
+        id := if found_id.is_some { found_id.value } else { 0 }
+        live: list<int>
+        following := a.successors.get(id.clone())
+        if following.is_some {
+            following_items := following.value
+            for next in following_items {
+                row := live_in.get(next)
+                if row.is_some {
+                    row_items := row.value
+                    for var in row_items { live = insert_int(live, var) }
+                }
+            }
+        }
+        found_op := a.ops.get(id.clone())
+        op := if found_op.is_some { found_op.value } else { ("nop", 0, "", 0, false) }
+        if op.0 == "transfer" {
+            live = remove_int(live, op.3.clone())
+            if holder(&holder_flags, op.1.clone()) { live = insert_int(live, op.1.clone()) }
+        } else if op.0 == "borrow" {
+            live = remove_int(live, op.3.clone())
+            if holder(&holder_flags, op.1.clone()) { live = insert_int(live, op.1.clone()) }
+        } else if op.0 == "use" || op.0 == "access" {
+            if holder(&holder_flags, op.1.clone()) { live = insert_int(live, op.1.clone()) }
+        } else if op.0 == "reset" || op.0 == "end" {
+            live = remove_int(live, op.1.clone())
+        }
+        previous := live_in.get(id.clone())
+        if previous.is_some {
+            if previous.value != live {
+                live_in[id.clone()] = live
+                before_id := predecessors.get(id)
+                if before_id.is_some {
+                    before_id_items := before_id.value
+                    for from in before_id_items { work.push(from) }
+                }
+            }
+        }
+    }
+    # The seed runs both passes to a fixed point. A pass that stops early
+    # has not checked every state, so it must reject rather than accept (S3).
+    if head < work.len() { return budget_exceeded(a) }
+    # The forward pass, in the seed's worklist order.
+    entering: list<State>
+    present: list<bool>
+    for index := 0; index < count; index = index + 1 {
+        moved: list<Place>
+        loans: Loans
+        closed: list<int>
+        entering.push((moved, loans, closed))
+        present.push(index == 0)
+    }
+    queue: list<int> = [0]
+    head = 0
+    # A join that finds a live holder with loans on one side only, or with
+    # shared loans on one side and mutable ones on the other, rejects the
+    # function, after any error the seed reports for it.
+    unbound_holder := -1
+    mixed_holder := -1
+    unbound_span := a.span.clone()
+    for step := 0; step < count * 1024 + 16 && head < queue.len(); step = step + 1 {
+        found_id := queue.get(head.clone())
+        head = head + 1
+        id := if found_id.is_some { found_id.value } else { 0 }
+        found_state := entering.get(id.clone())
+        incoming := if found_state.is_some { found_state.value } else { entering_default() }
+        live := live_at(&live_in, id.clone())
+        state := retain_live(incoming, &live)
+        found_span := a.op_spans.get(id.clone())
+        if found_span.is_some { a.span = found_span.value }
+        found_op := a.ops.get(id.clone())
+        op := if found_op.is_some { found_op.value } else { ("nop", 0, "", 0, false) }
+        next_state, problem := apply(a, id.clone(), op, state)
+        if problem != noerr { return problem }
+        following := a.successors.get(id)
+        if following.is_some {
+            following_items := following.value
+            for next in following_items {
+                next_live := live_at(&live_in, next.clone())
+                if holder(&present, next.clone()) {
+                    found_join := entering.get(next.clone())
+                    join := if found_join.is_some { found_join.value } else { entering_default() }
+                    merged, changed, unbound, mixed := merge(join, &next_state, &next_live)
+                    if unbound >= 0 && unbound_holder < 0 && mixed_holder < 0 {
+                        unbound_holder = unbound
+                        unbound_span = a.span.clone()
+                    }
+                    if mixed >= 0 && unbound_holder < 0 && mixed_holder < 0 {
+                        mixed_holder = mixed
+                        unbound_span = a.span.clone()
+                    }
+                    entering[next.clone()] = merged
+                    if changed { queue.push(next) }
+                } else {
+                    entering[next.clone()] = retain_live(next_state.clone(), &next_live)
+                    present[next.clone()] = true
+                    queue.push(next)
+                }
+            }
+        }
+    }
+    if head < queue.len() { return budget_exceeded(a) }
+    for index := 0; index < count; index = index + 1 {
+        found_op := a.ops.get(index.clone())
+        op := if found_op.is_some { found_op.value } else { ("nop", 0, "", 0, false) }
+        if op.0 == "send" && holder(&present, index.clone()) {
+            found_state := entering.get(index.clone())
+            state := if found_state.is_some { found_state.value } else { entering_default() }
+            if state.2.contains(op.1.clone()) {
+                found_span := a.op_spans.get(index.clone())
+                if found_span.is_some { a.span = found_span.value }
+                owner_name := name_of(a, op.1.clone())
+                return error_at(a, "E037", owner_name + " is already closed",
+                        "send before closing the channel or guard the send with an open check")
+            }
+        }
+    }
+    if mixed_holder >= 0 {
+        a.span = unbound_span
+        owner_name := name_of(a, mixed_holder)
+        return error_at(a, "E041", owner_name + " holds shared and mutable loans on different paths",
+                "give the reference one type on every path")
+    }
+    if unbound_holder >= 0 {
+        a.span = unbound_span
+        owner_name := name_of(a, unbound_holder)
+        return error_at(a, "E033", owner_name + " may lack a live owner on some path",
+                "bind the reference on every path before using it")
+    }
+    return noerr
+}
+
+func budget_exceeded(a: &mut Analysis) err {
+    return error_at(a, "E203", "ownership analysis exceeded its finite budget",
+            "split the function into smaller functions")
+}
+
+func holder(flags: &list<bool>, var: int) bool {
+    found := flags.get(var)
+    if found.is_some { return found.value }
+    return false
+}
+
+func live_at(live_in: &list<list<int>>, id: int) list<int> {
+    found := live_in.get(id)
+    if found.is_some { return found.value }
+    empty: list<int>
+    return empty
+}
+
+func entering_default() State {
+    moved: list<Place>
+    loans: Loans
+    closed: list<int>
+    return (moved, loans, closed)
+}
+
+# ---------------------------------------------------------------------------
+# Entry
+
+# Check one body. `parameters` are the parameter names and `types` their
+# types. `mode` is "body" (statements from child `first` of `owner`) or
+# "return" (an anonymous function returning the expression `owner`).
+func check(nodes: &list<Node>, spans: &list<(int, int, bool)>, types: &list<str>, bindings: &list<str>,
+        parameters: list<str>, parameter_types: list<str>, mode: str, owner: int, first: int,
+        span: (int, int)) Problem {
+    b := Builder{
+        ops: [],
+        successors: [],
+        op_spans: [],
+        names: [],
+        scopes: [],
+        declared: [],
+        current: -1,
+        loops: [],
+        span: span.clone(),
+        prior: [],
+        branches: [],
+        heads: [],
+        places: [],
+        references: [],
+        tasks: [],
+        problem: passed(),
+    }
+    push_scope(&mut b)
+    b.current = new_node(&mut b, ("nop", 0, "", 0, false))
+    for name, index in parameters {
+        var := declare(&mut b, name.clone())
+        ty := if index < parameter_types.len() { parameter_types[index.clone()].clone() } else { "" }
+        if is_reference(ty.clone()) {
+            external := variable(&mut b, name)
+            emit(&mut b, ("borrow", external, "", var, ty.starts_with("&mut ")))
+        }
+    }
+    problem := lower(&mut b, nodes, spans, types, bindings, mode, owner, first)
+    if problem != noerr { return b.problem.clone() }
+    a := Analysis{
+        ops: b.ops.clone(),
+        successors: b.successors.clone(),
+        op_spans: b.op_spans.clone(),
+        names: b.names.clone(),
+        span: span,
+        problem: passed(),
+    }
+    analysis := analyze(&mut a)
+    if analysis != noerr { return a.problem.clone() }
+    return passed()
+}

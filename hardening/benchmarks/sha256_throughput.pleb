@@ -1,0 +1,19 @@
+import std/io
+
+import sha256
+
+func main() err {
+    data: list<byte>
+    for i := 0; i < 1024; i = i + 1 {
+        data.push(0x61)
+    }
+    total := 0
+    for round := 0; round < 5; round = round + 1 {
+        sum := sha256::digest(data.clone())
+        total = total + sum[0].to_str().len() + sum[31].to_str().len()
+        if round == 4 {
+            return io::print(sum[0].to_str() + " " + sum[1].to_str() + " " + total.to_str())
+        }
+    }
+    return noerr
+}

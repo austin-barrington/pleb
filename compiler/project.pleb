@@ -1,0 +1,307 @@
+import std/io
+import std/process
+import std/str
+
+import lexer
+import manifest
+import parser
+import paths
+
+# A unit names a range of imports in the graph's shared row list.
+# The path-to-unit map resolves those rows after all paths are complete.
+type Unit = (str, str, int, int)
+type Graph = (list<Unit>, list<(str, str)>, map<str, int>)
+# Each frame holds a range of rows in the append-only import list.
+type Frame = (str, str, int, int, int)
+type Manifest = (str, str, map<str, str>)
+
+func joined(root: str, child: str) str {
+    return paths::join(root, child)
+}
+
+func directory(path: str) str {
+    dir := paths::directory(path.clone())
+    if dir == "" {
+        if paths::is_absolute(path) { return "/" }
+        return "."
+    }
+    return dir
+}
+
+func locate_manifest(path: str) (str, str, err) {
+    bytes := path.bytes()
+    offset := 0
+    root := ""
+    manifest_path := ""
+    # A canonical path has one separator for each candidate directory.
+    # Walk it from the input file back to root without replacing the view.
+    for offset < bytes.len() {
+        separator := bytes.len() - 1 - offset.clone()
+        if paths::is_sep(lexer::at(&bytes, separator.clone())) {
+            drive_root := separator == 2 && bytes.len() >= 3 &&
+                    paths::is_drive_letter(lexer::at(&bytes, 0)) &&
+                    lexer::at(&bytes, 1) == 0x3a
+            parent := if drive_root {
+                path.slice(0, 3)
+            } else {
+                if separator == 0 { "/" } else { path.slice(0, separator.clone()) }
+            }
+            candidate := paths::join(parent.clone(), "pleb.toml")
+            found, lookup_error := io::canonical_file(candidate.clone())
+            if lookup_error != noerr { return "", "", error("%s: %s", candidate, lookup_error) }
+            if found.is_some {
+                root = parent
+                manifest_path = found.value
+                break
+            }
+        }
+        offset = offset + 1
+    }
+    return root, manifest_path, noerr
+}
+
+func pkg_cache_dir() str {
+    names    := ["PLEB_PKG_CACHE", "XDG_CACHE_HOME", "LOCALAPPDATA", "HOME"]
+    suffixes := ["", "/pleb/mod", "/pleb/mod", "/.cache/pleb/mod"]
+    for name, index in names {
+        values, problem := process::paths(name)
+        if problem != noerr { return "" }
+        if values.len() > 0 {
+            base := values[0].clone() + suffixes[index.clone()].clone()
+            if paths::is_absolute(base.clone()) { return base }
+            return ""
+        }
+    }
+    return ""
+}
+
+func resolve_mod_dir(
+    root:     str,
+    mod_path: str,
+    ver:      str,
+    replaces: &map<str, str>,
+    cache:    str
+) str {
+    rep := replaces.get(mod_path.clone())
+    if rep.is_some { return joined(root, rep.value) }
+    vendored := joined(joined(root, "vendor"), mod_path.clone())
+    if io::exists(vendored.clone()) { return vendored }
+    if cache != "" { return joined(cache, mod_path + "@" + ver) }
+    return vendored
+}
+
+func read_manifest(path: str, root_override: &map<str, str>) (Manifest, err) {
+    root, canonical, lookup_error := locate_manifest(path)
+    if lookup_error != noerr { return ("", "", map<str, str>{}), lookup_error }
+    if canonical == "" { return ("", "", root_override.clone()), noerr }
+    source, read_error := io::read_file(canonical.clone())
+    if read_error != noerr { return ("", "", map<str, str>{}), error("%s: %s", canonical, read_error) }
+    pkg_name, mod_path, pleb_ver, path_deps, ver_deps, replaces, parse_error := manifest::parse_v2(source)
+    if parse_error != noerr { return ("", "", map<str, str>{}), error("%s: %s", canonical, parse_error) }
+    deps := path_deps
+    cache := pkg_cache_dir()
+    for mpath in manifest::sort_strs(ver_deps.keys()) {
+        vopt := ver_deps.get(mpath.clone())
+        if vopt.is_some {
+            alias := manifest::module_alias(mpath.clone())
+            if alias != "" && !deps.get(alias.clone()).is_some {
+                ov := root_override.get(alias.clone())
+                if ov.is_some {
+                    deps.put(alias, ov.value)
+                } else {
+                    deps.put(alias, resolve_mod_dir(root.clone(), mpath, vopt.value, &replaces,
+                            cache.clone()))
+                }
+            }
+        }
+    }
+    for ok in root_override.keys() {
+        if !deps.get(ok.clone()).is_some {
+            ov := root_override.get(ok.clone())
+            if ov.is_some { deps.put(ok, ov.value) }
+        }
+    }
+    return (root, pkg_name, deps), noerr
+}
+
+# The module search considers regular files in order. An unreadable
+# metadata probe skips that candidate, as Path::is_file does in the seed.
+func module_file(path: str) (opt<str>, err) {
+    file, issue := io::canonical_file(path.clone())
+    if issue != noerr {
+        if io::exists(path) { return opt.none, issue }
+        return opt.none, noerr
+    }
+    return file, noerr
+}
+
+func candidates(base: str, relative: str) (opt<str>, err) {
+    # An empty suffix names the dependency itself. Both searches fall
+    # back to lib.pleb beneath the same selected module path.
+    module := if relative == "" { base.clone() } else { joined(base, relative.clone()) }
+    path := if relative == "" { module.clone() } else { module.clone() + ".pleb" }
+    file, issue := module_file(path)
+    if issue != noerr { return opt.none, issue }
+    if file.is_some { return file, noerr }
+    return module_file(joined(module, "lib.pleb"))
+}
+
+func search_roots(search: &list<str>, module: str) (str, err) {
+    selected := ""
+    for index := 0; index < search.len(); index = index + 1 {
+        path, problem := candidates(search[index.clone()].clone(), module.clone())
+        if problem != noerr { return "", problem }
+        if path.is_some {
+            selected = path.value
+            break
+        }
+    }
+    return selected, noerr
+}
+
+func candidate_file(base: str, relative: str) str {
+    if relative == "" { return base }
+    return joined(base, relative) + ".pleb"
+}
+
+func candidate_library(base: str, relative: str) str {
+    module := if relative == "" { base.clone() } else { joined(base, relative.clone()) }
+    return joined(module, "lib.pleb")
+}
+
+# The package and local candidates are listed first and probed in one
+# loop, as candidates would probe them. Building the names has no effect,
+# so listing later candidates before the first probe changes no outcome.
+func resolve(from: str, name: str, package: &Manifest, search: &list<str>, env_paths: &list<str>) (opt<str>, err) {
+    parts      := name.split("/")
+    first      := parts[0].clone()
+    relative   := str::join("/", parts.slice(1, parts.len()))
+    dependency := package.2.get(first.clone())
+    files: list<str>
+    libraries: list<str>
+    if dependency.is_some {
+        base := joined(package.0.clone(), dependency.value)
+        files.push(candidate_file(base.clone(), relative.clone()))
+        libraries.push(candidate_library(base, relative.clone()))
+    } else {
+        if package.0 != "" && package.1 == first {
+            files.push(candidate_file(package.0.clone(), relative.clone()))
+            libraries.push(candidate_library(package.0.clone(), relative.clone()))
+        }
+        if package.0 != "" && package.0 != from {
+            files.push(candidate_file(package.0.clone(), name.clone()))
+            libraries.push(candidate_library(package.0.clone(), name.clone()))
+        }
+        files.push(candidate_file(from.clone(), name.clone()))
+        libraries.push(candidate_library(from.clone(), name.clone()))
+    }
+    for index := 0; index < files.len(); index = index + 1 {
+        file, issue := module_file(files[index.clone()].clone())
+        if issue != noerr { return opt.none, issue }
+        if file.is_some { return file, noerr }
+        library, problem := module_file(libraries[index.clone()].clone())
+        if problem != noerr { return opt.none, problem }
+        if library.is_some { return library, noerr }
+    }
+    if dependency.is_some { return opt.none, noerr }
+    external, search_error := search_roots(search, name.clone())
+    if search_error != noerr { return opt.none, search_error }
+    if external != "" { return opt.some(external), noerr }
+    inherited, inherited_error := search_roots(env_paths, name)
+    if inherited_error != noerr { return opt.none, inherited_error }
+    if inherited != "" { return opt.some(inherited), noerr }
+    return opt.none, noerr
+}
+
+func prepare(path: str, search: &list<str>, env_paths: &list<str>,
+        root_override: &map<str, str>, rows: &mut list<(str, str)>) (Frame, err) {
+    source, source_error := io::read_file(path.clone())
+    if source_error != noerr { return ("", "", 0, 0, 0), error("%s: %s", path, source_error) }
+    imports, import_error := parser::import_paths(source.clone())
+    if import_error != noerr { return ("", "", 0, 0, 0), error("%s: %s", path, import_error) }
+    from := directory(path.clone())
+    package, manifest_error := read_manifest(path.clone(), root_override)
+    if manifest_error != noerr { return ("", "", 0, 0, 0), manifest_error }
+    first := rows.len()
+    # Each import has source bytes. The extra guard stops at the actual
+    # import count even when discarded comments or trivia precede EOF.
+    for index := 0; index < source.len(); index = index + 1 {
+        if index >= imports.len() { break }
+        name := imports[index.clone()].clone()
+        parts := name.split("/")
+        alias := parts[parts.len() - 1].clone()
+        # Standard and host modules have no filesystem target. The checker
+        # reports an unknown one, and a duplicate alias, at its import.
+        if parts[0] == "std" || parts[0] == "host" {
+            rows.push((name, ""))
+            continue
+        }
+        target, problem := resolve(from.clone(), name.clone(), &package, search, env_paths)
+        if problem != noerr { return ("", "", 0, 0, 0), error("%s: resolving %s: %s", path, name, problem) }
+        if target.is_some {
+            rows.push((alias, target.value))
+        } else {
+            return ("", "", 0, 0, 0), error("%s: E007 module %s is not defined", path, name)
+        }
+    }
+    return (path, source, first.clone(), rows.len(), first), noerr
+}
+
+func load(input: str, search: list<str>) (Graph, err) {
+    env_paths, env_error := process::paths("PLEB_PATH")
+    if env_error != noerr { return ([], [], map<str, int>{}), env_error }
+    entry, entry_error := io::canonical_file(input.clone())
+    if entry_error != noerr { return ([], [], map<str, int>{}), error("%s: %s", input, entry_error) }
+    entry_path := ""
+    if entry.is_some { entry_path = entry.value } else { return ([], [], map<str, int>{}), error("%s: expected a source file", input) }
+    empty_ov: map<str, str>
+    root_manifest, rm_err := read_manifest(entry_path.clone(), &empty_ov)
+    if rm_err != noerr { return ([], [], map<str, int>{}), rm_err }
+    root_override: map<str, str>
+    for dk in root_manifest.2.keys() {
+        dv := root_manifest.2.get(dk.clone())
+        if dv.is_some { root_override.put(dk, joined(root_manifest.0.clone(), dv.value)) }
+    }
+    imports: list<(str, str)>
+    first, first_error := prepare(entry_path, &search, &env_paths, &root_override, &mut imports)
+    if first_error != noerr { return ([], [], map<str, int>{}), first_error }
+    frames := [first]
+    units: list<Unit>
+    known: map<str, int>
+    for frames.len() != 0 {
+        current := frames[frames.len() - 1].clone()
+        cursor := current.4.clone()
+        if cursor == current.3 {
+            frames.pop()
+            known.put(current.0.clone(), units.len())
+            units.push((current.0, current.1, current.2, current.3))
+            continue
+        }
+        child := imports[cursor.clone()].1.clone()
+        if child == "" || known.get(child.clone()).is_some {
+            current.4 = cursor + 1
+            frames.pop()
+            frames.push(current)
+            continue
+        }
+        cyclic := false
+        for row := 0; row < frames.len(); row = row + 1 {
+            if frames[row.clone()].0 == child {
+                cyclic = true
+                break
+            }
+        }
+        if cyclic {
+            trail := ""
+            for row := 0; row < frames.len(); row = row + 1 {
+                trail = trail + frames[row.clone()].0 + " -> "
+            }
+            return ([], [], map<str, int>{}), error("E007: cyclic imports: %s", trail + child)
+        }
+        if frames.len() >= 128 { return ([], [], map<str, int>{}), error("%s: E007: import nesting exceeds 128 modules", child) }
+        dependency, load_error := prepare(child, &search, &env_paths, &root_override, &mut imports)
+        if load_error != noerr { return ([], [], map<str, int>{}), load_error }
+        frames.push(dependency)
+    }
+    return (units, imports, known), noerr
+}

@@ -1,0 +1,289 @@
+# RGBA software pixel buffer, clipping, primitives, and alpha-blended sprite blitting.
+
+import std/math/bits
+
+# 8-bit per channel RGBA color.
+struct Color {
+    r: byte,
+    g: byte,
+    b: byte,
+    a: byte,
+}
+
+# Integer axis-aligned rectangle.
+struct Rect {
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+}
+
+# Contiguous row-major RGBA pixel buffer (4 bytes per pixel: R, G, B, A).
+struct Rgba {
+    width:  int,
+    height: int,
+    pixels: list<byte>,
+}
+
+# Pure helper: row stride in bytes for an RGBA image of width w.
+func stride_bytes(width: int) int {
+    if width <= 0 { return 0 }
+    return width * 4
+}
+
+# Pure helper: total buffer byte count for an RGBA image of dimensions (w, h).
+func buffer_bytes(width: int, height: int) int {
+    if width <= 0 || height <= 0 { return 0 }
+    return width * height * 4
+}
+
+# Pure helper: byte offset of pixel (x, y) in row-major RGBA storage.
+func pixel_offset(width: int, x: int, y: int) int {
+    return (y * width + x) * 4
+}
+
+# Pure helper: returns true when (x, y) lies strictly inside [0, w) x [0, h).
+func in_bounds(width: int, height: int, x: int, y: int) bool {
+    return x >= 0 && x < width && y >= 0 && y < height
+}
+
+# Pure helper: clamps coordinate v into [0, limit].
+func clamp_coord(v: int, limit: int) int {
+    if limit <= 0 { return 0 }
+    if v < 0 { return 0 }
+    if v > limit { return limit }
+    return v
+}
+
+# Pure helper: integer alpha blend of src over dst with alpha in 0..255.
+func blend_channel(dst: int, src: int, alpha: int) int {
+    if alpha <= 0 { return dst }
+    if alpha >= 255 { return src }
+    return (src * alpha.clone() + dst * (255 - alpha)) / 255
+}
+
+# Constructs a Color from integer channels (masked to 0..255).
+func rgba(r: int, g: int, b: int, a: int) Color {
+    return Color{r: bits::low_byte(r), g: bits::low_byte(g), b: bits::low_byte(b),
+            a: bits::low_byte(a)}
+}
+
+# Allocates a new RGBA pixel buffer filled with transparent black (0, 0, 0, 0).
+func new_rgba(width: int, height: int) (Rgba, err) {
+    if width <= 0 || height <= 0 || width > 16384 || height > 16384 {
+        return Rgba{width: 0, height: 0, pixels: []}, error("image: dimensions out of range")
+    }
+    total := buffer_bytes(width.clone(), height.clone())
+    buf: list<byte>
+    for i := 0; i < total; i = i + 1 { buf.push(0x00) }
+    return Rgba{width: width, height: height, pixels: buf}, noerr
+}
+
+# Fills the entire RGBA image with color c.
+func clear(img: &mut Rgba, c: Color) {
+    n := img.pixels.len()
+    for i := 0; i + 3 < n; i = i + 4 {
+        img.pixels[i.clone()] = c.r.clone()
+        img.pixels[i.clone() + 1] = c.g.clone()
+        img.pixels[i.clone() + 2] = c.b.clone()
+        img.pixels[i + 3] = c.a.clone()
+    }
+}
+
+# Sets pixel (x, y) to color c (clipped silently if out of bounds).
+func set_pixel(img: &mut Rgba, x: int, y: int, c: Color) {
+    if !in_bounds(img.width.clone(), img.height.clone(), x.clone(), y.clone()) { return }
+    off := pixel_offset(img.width.clone(), x, y)
+    img.pixels[off.clone()] = c.r
+    img.pixels[off.clone() + 1] = c.g
+    img.pixels[off.clone() + 2] = c.b
+    img.pixels[off + 3] = c.a
+}
+
+# Alpha-blends color c over pixel (x, y).
+func blend_pixel(img: &mut Rgba, x: int, y: int, c: Color) {
+    if !in_bounds(img.width.clone(), img.height.clone(), x.clone(), y.clone()) { return }
+    a := bits::byte_to_int(c.a.clone())
+    if a == 0 { return }
+    off := pixel_offset(img.width.clone(), x, y)
+    if a == 255 {
+        img.pixels[off.clone()] = c.r
+        img.pixels[off.clone() + 1] = c.g
+        img.pixels[off.clone() + 2] = c.b
+        img.pixels[off + 3] = 0xff
+        return
+    }
+    dr := bits::byte_to_int(img.pixels[off.clone()].clone())
+    dg := bits::byte_to_int(img.pixels[off.clone() + 1].clone())
+    db := bits::byte_to_int(img.pixels[off.clone() + 2].clone())
+    img.pixels[off.clone()] = bits::low_byte(blend_channel(dr, bits::byte_to_int(c.r), a.clone()))
+    img.pixels[off.clone() + 1] = bits::low_byte(blend_channel(dg, bits::byte_to_int(c.g),
+            a.clone()))
+    img.pixels[off.clone() + 2] = bits::low_byte(blend_channel(db, bits::byte_to_int(c.b), a))
+    img.pixels[off + 3] = 0xff
+}
+
+# Reads pixel (x, y), returning transparent black when out of bounds.
+func get_pixel(img: &Rgba, x: int, y: int) Color {
+    if !in_bounds(img.width.clone(), img.height.clone(), x.clone(), y.clone()) {
+        return rgba(0, 0, 0, 0)
+    }
+    off := pixel_offset(img.width.clone(), x, y)
+    return Color{
+            r: img.pixels[off.clone()].clone(),
+            g: img.pixels[off.clone() + 1].clone(),
+            b: img.pixels[off.clone() + 2].clone(),
+            a: img.pixels[off + 3].clone(),
+    }
+}
+
+# Fills an axis-aligned rectangle clipped to the image bounds.
+func fill_rect(img: &mut Rgba, x: int, y: int, w: int, h: int, c: Color) {
+    if w <= 0 || h <= 0 { return }
+    x0 := clamp_coord(x.clone(), img.width.clone())
+    y0 := clamp_coord(y.clone(), img.height.clone())
+    x1 := clamp_coord(x + w, img.width.clone())
+    y1 := clamp_coord(y + h, img.height.clone())
+    a  := bits::byte_to_int(c.a.clone())
+    for py := y0; py < y1; py = py + 1 {
+        row_base := py.clone() * img.width.clone() * 4
+        for px := x0.clone(); px < x1; px = px + 1 {
+            if a == 255 {
+                off := row_base.clone() + px.clone() * 4
+                img.pixels[off.clone()] = c.r.clone()
+                img.pixels[off.clone() + 1] = c.g.clone()
+                img.pixels[off.clone() + 2] = c.b.clone()
+                img.pixels[off + 3] = 0xff
+            } else {
+                blend_pixel(img, px.clone(), py.clone(), c.clone())
+            }
+        }
+    }
+}
+
+# Draws a filled circle centered at (cx, cy) with integer radius r.
+func fill_circle(img: &mut Rgba, cx: int, cy: int, radius: int, c: Color) {
+    if radius <= 0 { return }
+    r2 := radius.clone() * radius.clone()
+    y0 := clamp_coord(cy.clone() - radius.clone(), img.height.clone())
+    y1 := clamp_coord(cy.clone() + radius.clone() + 1, img.height.clone())
+    x0 := clamp_coord(cx.clone() - radius.clone(), img.width.clone())
+    x1 := clamp_coord(cx.clone() + radius + 1, img.width.clone())
+    for py := y0; py < y1; py = py + 1 {
+        dy  := py.clone() - cy.clone()
+        dy2 := dy.clone() * dy
+        for px := x0.clone(); px < x1; px = px + 1 {
+            dx := px.clone() - cx.clone()
+            if dx.clone() * dx + dy2 <= r2 {
+                blend_pixel(img, px.clone(), py.clone(), c.clone())
+            }
+        }
+    }
+}
+
+# Draws a 1-pixel line segment from (x0, y0) to (x1, y1) using Bresenham's algorithm.
+func draw_line(img: &mut Rgba, x0: int, y0: int, x1: int, y1: int, c: Color) {
+    dx      := if x1 >= x0 { x1.clone() - x0.clone() } else { x0.clone() - x1.clone() }
+    dy      := if y1 >= y0 { y1.clone() - y0.clone() } else { y0.clone() - y1.clone() }
+    sx      := if x0 < x1 { 1 } else { -1 }
+    sy      := if y0 < y1 { 1 } else { -1 }
+    err_acc := dx.clone() - dy.clone()
+    cx      := x0
+    cy      := y0
+    steps   := dx.clone() + dy.clone() + 1
+    for s := 0; s < steps; s = s + 1 {
+        blend_pixel(img, cx.clone(), cy.clone(), c.clone())
+        if cx == x1 && cy == y1 { break }
+        e2 := err_acc.clone() * 2
+        if e2 > 0 - dy {
+            err_acc = err_acc - dy.clone()
+            cx = cx + sx.clone()
+        }
+        if e2 < dx {
+            err_acc = err_acc + dx.clone()
+            cy = cy + sy.clone()
+        }
+    }
+}
+
+# Alpha-blits sprite src onto dst with top-left corner at (dx, dy).
+func blit(dst: &mut Rgba, src: &Rgba, dx: int, dy: int) {
+    for sy := 0; sy < src.height; sy = sy + 1 {
+        ty := dy.clone() + sy.clone()
+        if ty < 0 || ty >= dst.height { continue }
+        for sx := 0; sx < src.width; sx = sx + 1 {
+            tx := dx.clone() + sx.clone()
+            if tx < 0 || tx >= dst.width { continue }
+            c := get_pixel(src, sx.clone(), sy.clone())
+            blend_pixel(dst, tx, ty.clone(), c)
+        }
+    }
+}
+
+law stride_nonpos_zero {
+    for w: int: if w <= 0 { stride_bytes(w) == 0 } else { stride_bytes(w) == w * 4 }
+}
+proof {
+    case w <= 0 {
+        done
+    }
+    case w > 0 {
+        done
+    }
+}
+
+law buffer_bytes_samples {
+    buffer_bytes(0, 10) == 0 && buffer_bytes(10, 0) == 0 &&
+            buffer_bytes(640, 480) == 1228800 && stride_bytes(640) == 2560
+}
+proof {
+    done
+}
+
+law pixel_offset_origin_zero {
+    for w: int: pixel_offset(w, 0, 0) == 0
+}
+proof {
+    done
+}
+
+law in_bounds_rejects_negative {
+    for w: int, h: int, x: int, y: int: if x < 0 { !in_bounds(w, h, x, y) } else { true }
+}
+proof {
+    case x < 0 {
+        done
+    }
+    case x >= 0 {
+        done
+    }
+}
+
+law clamp_coord_idempotent {
+    for v: int, lim: int: clamp_coord(clamp_coord(v, lim), lim) == clamp_coord(v, lim)
+}
+proof {
+    case lim <= 0 {
+        done
+    }
+    case lim > 0 {
+        case v < 0 {
+            done
+        }
+        case v >= 0 {
+            case v > lim {
+                done
+            }
+            case v <= lim {
+                done
+            }
+        }
+    }
+}
+
+law blend_channel_endpoints {
+    for dst: int, src: int: blend_channel(dst, src, 0) == dst && blend_channel(dst, src, 255) == src
+}
+proof {
+    done
+}

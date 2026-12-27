@@ -1,0 +1,19 @@
+import host/io
+
+func print(text: str) err { return io::print(text) }
+func eprint(text: str) err { return io::eprint(text) }
+func input() (str, err) { return io::input() }
+func read_file(path: str) (str, err) { return io::read_file(path) }
+func read_bytes(path: str) (list<byte>, err) { return io::read_bytes(path) }
+func write_file(path: str, content: str) err { return io::write_file(path, content) }
+func create_bytes(path: str, content: list<byte>) err { return io::create_bytes(path, content) }
+func create_executable(path: str, content: list<byte>) err { return io::create_executable(path, content) }
+func append_file(path: str, content: str) err { return io::append_file(path, content) }
+func exists(path: str) bool { return io::exists(path) }
+func canonical_file(path: str) (opt<str>, err) { return io::canonical_file(path) }
+func remove(path: str) err { return io::remove(path) }
+func rename(from: str, to: str) err { return io::rename(from, to) }
+func create_dir(path: str) err { return io::create_dir(path) }
+func remove_dir(path: str) err { return io::remove_dir(path) }
+func list_dir(path: str) (list<str>, err) { return io::list_dir(path) }
+func kind(path: str, follow: bool) str { return io::kind(path, follow) }

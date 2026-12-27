@@ -1,0 +1,184 @@
+# RFC 1952 GZIP compression/decompression and IEEE 802.3 CRC-32 checksums.
+
+import std/compress/flate
+import std/encoding/binary
+import std/math/bits
+
+# Pure helper: validates RFC 1952 gzip header magic bytes (0x1f, 0x8b) and CM=8 (DEFLATE).
+func valid_gzip_header(id1: int, id2: int, cm: int, flg: int) bool {
+    return id1 == 31 && id2 == 139 && cm == 8 && flg >= 0 && flg < 32
+}
+
+# Pure helper: checks whether gzip header flag bit `bit_mask` is set (for single-bit masks).
+func isize_mod32(length: int) int {
+    r := length % 4294967296
+    if r < 0 { return r + 4294967296 }
+    return r
+}
+
+# Pure helper: checks minimum gzip stream length (10-byte header + 8-byte trailer = 18 bytes).
+func min_gzip_len_ok(n: int) bool {
+    return n >= 18
+}
+
+# Builds the 256-entry IEEE 802.3 CRC-32 lookup table (polynomial 0xEDB88320).
+func crc32_table() list<int> {
+    tbl: list<int>
+    for i := 0; i < 256; i = i + 1 {
+        c := i.clone()
+        for b := 0; b < 8; b = b + 1 {
+            if bits::bit_and(c.clone(), 1) == 1 {
+                c = bits::bit_xor(bits::shr(c, 1), 3988292384)
+            } else {
+                c = bits::shr(c, 1)
+            }
+        }
+        tbl.push(bits::bit_and(c, 4294967295))
+    }
+    return tbl
+}
+
+# Computes the IEEE 802.3 CRC-32 checksum of data (standard gzip / PNG / ZIP CRC-32).
+func crc32(data: &list<byte>) int {
+    tbl := crc32_table()
+    crc := 4294967295
+    for i := 0; i < data.len(); i = i + 1 {
+        b   := bits::byte_to_int(data[i.clone()].clone())
+        idx := bits::bit_and(bits::bit_xor(crc.clone(), b), 255)
+        crc = bits::bit_xor(tbl[idx].clone(), bits::shr(crc, 8))
+    }
+    return bits::bit_and(bits::bit_xor(crc, 4294967295), 4294967295)
+}
+
+# Compresses src into an RFC 1952 GZIP stream at the given level (0..9).
+func compress_level(src: list<byte>, level: int) (list<byte>, err) {
+    crc   := crc32(&src)
+    isize := isize_mod32(src.len())
+    defl, problem := flate::compress_level(src, level)
+    if problem != noerr { return [], problem }
+    # RFC 1952 10-byte header: ID1=0x1f, ID2=0x8b, CM=8, FLG=0, MTIME=0, XFL=0, OS=255.
+    out: list<byte> = [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]
+    for b in defl { out.push(b) }
+    for b in binary::put_u32_le(crc) { out.push(b) }
+    for b in binary::put_u32_le(isize) { out.push(b) }
+    return out, noerr
+}
+
+# Compresses src into an RFC 1952 GZIP stream at default level 6.
+func compress(src: list<byte>) list<byte> {
+    out, problem := compress_level(src, 6)
+    if problem != noerr { return [] }
+    return out
+}
+
+# Decompresses an RFC 1952 GZIP stream, verifying header, CRC-32, and ISIZE.
+func decompress(src: list<byte>) (list<byte>, err) {
+    n := src.len()
+    if !min_gzip_len_ok(n.clone()) { return [], error("gzip: stream too short") }
+    id1 := bits::byte_to_int(src[0].clone())
+    id2 := bits::byte_to_int(src[1].clone())
+    cm  := bits::byte_to_int(src[2].clone())
+    flg := bits::byte_to_int(src[3].clone())
+    if !valid_gzip_header(id1, id2, cm, flg.clone()) {
+        return [], error("gzip: invalid header or reserved flags")
+    }
+    pos := 10
+    # FEXTRA (bit 2 = 4)
+    if bits::bit_and(flg.clone(), 4) != 0 {
+        if pos + 2 > n - 8 { return [], error("gzip: truncated FEXTRA length") }
+        xlen, xerr := binary::u16_le(&src, pos.clone())
+        if xerr != noerr { return [], xerr }
+        pos = pos + 2 + xlen
+        if pos > n - 8 { return [], error("gzip: truncated FEXTRA payload") }
+    }
+    # FNAME (bit 3 = 8)
+    if bits::bit_and(flg.clone(), 8) != 0 {
+        for pos < n - 8 && src[pos.clone()] != 0x00 { pos = pos + 1 }
+        if pos >= n - 8 { return [], error("gzip: unterminated FNAME") }
+        pos = pos + 1
+    }
+    # FCOMMENT (bit 4 = 16)
+    if bits::bit_and(flg.clone(), 16) != 0 {
+        for pos < n - 8 && src[pos.clone()] != 0x00 { pos = pos + 1 }
+        if pos >= n - 8 { return [], error("gzip: unterminated FCOMMENT") }
+        pos = pos + 1
+    }
+    # FHCRC (bit 1 = 2)
+    if bits::bit_and(flg, 2) != 0 {
+        if pos + 2 > n - 8 { return [], error("gzip: truncated FHCRC") }
+        pos = pos + 2
+    }
+    if pos >= n - 8 { return [], error("gzip: missing deflate payload") }
+    payload: list<byte>
+    for i := pos; i < n - 8; i = i + 1 { payload.push(src[i.clone()].clone()) }
+    plain, derr := flate::decompress(payload)
+    if derr != noerr { return [], derr }
+    want_crc, cerr := binary::u32_le(&src, n.clone() - 8)
+    if cerr != noerr { return [], cerr }
+    want_size, serr := binary::u32_le(&src, n - 4)
+    if serr != noerr { return [], serr }
+    if crc32(&plain) != want_crc { return [], error("gzip: CRC-32 checksum mismatch") }
+    if isize_mod32(plain.len()) != want_size { return [], error("gzip: ISIZE length mismatch") }
+    return plain, noerr
+}
+
+law gzip_magic_valid {
+    valid_gzip_header(31, 139, 8, 0) && valid_gzip_header(31, 139, 8, 8) &&
+            valid_gzip_header(31, 139, 8, 31)
+}
+proof {
+    done
+}
+
+law gzip_rejects_bad_magic {
+    for flg: int: !valid_gzip_header(30, 139, 8, flg) && !valid_gzip_header(31, 140, 8, flg)
+}
+proof {
+    done
+}
+
+law gzip_rejects_reserved_flags {
+    for flg: int: if flg >= 32 { !valid_gzip_header(31, 139, 8, flg) } else { true }
+}
+proof {
+    case flg >= 32 {
+        done
+    }
+    case flg < 32 {
+        done
+    }
+}
+
+law gzip_rejects_bad_method {
+    for cm: int, flg: int: if cm != 8 { !valid_gzip_header(31, 139, cm, flg) } else { true }
+}
+proof {
+    case cm == 8 {
+        done
+    }
+    case cm != 8 {
+        done
+    }
+}
+
+law min_gzip_len_boundary {
+    !min_gzip_len_ok(0) && !min_gzip_len_ok(17) && min_gzip_len_ok(18) && min_gzip_len_ok(100)
+}
+proof {
+    done
+}
+
+law isize_mod32_cases {
+    for n: int: if n % 4294967296 >= 0 { isize_mod32(n) == n % 4294967296 } else {
+        isize_mod32(n) ==
+                n % 4294967296 + 4294967296
+    }
+}
+proof {
+    case n % 4294967296 < 0 {
+        done
+    }
+    case n % 4294967296 >= 0 {
+        done
+    }
+}

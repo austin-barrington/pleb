@@ -1,0 +1,305 @@
+# Per-function Mach-O 64-bit executable writer for macos-aarch64 and macos-x86_64.
+# Emits __PAGEZERO, __TEXT (__text), __DATA (__got, __data), __LINKEDIT with
+# LC_DYLD_CHAINED_FIXUPS (DYLD_CHAINED_PTR_64_OFFSET), LC_DYLD_EXPORTS_TRIE,
+# LC_BUILD_VERSION (macOS 13.0), LC_MAIN, and ad-hoc SHA-256 LC_CODE_SIGNATURE.
+
+import binary
+import sha256
+
+const base      = 4294967296
+const entry     = 4096
+const hash_page = 4096
+
+type Block = (str, list<byte>, list<(str, int, str)>)
+
+func align_up(value: int, align: int) int {
+    step := align.clone()
+    if align != 0 {
+        rem := value.clone() % align
+        if rem == 0 { return value }
+        return value + (step - rem)
+    }
+    return value
+}
+
+func zero_bytes(count: int) list<byte> {
+    bytes: list<byte>
+    for i := 0; i < count; i = i + 1 { bytes.push(0x00) }
+    return bytes
+}
+
+func pad(bytes: &mut list<byte>, limit: int) {
+    for bytes.len() < limit { bytes.push(0x00) }
+}
+
+func fixed_name(name: str) list<byte> {
+    bytes := name.bytes()
+    pad(&mut bytes, 16)
+    return bytes
+}
+
+func macos_imports(target: str) list<(str, str)> {
+    x64 := target == "macos-x86_64"
+    return [
+            ("_mmap", "_mmap"),
+            ("_munmap", "_munmap"),
+            ("___error", "___error"),
+            ("_open", "_open"),
+            ("_close", "_close"),
+            ("_read", "_read"),
+            ("_write", "_write"),
+            ("_stat", if x64 { "_stat$INODE64" } else { "_stat" }),
+            ("_fstat", if x64 { "_fstat$INODE64" } else { "_fstat" }),
+            ("_lstat", if x64 { "_lstat$INODE64" } else { "_lstat" }),
+            ("_fchmod", "_fchmod"),
+            ("_fcntl", "_fcntl"),
+            ("_unlink", "_unlink"),
+            ("_rename", "_rename"),
+            ("_mkdir", "_mkdir"),
+            ("_rmdir", "_rmdir"),
+            ("_opendir", "_opendir"),
+            ("_readdir", if x64 { "_readdir$INODE64" } else { "_readdir" }),
+            ("_closedir", "_closedir"),
+            ("_getcwd", "_getcwd"),
+            ("__exit", "__exit"),
+            ("_pipe", "_pipe"),
+            ("_poll", "_poll"),
+            ("_fork", "_fork"),
+            ("_dup2", "_dup2"),
+            ("_execve", "_execve"),
+            ("_wait4", "_wait4"),
+            ("__NSGetExecutablePath", "__NSGetExecutablePath"),
+            ("_clock_gettime", "_clock_gettime"),
+            ("_nanosleep", "_nanosleep"),
+            ("_arc4random_buf", "_arc4random_buf"),
+            ("_pthread_create", "_pthread_create"),
+            ("_pthread_detach", "_pthread_detach"),
+            ("___ulock_wait", "___ulock_wait"),
+            ("___ulock_wake", "___ulock_wake"),
+    ]
+}
+
+func target_params(target: str) (int, int, int, err) {
+    if target == "macos-x86_64" { return 0x1000007, 3, 4096, noerr }
+    if target == "macos-aarch64" { return 0x100000c, 0, 16384, noerr }
+    return 0, 0, 0, error("unsupported target %s", target)
+}
+
+# Build text alignment pad + __DATA blocks (contiguous GOT chained-bind slots,
+# rt.globals_ptr, and page padding). Returns (extra_blocks, text_end, data_end, got_count).
+func data_blocks(target: str, text_len: int, page_size: int) ((list<Block>, int, int, int), err) {
+    imports  := macos_imports(target)
+    text_end := align_up(entry + text_len.clone(), page_size.clone())
+    pad_len  := text_end.clone() - (entry + text_len)
+    blocks: list<Block>
+    blocks.push(("rt.macho_pad", zero_bytes(pad_len), []))
+    n := imports.len()
+    for imp, i in imports {
+        next_stride := if i.clone() + 1 < n { 2 * 524288 } else { 0 }
+        hi          := next_stride + 2147483648
+        slot_bytes, pack_err := binary::little_endian([(i, 4), (hi, 4)])
+        if pack_err != noerr { return ([], 0, 0, 0), pack_err }
+        blocks.push(("got." + imp.0, slot_bytes, []))
+    }
+    blocks.push(("rt.globals_ptr", zero_bytes(8), []))
+    raw_data_len := n.clone() * 8 + 8
+    data_size    := align_up(raw_data_len.clone(), page_size)
+    blocks.push(("rt.data_pad", zero_bytes(data_size.clone() - raw_data_len), []))
+    return (blocks, text_end.clone(), text_end + data_size, n), noerr
+}
+
+func chained_fixups_blob(target: str, data_fileoff: int, page_size: int) (list<byte>, err) {
+    imports        := macos_imports(target)
+    n              := imports.len()
+    starts_offset  := 32
+    seg_off        := 24
+    imports_offset := starts_offset + seg_off + 24
+    symbols_offset := imports_offset + n.clone() * 4
+    sym_bytes: list<byte> = [0x00]
+    imp_bytes: list<byte>
+    for imp in imports {
+        name_off  := sym_bytes.len()
+        entry_val := 1 + name_off * 512
+        packed, err1 := binary::little_endian([(entry_val, 4)])
+        if err1 != noerr { return [], err1 }
+        for b in packed { imp_bytes.push(b) }
+        for b in imp.1.bytes() { sym_bytes.push(b) }
+        sym_bytes.push(0x00)
+    }
+    head, err2 := binary::little_endian([
+            (0, 4),  # fixups_version
+            (starts_offset, 4),
+            (imports_offset, 4),
+            (symbols_offset, 4),
+            (n, 4),  # imports_count
+            (1, 4),  # DYLD_CHAINED_IMPORT
+            (0, 4),  # uncompressed symbols
+            (0, 4),  # pad to 32
+            (4, 4),  # seg_count (__PAGEZERO, __TEXT, __DATA, __LINKEDIT)
+            (0, 4),
+            (0, 4),
+            (seg_off, 4),  # __DATA starts offset from starts_offset
+            (0, 4),
+            (0, 4),  # pad to seg_off=24
+            (24, 4),  # dyld_chained_starts_in_segment size
+            (page_size, 2),
+            (6, 2),  # DYLD_CHAINED_PTR_64_OFFSET
+            (data_fileoff, 8),  # segment_offset
+            (0, 4),  # max_valid_pointer
+            (1, 2),  # page_count
+            (0, 2),  # page_start[0] = 0
+            ])
+    if err2 != noerr { return [], err2 }
+    blob := head + imp_bytes + sym_bytes
+    for blob.len() % 8 != 0 { blob.push(0x00) }
+    return blob, noerr
+}
+
+func section_cmd(
+    sectname: str,
+    segname:  str,
+    addr:     int,
+    size:     int,
+    offset:   int,
+    align:    int,
+    flags:    int
+) (list<byte>, err) {
+    tail, err1 := binary::little_endian([
+            (addr, 8), (size, 8), (offset, 4), (align, 4),
+            (0, 4), (0, 4), (flags, 4), (0, 4), (0, 4), (0, 4),
+            ])
+    if err1 != noerr { return [], err1 }
+    return fixed_name(sectname) + fixed_name(segname) + tail, noerr
+}
+
+func segment_cmd(
+    name:       str,
+    address:    int,
+    size:       int,
+    offset:     int,
+    length:     int,
+    protection: int,
+    sections:   list<byte>,
+    nsects:     int
+) (list<byte>, err) {
+    cmdsize := 72 + sections.len()
+    head, err1 := binary::little_endian([(0x19, 4), (cmdsize, 4)])
+    if err1 != noerr { return [], err1 }
+    tail, err2 := binary::little_endian([
+            (address, 8), (size, 8), (offset, 8), (length, 8),
+            (protection.clone(), 4), (protection, 4), (nsects, 4), (0, 4),
+            ])
+    if err2 != noerr { return [], err2 }
+    return head + fixed_name(name) + tail + sections, noerr
+}
+
+func load_path(kind: int, size: int, fields: list<(int, int)>, path: str) (list<byte>, err) {
+    header, problem := binary::little_endian([(kind, 4), (size.clone(), 4)] + fields)
+    if problem != noerr { return [], problem }
+    command := header + path.bytes()
+    pad(&mut command, size)
+    return command, noerr
+}
+
+func same_page(data: &list<byte>, left: int, right: int) bool {
+    for i := 0; i < hash_page; i = i + 1 {
+        if data[left.clone() + i.clone()] != data[right.clone() + i] { return false }
+    }
+    return true
+}
+
+func code_directory(total_len: int, signature_size: int, hashes: list<byte>) list<byte> {
+    ident: list<byte> = "pleb".bytes() + [0x00]
+    slots := total_len.clone() / hash_page
+    directory: list<byte>
+    fields: list<int> = [
+            0xfade0cc0, signature_size.clone(), 1, 0, 20,
+            0xfade0c02, signature_size - 20, 0x20400, 2, 88 + ident.len(),
+            88, 0, slots, total_len.clone(), 0x2002000c, 0, 0, 0, 0,
+    ]
+    for field in fields { sha256::append_big_endian(&mut directory, field, 4) }
+    bounds: list<int> = [0, 0, total_len, 1]
+    for bound in bounds { sha256::append_big_endian(&mut directory, bound, 8) }
+    return directory + ident + hashes
+}
+
+func image(
+    target:    str,
+    linked:    list<byte>,
+    text_end:  int,
+    data_end:  int,
+    got_count: int
+) (list<byte>, err) {
+    cpu, subtype, page_size, target_err := target_params(target.clone())
+    if target_err != noerr { return [], target_err }
+    data_size := data_end.clone() - text_end.clone()
+    fixups, fix_err := chained_fixups_blob(target, text_end.clone(), page_size.clone())
+    if fix_err != noerr { return [], fix_err }
+    exports_off  := data_end.clone() + fixups.len()
+    exports_size := 8
+    sig_off      := align_up(exports_off.clone() + exports_size.clone(), hash_page)
+    sig_size     := 113 + 32 * (sig_off.clone() / hash_page)
+    link_vmsize  := align_up((sig_off.clone() - data_end.clone()) + sig_size.clone(), page_size)
+    link_fsize   := (sig_off.clone() - data_end.clone()) + sig_size.clone()
+    text_sect, ts_err := section_cmd("__text", "__TEXT", base + entry, text_end.clone() - entry,
+            entry, 4, 0x80000400)
+    if ts_err != noerr { return [], ts_err }
+    got_size := got_count * 8
+    got_sect, gs_err := section_cmd("__got", "__DATA", base + text_end.clone(), got_size.clone(),
+            text_end.clone(), 3, 6)
+    if gs_err != noerr { return [], gs_err }
+    data_sect, ds_err := section_cmd("__data", "__DATA", base + text_end.clone() + got_size.clone(),
+            data_size.clone() - got_size.clone(), text_end.clone() + got_size, 3, 0)
+    if ds_err != noerr { return [], ds_err }
+    pagezero, pz_err := segment_cmd("__PAGEZERO", 0, base, 0, 0, 0, [], 0)
+    if pz_err != noerr { return [], pz_err }
+    text_seg, tx_err := segment_cmd("__TEXT", base, text_end.clone(), 0, text_end.clone(), 5,
+            text_sect, 1)
+    if tx_err != noerr { return [], tx_err }
+    data_seg, dt_err := segment_cmd("__DATA", base + text_end.clone(), data_size.clone(),
+            text_end.clone(), data_size, 3, got_sect + data_sect, 2)
+    if dt_err != noerr { return [], dt_err }
+    link_seg, lk_err := segment_cmd("__LINKEDIT", base + data_end.clone(), link_vmsize,
+            data_end.clone(), link_fsize, 1, [], 0)
+    if lk_err != noerr { return [], lk_err }
+    dylinker, dl_err := load_path(0xe, 32, [(12, 4)], "/usr/lib/dyld")
+    if dl_err != noerr { return [], dl_err }
+    dylib, dy_err := load_path(0xc, 56, [(24, 4), (2, 4), (0, 4), (0x10000, 4)],
+            "/usr/lib/libSystem.B.dylib")
+    if dy_err != noerr { return [], dy_err }
+    body := linked + fixups + zero_bytes(exports_size.clone())
+    pad(&mut body, sig_off.clone() - entry)
+    tail_hashes: list<byte>
+    last_offset := -1
+    last_hash: list<byte>
+    for offset := 0; offset < body.len(); offset = offset + hash_page {
+        if last_offset < 0 || !same_page(&body, offset.clone(), last_offset.clone()) {
+            last_offset = offset.clone()
+            last_hash = sha256::digest_slice(&body, offset.clone(), offset + hash_page)
+        }
+        for b in last_hash.clone() { tail_hashes.push(b) }
+    }
+    uuid := sha256::digest(tail_hashes.clone()).slice(0, 16)
+    uuid_head, u_err := binary::little_endian([(0x1b, 4), (24, 4)])
+    if u_err != noerr { return [], u_err }
+    tail, t_err := binary::little_endian([
+            (0x32, 4), (24, 4), (1, 4), (0xd0000, 4), (0xd0000, 4), (0, 4),
+            (0x80000028, 4), (24, 4), (entry, 8), (0, 8),
+            (0x80000034, 4), (16, 4), (data_end, 4), (fixups.len(), 4),
+            (0x80000033, 4), (16, 4), (exports_off, 4), (exports_size, 4),
+            (0x1d, 4), (16, 4), (sig_off.clone(), 4), (sig_size.clone(), 4),
+            ])
+    if t_err != noerr { return [], t_err }
+    commands := pagezero + text_seg + data_seg + link_seg + dylinker + uuid_head + uuid + dylib +
+            tail
+    main_header, mh_err := binary::little_endian([
+            (0xfeedfacf, 4), (cpu, 4), (subtype, 4), (2, 4),
+            (12, 4), (commands.len(), 4), (0x200085, 4), (0, 4),
+            ])
+    if mh_err != noerr { return [], mh_err }
+    page0 := main_header + commands
+    pad(&mut page0, entry)
+    page0_hash := sha256::digest_slice(&page0, 0, entry)
+    directory  := code_directory(sig_off, sig_size, page0_hash + tail_hashes)
+    return page0 + body + directory, noerr
+}

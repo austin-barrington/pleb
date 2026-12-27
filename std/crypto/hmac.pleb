@@ -1,0 +1,145 @@
+# RFC 2104 / RFC 4231 HMAC-SHA256, HMAC-SHA512, constant-time compare, and RFC 5869 HKDF.
+
+import std/crypto/sha256
+import std/crypto/sha512
+import std/encoding/hex
+import std/math/bits
+
+# Pure helper: RFC 2104 ipad (0x36) and opad (0x5c) pad bytes.
+func ipad_byte() int { return 54 }
+func opad_byte() int { return 92 }
+
+# Pure helper: validates HKDF-SHA256 output length (0 <= L <= 255 * 32 = 8160).
+func valid_hkdf_sha256_len(length: int) bool {
+    return length >= 0 && length <= 8160
+}
+
+# Pure helper: number of HKDF blocks ceil(L / 32).
+func hkdf_sha256_blocks(length: int) int {
+    if length <= 0 { return 0 }
+    return (length + 31) / 32
+}
+
+# Constant-time equality comparison of two byte slices (prevents MAC timing side-channels).
+func equal(a: &list<byte>, b: &list<byte>) bool {
+    if a.len() != b.len() { return false }
+    diff := 0
+    for i := 0; i < a.len(); i = i + 1 {
+        av := bits::byte_to_int(a[i.clone()].clone())
+        bv := bits::byte_to_int(b[i.clone()].clone())
+        diff = bits::bit_or(diff, bits::bit_xor(av, bv))
+    }
+    return diff == 0
+}
+
+# Computes the 32-byte RFC 2104 HMAC-SHA256 MAC of message under key.
+func sum_sha256(key: &list<byte>, message: &list<byte>) list<byte> {
+    k := if key.len() > 64 { sha256::sum(key) } else { key.clone() }
+    for k.len() < 64 { k.push(0x00) }
+    inner: list<byte>
+    outer: list<byte>
+    for i := 0; i < 64; i = i + 1 {
+        kb := bits::byte_to_int(k[i.clone()].clone())
+        inner.push(bits::low_byte(bits::bit_xor(kb.clone(), ipad_byte())))
+        outer.push(bits::low_byte(bits::bit_xor(kb, opad_byte())))
+    }
+    for i := 0; i < message.len(); i = i + 1 { inner.push(message[i.clone()].clone()) }
+    in_hash := sha256::sum(&inner)
+    for b in in_hash { outer.push(b) }
+    return sha256::sum(&outer)
+}
+
+# Computes HMAC-SHA256 as a 64-character lowercase hexadecimal string.
+func hex_sha256(key: &list<byte>, message: &list<byte>) str {
+    d := sum_sha256(key, message)
+    return hex::encode(&d)
+}
+
+# Computes the 64-byte RFC 2104 HMAC-SHA512 MAC of message under key.
+func sum_sha512(key: &list<byte>, message: &list<byte>) list<byte> {
+    k := if key.len() > 128 { sha512::sum(key) } else { key.clone() }
+    for k.len() < 128 { k.push(0x00) }
+    inner: list<byte>
+    outer: list<byte>
+    for i := 0; i < 128; i = i + 1 {
+        kb := bits::byte_to_int(k[i.clone()].clone())
+        inner.push(bits::low_byte(bits::bit_xor(kb.clone(), ipad_byte())))
+        outer.push(bits::low_byte(bits::bit_xor(kb, opad_byte())))
+    }
+    for i := 0; i < message.len(); i = i + 1 { inner.push(message[i.clone()].clone()) }
+    in_hash := sha512::sum(&inner)
+    for b in in_hash { outer.push(b) }
+    return sha512::sum(&outer)
+}
+
+# Computes HMAC-SHA512 as a 128-character lowercase hexadecimal string.
+func hex_sha512(key: &list<byte>, message: &list<byte>) str {
+    d := sum_sha512(key, message)
+    return hex::encode(&d)
+}
+
+# RFC 5869 HKDF-Extract using SHA-256: PRK = HMAC-SHA256(salt, ikm).
+func hkdf_extract_sha256(salt: &list<byte>, ikm: &list<byte>) list<byte> {
+    if salt.len() == 0 {
+        zeros: list<byte>
+        for i := 0; i < 32; i = i + 1 { zeros.push(0x00) }
+        return sum_sha256(&zeros, ikm)
+    }
+    return sum_sha256(salt, ikm)
+}
+
+# RFC 5869 HKDF-Expand using SHA-256, producing length bytes of output keying material.
+func hkdf_expand_sha256(prk: &list<byte>, info: &list<byte>, length: int) (list<byte>, err) {
+    if !valid_hkdf_sha256_len(length.clone()) {
+        return [], error("hmac: HKDF-SHA256 output length must be 0..8160")
+    }
+    blocks := hkdf_sha256_blocks(length.clone())
+    okm: list<byte>
+    prev: list<byte>
+    for counter := 1; counter <= blocks; counter = counter + 1 {
+        inp := prev
+        for i := 0; i < info.len(); i = i + 1 { inp.push(info[i.clone()].clone()) }
+        inp.push(bits::low_byte(counter.clone()))
+        prev = sum_sha256(prk, &inp)
+        for b in prev.clone() {
+            if okm.len() < length { okm.push(b) }
+        }
+    }
+    return okm, noerr
+}
+
+law hmac_pad_bytes_distinct {
+    ipad_byte() == 54 && opad_byte() == 92 && ipad_byte() != opad_byte()
+}
+proof {
+    done
+}
+
+law hkdf_len_bounds {
+    valid_hkdf_sha256_len(0) && valid_hkdf_sha256_len(32) && valid_hkdf_sha256_len(8160) &&
+            !valid_hkdf_sha256_len(-1) && !valid_hkdf_sha256_len(8161)
+}
+proof {
+    done
+}
+
+law hkdf_blocks_samples {
+    hkdf_sha256_blocks(0) == 0 && hkdf_sha256_blocks(1) == 1 &&
+            hkdf_sha256_blocks(32) == 1 && hkdf_sha256_blocks(33) == 2 &&
+            hkdf_sha256_blocks(64) == 2
+}
+proof {
+    done
+}
+
+law hkdf_blocks_nonpos_zero {
+    for l: int: if l <= 0 { hkdf_sha256_blocks(l) == 0 } else { true }
+}
+proof {
+    case l <= 0 {
+        done
+    }
+    case l > 0 {
+        done
+    }
+}

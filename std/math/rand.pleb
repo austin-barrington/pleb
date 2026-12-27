@@ -1,0 +1,191 @@
+# Deterministic pseudo-random number generator (SplitMix64 + Xoshiro256**).
+
+import std/math
+import std/math/bits
+
+# Pseudo-random number generator state.
+struct Rng {
+    s0: int,
+    s1: int,
+    s2: int,
+    s3: int,
+}
+
+# Pure helper: maps a raw integer into [0, n) for n > 0.
+func map_mod(raw: int, n: int) int {
+    if n <= 0 { return 0 }
+    d := n.clone()
+    if d == 0 { return 0 }
+    r := raw % d
+    if r < 0 { return r + n }
+    return r
+}
+
+# Pure helper: maps a non-negative raw integer into [lo, hi) when lo < hi.
+func map_range(raw: int, lo: int, hi: int) int {
+    if hi <= lo { return lo }
+    return lo.clone() + map_mod(raw, hi - lo)
+}
+
+# Pure helper: normalizes a seed so state is non-degenerate.
+func nonzero_seed(seed: int) int {
+    if seed == 0 { return 1 }
+    return seed
+}
+
+func splitmix_step(state: int) (int, int) {
+    # Unsigned 32-bit safe SplitMix mixing on two 32-bit halves (exact in 64-bit Pleb int).
+    next := bits::bit_and(state + 2654435769, 4294967295)
+    z    := next.clone()
+    z = bits::bit_and(bits::bit_xor(z.clone(), bits::shr(z, 16)) * 2246822519, 4294967295)
+    z = bits::bit_and(bits::bit_xor(z.clone(), bits::shr(z, 13)) * 3266489917, 4294967295)
+    z = bits::bit_xor(z.clone(), bits::shr(z, 16))
+    return next, bits::bit_and(z, 4294967295)
+}
+
+# Seeds a deterministic PRNG from seed.
+func new(seed: int) Rng {
+    st := bits::bit_and(nonzero_seed(seed), 4294967295)
+    st1, w0 := splitmix_step(st)
+    st2, w1 := splitmix_step(st1)
+    st3, w2 := splitmix_step(st2)
+    st4, w3 := splitmix_step(st3)
+    return Rng{s0: w0, s1: w1, s2: w2, s3: w3}
+}
+
+# Produces the next unsigned 32-bit pseudo-random integer (Xoshiro128**).
+func next_u32(r: &mut Rng) int {
+    m   := bits::bit_and(r.s1.clone() * 5, 4294967295)
+    res := bits::bit_and(bits::rotl32(m, 7) * 9, 4294967295)
+    t   := bits::bit_and(bits::shl(r.s1.clone(), 9), 4294967295)
+    r.s2 = bits::bit_xor(r.s2.clone(), r.s0.clone())
+    r.s3 = bits::bit_xor(r.s3.clone(), r.s1.clone())
+    r.s1 = bits::bit_xor(r.s1.clone(), r.s2.clone())
+    r.s0 = bits::bit_xor(r.s0.clone(), r.s3.clone())
+    r.s2 = bits::bit_xor(r.s2.clone(), t)
+    r.s3 = bits::rotl32(r.s3.clone(), 11)
+    return res
+}
+
+# Produces a non-negative 53-bit pseudo-random integer.
+func next_u53(r: &mut Rng) int {
+    hi := bits::bit_and(next_u32(r), 2097151)
+    lo := next_u32(r)
+    return hi * 4294967296 + lo
+}
+
+# Returns a pseudo-random integer uniformly in [0, n), or an error if n <= 0.
+func intn(r: &mut Rng, n: int) (int, err) {
+    if n <= 0 { return 0, error("rand: upper bound n must be positive") }
+    return map_mod(next_u53(r), n), noerr
+}
+
+# Returns a pseudo-random integer in [lo, hi), or an error if hi <= lo.
+func range_int(r: &mut Rng, lo: int, hi: int) (int, err) {
+    if hi <= lo { return lo, error("rand: hi must be greater than lo") }
+    return map_range(next_u53(r), lo, hi), noerr
+}
+
+# Returns a pseudo-random float uniformly in [0.0, 1.0).
+func float64(r: &mut Rng) float {
+    return math::from_int(next_u53(r)) / 9007199254740992.0
+}
+
+# Returns a pseudo-random boolean.
+func next_bool(r: &mut Rng) bool {
+    return bits::bit_and(next_u32(r), 1) == 1
+}
+
+# In-place Fisher-Yates shuffle of an integer list.
+func shuffle_ints(r: &mut Rng, xs: &mut list<int>) {
+    for i := xs.len() - 1; i > 0; i = i - 1 {
+        j := map_mod(next_u32(r), i.clone() + 1)
+        if j != i {
+            tmp := xs[i.clone()].clone()
+            xs[i.clone()] = xs[j.clone()].clone()
+            xs[j] = tmp
+        }
+    }
+}
+
+law map_mod_cases {
+    for raw: int, n: int: if n > 0 {
+        if n != 0 {
+            if raw % n >= 0 { map_mod(raw, n) == raw % n } else { map_mod(raw, n) == raw % n + n }
+        } else { true }
+    } else { true }
+}
+proof {
+    case n <= 0 {
+        done
+    }
+    case n > 0 {
+        case n == 0 {
+            done
+        }
+        case n != 0 {
+            case raw % n < 0 {
+                done
+            }
+            case raw % n >= 0 {
+                done
+            }
+        }
+    }
+}
+
+law map_mod_zero_when_nonpos {
+    for raw: int, n: int: if n <= 0 { map_mod(raw, n) == 0 } else { true }
+}
+proof {
+    case n <= 0 {
+        done
+    }
+    case n > 0 {
+        done
+    }
+}
+
+law map_range_samples {
+    map_range(0, 10, 20) == 10 && map_range(15, 10, 20) == 15 &&
+            map_range(-1, 10, 20) == 19 && map_range(7, 5, 5) == 5
+}
+proof {
+    done
+}
+
+law map_range_empty_returns_lo {
+    for raw: int, lo: int, hi: int: if hi <= lo { map_range(raw, lo, hi) == lo } else { true }
+}
+proof {
+    case hi <= lo {
+        done
+    }
+    case hi > lo {
+        done
+    }
+}
+
+law nonzero_seed_never_zero {
+    for s: int: nonzero_seed(s) != 0
+}
+proof {
+    case s == 0 {
+        done
+    }
+    case s != 0 {
+        done
+    }
+}
+
+law nonzero_seed_preserves_nonzero {
+    for s: int: if s != 0 { nonzero_seed(s) == s } else { true }
+}
+proof {
+    case s == 0 {
+        done
+    }
+    case s != 0 {
+        done
+    }
+}

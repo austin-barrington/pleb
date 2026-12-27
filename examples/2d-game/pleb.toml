@@ -1,0 +1,5 @@
+[package]
+module = "example.com/pleb/arena-2d"
+pleb = "1.0"
+
+[deps]

@@ -1,0 +1,7 @@
+# The compiler supplies err, opt, clone, and join.
+law no_prelude_arithmetic_state {
+    for value: int: value + 0 == value
+}
+proof {
+    done
+}

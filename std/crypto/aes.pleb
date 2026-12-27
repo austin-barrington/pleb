@@ -1,0 +1,396 @@
+# FIPS 197 AES-128 / AES-256 block cipher and NIST SP 800-38D AES-GCM AEAD.
+
+import std/crypto/hmac
+import std/encoding/binary
+import std/math/bits
+
+# Pure helper: returns AES round count (10 for 16-byte key, 14 for 32-byte key, 0 if invalid).
+func aes_rounds(key_len: int) int {
+    if key_len == 16 { return 10 }
+    if key_len == 32 { return 14 }
+    return 0
+}
+
+# Pure helper: validates standard 96-bit (12-byte) AES-GCM nonce length.
+func valid_gcm_nonce(nonce_len: int) bool {
+    return nonce_len == 12
+}
+
+# Pure helper: AES-GCM ciphertext length = plaintext_len + 16-byte auth tag.
+func gcm_sealed_len(plain_len: int) int {
+    return plain_len + 16
+}
+
+func sbox_table() list<int> {
+    return [
+            0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7,
+            0xab, 0x76,
+            0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4,
+            0x72, 0xc0,
+            0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8,
+            0x31, 0x15,
+            0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27,
+            0xb2, 0x75,
+            0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3,
+            0x2f, 0x84,
+            0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c,
+            0x58, 0xcf,
+            0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c,
+            0x9f, 0xa8,
+            0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff,
+            0xf3, 0xd2,
+            0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d,
+            0x19, 0x73,
+            0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e,
+            0x0b, 0xdb,
+            0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95,
+            0xe4, 0x79,
+            0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a,
+            0xae, 0x08,
+            0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd,
+            0x8b, 0x8a,
+            0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1,
+            0x1d, 0x9e,
+            0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55,
+            0x28, 0xdf,
+            0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54,
+            0xbb, 0x16,
+    ]
+}
+
+func xtime(a: int) int {
+    shifted := bits::bit_and(bits::shl(a.clone(), 1), 255)
+    if bits::bit_and(a, 128) != 0 { return bits::bit_xor(shifted, 27) }
+    return shifted
+}
+
+func expand_key(key: &list<byte>, sbox: &list<int>) (list<int>, int, err) {
+    nr := aes_rounds(key.len())
+    if nr == 0 { return [], 0, error("aes: key length must be 16 (AES-128) or 32 (AES-256) bytes") }
+    nk    := key.len() / 4
+    total := 4 * (nr.clone() + 1)
+    rcon  := [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36]
+    w: list<int>
+    for i := 0; i < total * 4; i = i + 1 { w.push(0) }
+    for i := 0; i < key.len(); i = i + 1 { w[i.clone()] = bits::byte_to_int(key[i.clone()].clone()) }
+    for word := nk.clone(); word < total; word = word + 1 {
+        base := (word.clone() - 1) * 4
+        t0   := w[base.clone()].clone()
+        t1   := w[base.clone() + 1].clone()
+        t2   := w[base.clone() + 2].clone()
+        t3   := w[base + 3].clone()
+        d1   := nk.clone()
+        if d1 == 0 { return [], 0, error("aes: invalid key") }
+        if word.clone() % d1 == 0 {
+            nt0 := sbox[t1].clone()
+            nt1 := sbox[t2].clone()
+            nt2 := sbox[t3].clone()
+            nt3 := sbox[t0].clone()
+            d2  := nk.clone()
+            if d2 == 0 { return [], 0, error("aes: invalid key") }
+            ri := word.clone() / d2 - 1
+            t0 = bits::bit_xor(nt0, rcon[ri].clone())
+            t1 = nt1
+            t2 = nt2
+            t3 = nt3
+        } else if nk == 8 {
+            d3 := nk.clone()
+            if d3 == 0 { return [], 0, error("aes: invalid key") }
+            if word.clone() % d3 == 4 {
+                t0 = sbox[t0].clone()
+                t1 = sbox[t1].clone()
+                t2 = sbox[t2].clone()
+                t3 = sbox[t3].clone()
+            }
+        }
+        prev := (word.clone() - nk.clone()) * 4
+        dst  := word.clone() * 4
+        w[dst.clone()] = bits::bit_xor(w[prev.clone()].clone(), t0)
+        w[dst.clone() + 1] = bits::bit_xor(w[prev.clone() + 1].clone(), t1)
+        w[dst.clone() + 2] = bits::bit_xor(w[prev.clone() + 2].clone(), t2)
+        w[dst + 3] = bits::bit_xor(w[prev + 3].clone(), t3)
+    }
+    return w, nr, noerr
+}
+
+func encrypt_block_raw(sbox: &list<int>, rk: &list<int>, nr: int, inp: &list<int>) list<int> {
+    st: list<int>
+    for i := 0; i < 16; i = i + 1 {
+        st.push(bits::bit_xor(inp[i.clone()].clone(), rk[i.clone()].clone()))
+    }
+    for round := 1; round <= nr; round = round + 1 {
+        # SubBytes
+        for i := 0; i < 16; i = i + 1 { st[i.clone()] = sbox[st[i.clone()].clone()].clone() }
+        # ShiftRows (column-major layout: index = col*4 + row)
+        t1 := st[1].clone()
+        st[1] = st[5].clone()
+        st[5] = st[9].clone()
+        st[9] = st[13].clone()
+        st[13] = t1
+        t2 := st[2].clone()
+        t6 := st[6].clone()
+        st[2] = st[10].clone()
+        st[6] = st[14].clone()
+        st[10] = t2
+        st[14] = t6
+        t15 := st[15].clone()
+        st[15] = st[11].clone()
+        st[11] = st[7].clone()
+        st[7] = st[3].clone()
+        st[3] = t15
+        # MixColumns (omitted in final round)
+        if round < nr {
+            for c := 0; c < 4; c = c + 1 {
+                b  := c.clone() * 4
+                s0 := st[b.clone()].clone()
+                s1 := st[b.clone() + 1].clone()
+                s2 := st[b.clone() + 2].clone()
+                s3 := st[b.clone() + 3].clone()
+                t  := bits::bit_xor(bits::bit_xor(s0.clone(), s1.clone()),
+                        bits::bit_xor(s2.clone(), s3.clone()))
+                st[b.clone()] = bits::bit_xor(bits::bit_xor(s0.clone(), t.clone()),
+                        xtime(bits::bit_xor(s0.clone(), s1.clone())))
+                st[b.clone() + 1] = bits::bit_xor(bits::bit_xor(s1.clone(), t.clone()),
+                        xtime(bits::bit_xor(s1.clone(), s2.clone())))
+                st[b.clone() + 2] = bits::bit_xor(bits::bit_xor(s2.clone(), t.clone()),
+                        xtime(bits::bit_xor(s2.clone(), s3.clone())))
+                st[b + 3] = bits::bit_xor(bits::bit_xor(s3.clone(), t), xtime(bits::bit_xor(s3,
+                        s0)))
+            }
+        }
+        # AddRoundKey
+        roff := round.clone() * 16
+        for i := 0; i < 16; i = i + 1 {
+            st[i.clone()] = bits::bit_xor(st[i.clone()].clone(), rk[roff.clone() +
+                    i.clone()].clone())
+        }
+    }
+    return st
+}
+
+# Encrypts a single 16-byte block with AES-128 (16-byte key) or AES-256 (32-byte key).
+func encrypt_block(key: &list<byte>, block: &list<byte>) (list<byte>, err) {
+    if block.len() != 16 { return [], error("aes: block must be 16 bytes") }
+    sbox := sbox_table()
+    rk, nr, kerr := expand_key(key, &sbox)
+    if kerr != noerr { return [], kerr }
+    inp: list<int>
+    for i := 0; i < 16; i = i + 1 { inp.push(bits::byte_to_int(block[i.clone()].clone())) }
+    enc := encrypt_block_raw(&sbox, &rk, nr, &inp)
+    out: list<byte>
+    for v in enc { out.push(bits::low_byte(v)) }
+    return out, noerr
+}
+
+# GF(2^128) multiplication X * Y in NIST SP 800-38D representation (polynomial R = 0xE1 << 120).
+# Operates over 4 big-endian unsigned 32-bit words.
+func gf128_mul(x: list<int>, y: &list<int>) list<int> {
+    z0 := 0
+    z1 := 0
+    z2 := 0
+    z3 := 0
+    v0 := y[0].clone()
+    v1 := y[1].clone()
+    v2 := y[2].clone()
+    v3 := y[3].clone()
+    for word_idx := 0; word_idx < 4; word_idx = word_idx + 1 {
+        xw := x[word_idx.clone()].clone()
+        for bit := 31; bit >= 0; bit = bit - 1 {
+            if bits::bit_and(bits::shr(xw.clone(), bit.clone()), 1) != 0 {
+                z0 = bits::bit_xor(z0, v0.clone())
+                z1 = bits::bit_xor(z1, v1.clone())
+                z2 = bits::bit_xor(z2, v2.clone())
+                z3 = bits::bit_xor(z3, v3.clone())
+            }
+            lsb := bits::bit_and(v3.clone(), 1)
+            c2  := bits::bit_and(v2.clone(), 1)
+            c1  := bits::bit_and(v1.clone(), 1)
+            c0  := bits::bit_and(v0.clone(), 1)
+            v3 = bits::bit_or(bits::shr(v3, 1), bits::shl(c2, 31))
+            v2 = bits::bit_or(bits::shr(v2, 1), bits::shl(c1, 31))
+            v1 = bits::bit_or(bits::shr(v1, 1), bits::shl(c0, 31))
+            v0 = bits::shr(v0, 1)
+            if lsb == 1 { v0 = bits::bit_xor(v0, 0xe1000000) }
+        }
+    }
+    return [z0, z1, z2, z3]
+}
+
+func block_to_words(b: &list<int>) list<int> {
+    w: list<int>
+    for i := 0; i < 4; i = i + 1 {
+        p := i.clone() * 4
+        w.push(b[p.clone()].clone() * 16777216 + b[p.clone() + 1].clone() * 65536 +
+                b[p.clone() + 2].clone() * 256 + b[p + 3].clone())
+    }
+    return w
+}
+
+func ghash_update(state: list<int>, h_words: &list<int>, data: &list<byte>) list<int> {
+    cur := state
+    n   := data.len()
+    pos := 0
+    for pos < n {
+        blk: list<int>
+        for i := 0; i < 16; i = i + 1 {
+            if pos + i < n {
+                blk.push(bits::byte_to_int(data[pos.clone() + i.clone()].clone()))
+            } else {
+                blk.push(0)
+            }
+        }
+        bw := block_to_words(&blk)
+        cur = [bits::bit_xor(cur[0].clone(), bw[0].clone()),
+                bits::bit_xor(cur[1].clone(), bw[1].clone()),
+                bits::bit_xor(cur[2].clone(), bw[2].clone()),
+                bits::bit_xor(cur[3].clone(), bw[3].clone())]
+        cur = gf128_mul(cur, h_words)
+        pos = pos + 16
+    }
+    return cur
+}
+
+func gcm_ctr_xor(
+    sbox:  &list<int>,
+    rk:    &list<int>,
+    nr:    int,
+    nonce: &list<byte>,
+    data:  &list<byte>
+) list<byte> {
+    out: list<byte>
+    ctr_val := 2
+    n       := data.len()
+    pos     := 0
+    for pos < n {
+        ctr_blk: list<int>
+        for i := 0; i < 12; i = i + 1 { ctr_blk.push(bits::byte_to_int(nonce[i.clone()].clone())) }
+        ctr_blk.push(bits::bit_and(bits::shr(ctr_val.clone(), 24), 255))
+        ctr_blk.push(bits::bit_and(bits::shr(ctr_val.clone(), 16), 255))
+        ctr_blk.push(bits::bit_and(bits::shr(ctr_val.clone(), 8), 255))
+        ctr_blk.push(bits::bit_and(ctr_val.clone(), 255))
+        ks := encrypt_block_raw(sbox, rk, nr.clone(), &ctr_blk)
+        for i := 0; i < 16 && pos + i < n; i = i + 1 {
+            b := bits::byte_to_int(data[pos.clone() + i.clone()].clone())
+            out.push(bits::low_byte(bits::bit_xor(b, ks[i.clone()].clone())))
+        }
+        ctr_val = bits::mask32(ctr_val + 1)
+        pos = pos + 16
+    }
+    return out
+}
+
+func gcm_tag(
+    sbox:  &list<int>,
+    rk:    &list<int>,
+    nr:    int,
+    nonce: &list<byte>,
+    aad:   &list<byte>,
+    ct:    &list<byte>
+) list<byte> {
+    zeros: list<int>
+    for i := 0; i < 16; i = i + 1 { zeros.push(0) }
+    h_blk   := encrypt_block_raw(sbox, rk, nr.clone(), &zeros)
+    h_words := block_to_words(&h_blk)
+    st      := [0, 0, 0, 0]
+    st = ghash_update(st, &h_words, aad)
+    st = ghash_update(st, &h_words, ct)
+    len_blk: list<byte>
+    for b in binary::put_u64_be(aad.len() * 8) { len_blk.push(b) }
+    for b in binary::put_u64_be(ct.len() * 8) { len_blk.push(b) }
+    st = ghash_update(st, &h_words, &len_blk)
+    j0: list<int>
+    for i := 0; i < 12; i = i + 1 { j0.push(bits::byte_to_int(nonce[i.clone()].clone())) }
+    j0.push(0)
+    j0.push(0)
+    j0.push(0)
+    j0.push(1)
+    s_blk := encrypt_block_raw(sbox, rk, nr, &j0)
+    s_w   := block_to_words(&s_blk)
+    tag: list<byte>
+    for i := 0; i < 4; i = i + 1 {
+        tw := bits::bit_xor(st[i.clone()].clone(), s_w[i.clone()].clone())
+        for b in binary::put_u32_be(tw) { tag.push(b) }
+    }
+    return tag
+}
+
+# Encrypts and authenticates plaintext using AES-GCM (16 or 32-byte key, 12-byte nonce).
+# Returns ciphertext || 16-byte authentication tag.
+func gcm_seal(
+    key:       &list<byte>,
+    nonce:     &list<byte>,
+    plaintext: &list<byte>,
+    aad:       &list<byte>
+) (list<byte>, err) {
+    if !valid_gcm_nonce(nonce.len()) { return [], error("aes-gcm: nonce must be 12 bytes") }
+    sbox := sbox_table()
+    rk, nr, kerr := expand_key(key, &sbox)
+    if kerr != noerr { return [], kerr }
+    ct  := gcm_ctr_xor(&sbox, &rk, nr.clone(), nonce, plaintext)
+    tag := gcm_tag(&sbox, &rk, nr, nonce, aad, &ct)
+    out := ct
+    for b in tag { out.push(b) }
+    return out, noerr
+}
+
+# Verifies the 16-byte authentication tag and decrypts AES-GCM ciphertext || tag.
+func gcm_open(
+    key:        &list<byte>,
+    nonce:      &list<byte>,
+    ciphertext: &list<byte>,
+    aad:        &list<byte>
+) (list<byte>, err) {
+    if !valid_gcm_nonce(nonce.len()) { return [], error("aes-gcm: nonce must be 12 bytes") }
+    if ciphertext.len() < 16 { return [], error("aes-gcm: ciphertext shorter than 16-byte tag") }
+    sbox := sbox_table()
+    rk, nr, kerr := expand_key(key, &sbox)
+    if kerr != noerr { return [], kerr }
+    ct_len := ciphertext.len() - 16
+    ct: list<byte>
+    for i := 0; i < ct_len; i = i + 1 { ct.push(ciphertext[i.clone()].clone()) }
+    got_tag: list<byte>
+    for i := ct_len; i < ciphertext.len(); i = i + 1 { got_tag.push(ciphertext[i.clone()].clone()) }
+    want_tag := gcm_tag(&sbox, &rk, nr.clone(), nonce, aad, &ct)
+    if !hmac::equal(&got_tag, &want_tag) {
+        return [], error("aes-gcm: authentication tag mismatch")
+    }
+    return gcm_ctr_xor(&sbox, &rk, nr, nonce, &ct), noerr
+}
+
+law aes_key_rounds {
+    aes_rounds(16) == 10 && aes_rounds(32) == 14 && aes_rounds(0) == 0 && aes_rounds(24) == 0
+}
+proof {
+    done
+}
+
+law aes_gcm_nonce_12_only {
+    valid_gcm_nonce(12) && !valid_gcm_nonce(0) && !valid_gcm_nonce(16)
+}
+proof {
+    done
+}
+
+law aes_gcm_tag_overhead {
+    for n: int: gcm_sealed_len(n) == n + 16
+}
+proof {
+    done
+}
+
+law aes_invalid_key_zero_rounds {
+    for k: int: if k != 16 { if k != 32 { aes_rounds(k) == 0 } else { true } } else { true }
+}
+proof {
+    case k == 16 {
+        done
+    }
+    case k != 16 {
+        case k == 32 {
+            done
+        }
+        case k != 32 {
+            done
+        }
+    }
+}

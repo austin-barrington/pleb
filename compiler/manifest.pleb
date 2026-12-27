@@ -1,0 +1,582 @@
+import lexer
+
+# The accepted alphabet is entirely ASCII. A non-ASCII UTF-8 byte
+# cannot be part of a valid identifier.
+func valid_name(name: str) bool {
+    bytes := name.bytes()
+    if bytes.len() == 0 { return false }
+    cursor := 0
+    valid := true
+    for cursor < bytes.len() {
+        character := lexer::at(&bytes, cursor.clone())
+        letter := character >= 0x61 && character <= 0x7a
+        digit := character >= 0x30 && character <= 0x39
+        if !letter && (cursor == 0 || (!digit && character != 0x5f)) {
+            valid = false
+            break
+        }
+        cursor = cursor + 1
+    }
+    return valid
+}
+
+# Punctuation in this grammar is ASCII, so scanning checked UTF-8
+# bytes leaves the same boundaries as scanning Unicode characters.
+func line_spans(bytes: &list<byte>) list<(int, int)> {
+    spans: list<(int, int)>
+    cursor := 0
+    start := 0
+    comment_start := 0
+    single := false
+    double := false
+    escaped := false
+    comment := false
+    # The sentinel publishes the final line through the same frame as
+    # newline-terminated lines.
+    for cursor < bytes.len() + 1 {
+        if cursor == bytes.len() {
+            end := if comment { comment_start.clone() } else { cursor.clone() }
+            spans.push((start.clone(), end))
+            break
+        }
+        value := lexer::at(bytes, cursor.clone())
+        if value == 0x0a {
+            end := if comment { comment_start.clone() } else { cursor.clone() }
+            spans.push((start.clone(), end))
+            start = cursor + 1
+            single = false
+            double = false
+            escaped = false
+            comment = false
+        } else if !comment {
+            if escaped {
+                escaped = false
+            } else if double && value == 0x5c {
+                escaped = true
+            } else if !single && !double && value == 0x23 {
+                comment_start = cursor.clone()
+                comment = true
+            } else if !single && value == 0x22 {
+                double = !double
+            } else if !double && value == 0x27 {
+                single = !single
+            }
+        }
+        cursor = cursor + 1
+    }
+    return spans
+}
+
+func read_string(text: str) (str, err) {
+    bytes := text.bytes()
+    if bytes.len() < 2 { return "", error("expected a quoted string") }
+    quote := lexer::at(&bytes, 0)
+    if quote != 0x22 && quote != 0x27 { return "", error("expected a quoted string") }
+
+    cursor := 0
+    start := 0
+    result := ""
+    escaping := false
+    closed := false
+    for cursor < bytes.len() {
+        if cursor == 0 {
+            start = cursor + 1
+        } else {
+            value := lexer::at(&bytes, cursor.clone())
+            if escaping {
+                if value != 0x22 && value != 0x5c {
+                    return "", error("unsupported escape in a manifest path or name")
+                }
+                escaping = false
+            } else if (quote == 0x22 && value == 0x22) || (quote == 0x27 && value == 0x27) {
+                if cursor + 1 != bytes.len() { return "", error("unexpected text after quoted string") }
+                result = result + text.slice(start.clone(), cursor.clone())
+                closed = true
+            } else if quote == 0x22 && value == 0x5c {
+                # Quote and escape bytes are ASCII. The slices preserve all
+                # other UTF-8 bytes and exclude only the escape's backslash.
+                result = result + text.slice(start.clone(), cursor.clone())
+                start = cursor + 1
+                escaping = true
+            }
+        }
+        cursor = cursor + 1
+    }
+    if closed { return result, noerr }
+    return "", error("unterminated quoted string")
+}
+
+# A valid package identifier can never contain an escaped quote or
+# backslash. After decoding has succeeded, check the quoted source too.
+func valid_quoted_name(value: str) bool {
+    if value.len() < 2 { return false }
+    return valid_name(value.slice(1, value.len() - 1))
+}
+
+# Report presence separately so callers validate the delimiter before
+# constructing either checked view.
+func assignment_offset(text: str) (int, bool) {
+    bytes := text.bytes()
+    cursor := 0
+    found := false
+    for cursor < bytes.len() {
+        if lexer::at(&bytes, cursor.clone()) == 0x3d {
+            found = true
+            break
+        }
+        cursor = cursor + 1
+    }
+    return cursor, found
+}
+
+func assignment_fields(text: str, offset: int) (str, str) {
+    key := text.slice(0, offset.clone()).trim()
+    value := text.slice(offset + 1, text.len()).trim()
+    return key, value
+}
+
+func assignment(text: str) (str, str, err) {
+    offset, found := assignment_offset(text.clone())
+    if !found { return "", "", error("expected a manifest key and value") }
+    key, value := assignment_fields(text, offset)
+    return key, value, noerr
+}
+
+func dependency(raw: str) (str, err) {
+    if raw.starts_with("{") && raw.ends_with("}") {
+        inner := raw.slice(1, raw.len() - 1)
+        offset, found := assignment_offset(inner.clone())
+        if !found { return "", error("expected a manifest key and value") }
+        key, value := assignment_fields(inner, offset)
+        if key != "path" { return "", error("dependency requires a local path") }
+        return read_string(value)
+    }
+    return read_string(raw)
+}
+
+# Publish dependencies only after the entire manifest has been checked.
+func parse(source: str) (str, map<str, str>, err) {
+    section := ""
+    section_name := ""
+    section_name_valid := false
+    package := ""
+    deps: map<str, str>
+    headers: map<str, str>
+    package_seen := false
+    bytes := source.bytes()
+    for span in line_spans(&bytes) {
+        line := source.slice(span.0, span.1).trim()
+        if line.len() == 0 { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            heading := line.slice(1, line.len() - 1).trim()
+            # Check the dependency name while the heading is still a
+            # bounded source view. Report failure only at a path entry.
+            dependency_header := heading.starts_with("deps.")
+            if headers.get(heading.clone()).is_some {
+                return "", map<str, str>{}, error("duplicate manifest section %s", heading)
+            }
+            headers.put(heading.clone(), "")
+            section = heading.clone()
+            if dependency_header {
+                suffix := heading.slice(5, heading.len())
+                section_name_valid = valid_name(suffix.clone())
+                section_name = suffix
+            } else {
+                section_name_valid = false
+                section_name = ""
+            }
+            continue
+        }
+        if section != "package" && section != "deps" && !section.starts_with("deps.") { continue }
+        offset, found := assignment_offset(line.clone())
+        if !found { return "", map<str, str>{}, error("expected a manifest key and value") }
+        key, value := assignment_fields(line, offset)
+        if section == "package" {
+            if key != "name" { continue }
+            if package_seen { return "", map<str, str>{}, error("duplicate package name") }
+            name, name_error := read_string(value.clone())
+            if name_error != noerr { return "", map<str, str>{}, name_error }
+            if !valid_quoted_name(value.clone()) { return "", map<str, str>{}, error("package name must be a lowercase Pleb identifier") }
+            package_seen = true
+            package = name
+        } else {
+            name := key.clone()
+            name_valid := false
+            if section.starts_with("deps.") {
+                if key != "path" { return "", map<str, str>{}, error("dependency requires a local path") }
+                name = section_name.clone()
+                name_valid = section_name_valid.clone()
+            } else {
+                name_valid = valid_name(key)
+            }
+            if !name_valid || name == "std" || name == "host" {
+                return "", map<str, str>{}, error("invalid dependency name %s", name)
+            }
+            if deps.get(name.clone()).is_some { return "", map<str, str>{}, error("duplicate dependency %s", name) }
+            path, path_error := dependency(value)
+            if path_error != noerr { return "", map<str, str>{}, path_error }
+            if path == "" { return "", map<str, str>{}, error("dependency %s requires a local path", name) }
+            deps.put(name, path)
+        }
+    }
+    return package, deps, noerr
+}
+
+# ---------------------------------------------------------------------------
+# pleb.toml v2: module paths, semantic versions, [replace], and deterministic formatting
+
+func valid_module_path(path: str) bool {
+    bytes := path.bytes()
+    if bytes.len() == 0 { return false }
+    if path.starts_with("/") || path.ends_with("/") || path.contains("//") { return false }
+    parts := path.split("/")
+    for part in parts {
+        if part == "" || part == "." || part == ".." { return false }
+    }
+    for i := 0; i < bytes.len(); i = i + 1 {
+        c := lexer::at(&bytes, i.clone())
+        lower := c >= 0x61 && c <= 0x7a
+        digit := c >= 0x30 && c <= 0x39
+        punct := c == 0x5f || c == 0x2d || c == 0x2e || c == 0x2f
+        if !lower && !digit && !punct { return false }
+    }
+    return true
+}
+
+func is_major_suffix(seg: str) bool {
+    bytes := seg.bytes()
+    if bytes.len() < 2 || lexer::at(&bytes, 0) != 0x76 { return false }
+    for i := 1; i < bytes.len(); i = i + 1 {
+        c := lexer::at(&bytes, i.clone())
+        if c < 0x30 || c > 0x39 { return false }
+    }
+    return true
+}
+
+func sanitize_ident(raw: str) str {
+    out := ""
+    for ch in raw.chars() {
+        bytes := ch.bytes()
+        ok := false
+        if bytes.len() == 1 {
+            c := bytes[0].clone()
+            ok = (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39) || c == 0x5f
+        }
+        out = out + if ok { ch } else { "_" }
+    }
+    if valid_name(out.clone()) && out != "std" && out != "host" { return out }
+    return ""
+}
+
+func module_alias(mod_path: str) str {
+    parts := mod_path.split("/")
+    if parts.len() == 0 { return "" }
+    idx := parts.len() - 1
+    if idx > 0 && is_major_suffix(parts[idx.clone()].clone()) { idx = idx - 1 }
+    return sanitize_ident(parts[idx].clone())
+}
+
+func byte_digit(c: byte) int {
+    if c == 0x30 { return 0 }
+    if c == 0x31 { return 1 }
+    if c == 0x32 { return 2 }
+    if c == 0x33 { return 3 }
+    if c == 0x34 { return 4 }
+    if c == 0x35 { return 5 }
+    if c == 0x36 { return 6 }
+    if c == 0x37 { return 7 }
+    if c == 0x38 { return 8 }
+    if c == 0x39 { return 9 }
+    return -1
+}
+
+func parse_nonneg_int(text: str) (int, bool) {
+    bytes := text.bytes()
+    if bytes.len() == 0 { return 0, false }
+    val := 0
+    for i := 0; i < bytes.len(); i = i + 1 {
+        d := byte_digit(lexer::at(&bytes, i.clone()))
+        if d < 0 { return 0, false }
+        val = val * 10 + d
+    }
+    return val, true
+}
+
+func parse_semver(ver: str) (int, int, int, bool) {
+    if !ver.starts_with("v") { return 0, 0, 0, false }
+    parts := ver.slice(1, ver.len()).split(".")
+    if parts.len() != 3 { return 0, 0, 0, false }
+    maj, ok1 := parse_nonneg_int(parts[0].clone())
+    min, ok2 := parse_nonneg_int(parts[1].clone())
+    pat, ok3 := parse_nonneg_int(parts[2].clone())
+    if !ok1 || !ok2 || !ok3 { return 0, 0, 0, false }
+    return maj, min, pat, true
+}
+
+func valid_semver(ver: str) bool {
+    a, b, c, ok := parse_semver(ver)
+    return ok && a >= 0 && b >= 0 && c >= 0
+}
+
+func cmp_semver(a: str, b: str) int {
+    amaj, amin, apat, aok := parse_semver(a)
+    bmaj, bmin, bpat, bok := parse_semver(b)
+    if !aok && !bok { return 0 }
+    if !aok { return -1 }
+    if !bok { return 1 }
+    if amaj != bmaj { return if amaj < bmaj { -1 } else { 1 } }
+    if amin != bmin { return if amin < bmin { -1 } else { 1 } }
+    if apat != bpat { return if apat < bpat { -1 } else { 1 } }
+    return 0
+}
+
+func max_semver(a: str, b: str) str {
+    if cmp_semver(a.clone(), b.clone()) >= 0 { return a }
+    return b
+}
+
+func parse_key_name(raw_key: str) (str, bool, err) {
+    if raw_key.starts_with("\"") || raw_key.starts_with("'") {
+        decoded, derr := read_string(raw_key)
+        if derr != noerr { return "", true, derr }
+        return decoded, true, noerr
+    }
+    return raw_key, false, noerr
+}
+
+func sort_strs(items: list<str>) list<str> {
+    out := items
+    for i := 1; i < out.len(); i = i + 1 {
+        key := out[i.clone()].clone()
+        j := i.clone() - 1
+        for j >= 0 && out[j.clone()] > key {
+            out[j.clone() + 1] = out[j.clone()].clone()
+            j = j - 1
+        }
+        out[j + 1] = key
+    }
+    return out
+}
+
+# Parse either v1 or v2 pleb.toml.
+# Returns (pkg_name, mod_path, pleb_ver, path_deps, ver_deps, replaces, err).
+func parse_v2(source: str) (str, str, str, map<str, str>, map<str, str>, map<str, str>, err) {
+    empty_m: map<str, str>
+    section := ""
+    section_name := ""
+    section_name_valid := false
+    pkg_name := ""
+    mod_path := ""
+    pleb_ver := ""
+    path_deps: map<str, str>
+    ver_deps: map<str, str>
+    replaces: map<str, str>
+    headers: map<str, str>
+    package_seen := false
+    bytes := source.bytes()
+    for span in line_spans(&bytes) {
+        line := source.slice(span.0, span.1).trim()
+        if line.len() == 0 { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            heading := line.slice(1, line.len() - 1).trim()
+            if headers.get(heading.clone()).is_some {
+                return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                        error("duplicate manifest section %s", heading)
+            }
+            headers.put(heading.clone(), "")
+            section = heading.clone()
+            if heading.starts_with("deps.") {
+                suffix := heading.slice(5, heading.len())
+                section_name_valid = valid_name(suffix.clone())
+                section_name = suffix
+            } else {
+                section_name_valid = false
+                section_name = ""
+            }
+            continue
+        }
+        if section != "package" && section != "deps" && !section.starts_with("deps.") &&
+                section != "replace" {
+            continue
+        }
+        offset, found := assignment_offset(line.clone())
+        if !found {
+            return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                    error("expected a manifest key and value")
+        }
+        raw_key, value := assignment_fields(line, offset)
+        if section == "package" {
+            if raw_key == "name" {
+                if package_seen {
+                    return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                            error("duplicate package name")
+                }
+                name, name_error := read_string(value.clone())
+                if name_error != noerr {
+                    return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(), name_error
+                }
+                if !valid_quoted_name(value.clone()) {
+                    return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                            error("package name must be a lowercase Pleb identifier")
+                }
+                package_seen = true
+                pkg_name = name
+            } else if raw_key == "module" {
+                mp, mperr := read_string(value.clone())
+                if mperr != noerr {
+                    return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(), mperr
+                }
+                if !valid_module_path(mp.clone()) {
+                    return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                            error("invalid module path %s", mp)
+                }
+                mod_path = mp
+            } else if raw_key == "pleb" {
+                pv, pverr := read_string(value.clone())
+                if pverr != noerr {
+                    return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(), pverr
+                }
+                pleb_ver = pv
+            }
+        } else if section == "replace" {
+            mkey, was_q, kerr := parse_key_name(raw_key)
+            if kerr != noerr {
+                return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(), kerr
+            }
+            if !valid_module_path(mkey.clone()) {
+                return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                        error("invalid replace module path %s", mkey)
+            }
+            target_path, rerr := dependency(value)
+            if rerr != noerr {
+                return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(), rerr
+            }
+            if target_path == "" {
+                return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                        error("replace for %s requires a non-empty path", mkey)
+            }
+            replaces.put(mkey, target_path)
+        } else if section.starts_with("deps.") {
+            if raw_key != "path" {
+                return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                        error("dependency requires a local path")
+            }
+            if !section_name_valid || section_name == "std" || section_name == "host" {
+                return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                        error("invalid dependency name %s", section_name)
+            }
+            if path_deps.get(section_name.clone()).is_some {
+                return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                        error("duplicate dependency %s", section_name)
+            }
+            dpath, derr := dependency(value)
+            if derr != noerr {
+                return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(), derr
+            }
+            if dpath == "" {
+                return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                        error("dependency %s requires a local path", section_name)
+            }
+            path_deps.put(section_name.clone(), dpath)
+        } else {
+            # [deps] entry: either v1 `foo = { path = "../foo" }` / `foo = "../foo"`
+            # or v2 `"example.com/acme/pkg" = "v1.2.0"`
+            mkey, was_quoted, kerr := parse_key_name(raw_key)
+            if kerr != noerr {
+                return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(), kerr
+            }
+            if value.starts_with("{") && value.ends_with("}") {
+                if !valid_name(mkey.clone()) || mkey == "std" || mkey == "host" {
+                    return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                            error("invalid dependency name %s", mkey)
+                }
+                if path_deps.get(mkey.clone()).is_some {
+                    return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                            error("duplicate dependency %s", mkey)
+                }
+                dpath, derr := dependency(value)
+                if derr != noerr {
+                    return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(), derr
+                }
+                if dpath == "" {
+                    return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                            error("dependency %s requires a local path", mkey)
+                }
+                path_deps.put(mkey, dpath)
+            } else {
+                strval, serr := read_string(value)
+                if serr != noerr {
+                    return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(), serr
+                }
+                if was_quoted || mkey.contains("/") || mkey.contains(".") || valid_semver(strval.clone()) {
+                    if !valid_module_path(mkey.clone()) || mkey == "std" || mkey == "host" {
+                        return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                                error("invalid dependency module path %s", mkey)
+                    }
+                    if !valid_semver(strval.clone()) {
+                        return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                                error("dependency %s requires a semantic version vMAJOR.MINOR.PATCH, got %s",
+                                mkey, strval)
+                    }
+                    if ver_deps.get(mkey.clone()).is_some {
+                        return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                                error("duplicate dependency %s", mkey)
+                    }
+                    ver_deps.put(mkey, strval)
+                } else {
+                    if !valid_name(mkey.clone()) || mkey == "std" || mkey == "host" {
+                        return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                                error("invalid dependency name %s", mkey)
+                    }
+                    if path_deps.get(mkey.clone()).is_some {
+                        return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                                error("duplicate dependency %s", mkey)
+                    }
+                    if strval == "" {
+                        return "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                                error("dependency %s requires a local path", mkey)
+                    }
+                    path_deps.put(mkey, strval)
+                }
+            }
+        }
+    }
+    if pkg_name == "" && mod_path != "" {
+        pkg_name = module_alias(mod_path.clone())
+    }
+    return pkg_name, mod_path, pleb_ver, path_deps, ver_deps, replaces, noerr
+}
+
+func format_v2(
+    pkg_name:  str,
+    mod_path:  str,
+    pleb_ver:  str,
+    path_deps: &map<str, str>,
+    ver_deps:  &map<str, str>,
+    replaces:  &map<str, str>
+) list<str> {
+    lines := ["[package]"]
+    if mod_path != "" { lines.push("module = \"" + mod_path + "\"") }
+    if pkg_name != "" && mod_path == "" { lines.push("name = \"" + pkg_name + "\"") }
+    if pleb_ver != "" { lines.push("pleb = \"" + pleb_ver + "\"") }
+    lines.push("")
+    lines.push("[deps]")
+    for k in sort_strs(path_deps.keys()) {
+        v := path_deps.get(k.clone())
+        if v.is_some { lines.push(k + " = { path = \"" + v.value + "\" }") }
+    }
+    for k in sort_strs(ver_deps.keys()) {
+        v := ver_deps.get(k.clone())
+        if v.is_some { lines.push("\"" + k + "\" = \"" + v.value + "\"") }
+    }
+    rep_keys := sort_strs(replaces.keys())
+    if rep_keys.len() > 0 {
+        lines.push("")
+        lines.push("[replace]")
+        for k in rep_keys {
+            v := replaces.get(k.clone())
+            if v.is_some { lines.push("\"" + k + "\" = { path = \"" + v.value + "\" }") }
+        }
+    }
+    return lines
+}

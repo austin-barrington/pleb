@@ -1,0 +1,282 @@
+# PE32+ (Windows x86-64) executable writer and import table builder.
+# Deterministic (TimeDateStamp = 0), fixed ImageBase 0x140000000, W^X sections
+# (.text RX at RVA 0x1000, .data RW page-aligned directly after .text).
+
+import binary
+
+const image_base = 0x140000000
+const text_rva   = 0x1000
+const header_len = 0x200
+
+type Block = (str, list<byte>, list<(str, int, str)>)
+
+func win_imports() list<(str, list<str>)> {
+    return [
+            ("KERNEL32.dll", [
+            "VirtualAlloc",
+            "VirtualFree",
+            "GetStdHandle",
+            "ReadFile",
+            "WriteFile",
+            "CloseHandle",
+            "ExitProcess",
+            "GetLastError",
+            "CreateFileW",
+            "SetFilePointerEx",
+            "GetFileAttributesExW",
+            "GetFileInformationByHandle",
+            "GetFinalPathNameByHandleW",
+            "DeleteFileW",
+            "MoveFileExW",
+            "CreateDirectoryW",
+            "RemoveDirectoryW",
+            "FindFirstFileW",
+            "FindNextFileW",
+            "FindClose",
+            "GetCurrentDirectoryW",
+            "GetCommandLineW",
+            "GetEnvironmentVariableW",
+            "GetModuleFileNameW",
+            "CreatePipe",
+            "SetHandleInformation",
+            "PeekNamedPipe",
+            "CreateProcessW",
+            "WaitForSingleObject",
+            "GetExitCodeProcess",
+            "CreateThread",
+            "GetSystemTimePreciseAsFileTime",
+            "Sleep",
+            ]),
+            ("api-ms-win-core-synch-l1-2-0.dll", [
+            "WaitOnAddress",
+            "WakeByAddressAll",
+            ]),
+            ("bcrypt.dll", [
+            "BCryptGenRandom",
+            ]),
+    ]
+}
+
+func align_up(value: int, align: int) int {
+    step := align.clone()
+    if align != 0 {
+        rem := value.clone() % align
+        if rem == 0 { return value }
+        return value + (step - rem)
+    }
+    return value
+}
+
+func zero_bytes(count: int) list<byte> {
+    bytes: list<byte>
+    for i := 0; i < count; i = i + 1 { bytes.push(0x00) }
+    return bytes
+}
+
+func pad_to(bytes: &mut list<byte>, limit: int) {
+    for bytes.len() < limit { bytes.push(0x00) }
+}
+
+func ascii_name(name: str, width: int) list<byte> {
+    bytes := name.bytes()
+    pad_to(&mut bytes, width)
+    return bytes
+}
+
+func cstr_bytes(name: str) list<byte> {
+    bytes := name.bytes()
+    bytes.push(0x00)
+    return bytes
+}
+
+# Build the page-padding block for .text plus all .data blocks (rt.globals_ptr,
+# IAT, ILT, Import Directory Table, DLL names, and Hint/Name entries).
+# Returns (extra_blocks, import_dir_rva, import_dir_size, iat_rva, iat_size).
+func data_blocks(text_len: int) ((list<Block>, int, int, int, int), err) {
+    imports  := win_imports()
+    pad_len  := align_up(text_len.clone(), 4096) - text_len.clone()
+    data_rva := text_rva + text_len + pad_len.clone()
+    # Layout inside .data:
+    #   +0          rt.globals_ptr (8 bytes)
+    #   +8          IAT (sum of (len(fns)+1)*8 bytes across DLLs)
+    #   +iat_size   ILT (same size as IAT)
+    #   +2*iat_size Import Directory Table ((len(dlls)+1)*20 bytes)
+    #   ...         DLL ASCII NUL-terminated names
+    #   ...         2-byte-aligned Hint/Name entries (u16 hint=0 + ASCII + NUL)
+    iat_size := 0
+    for dll in imports.clone() { iat_size = iat_size + (dll.1.len() + 1) * 8 }
+    iat_rva  := data_rva.clone() + 8
+    ilt_rva  := iat_rva.clone() + iat_size.clone()
+    idt_rva  := ilt_rva.clone() + iat_size.clone()
+    idt_size := (imports.len() + 1) * 20
+    cursor   := idt_rva.clone() + idt_size.clone()
+    dll_name_rvas: list<int>
+    dll_name_bytes: list<byte>
+    for dll in imports.clone() {
+        dll_name_rvas.push(cursor.clone())
+        name_b := cstr_bytes(dll.0)
+        cursor = cursor + name_b.len()
+        for b in name_b { dll_name_bytes.push(b) }
+    }
+    if cursor % 2 != 0 {
+        dll_name_bytes.push(0x00)
+        cursor = cursor + 1
+    }
+    hint_rvas: list<int>
+    hint_bytes: list<byte>
+    for dll in imports.clone() {
+        for fn_name in dll.1 {
+            hint_rvas.push(cursor.clone())
+            entry_hdr: list<byte> = [0x00, 0x00]
+            entry := entry_hdr + cstr_bytes(fn_name)
+            if entry.len() % 2 != 0 { entry.push(0x00) }
+            cursor = cursor + entry.len()
+            for b in entry { hint_bytes.push(b) }
+        }
+    }
+    blocks: list<Block>
+    blocks.push(("rt.pe_pad", zero_bytes(pad_len), []))
+    blocks.push(("rt.globals_ptr", zero_bytes(8), []))
+    iat_index := 0
+    ilt_bytes: list<byte>
+    idt_bytes: list<byte>
+    table_offset := 0
+    for dll, dll_idx in imports {
+        dll_ilt_rva := ilt_rva.clone() + table_offset.clone()
+        dll_iat_rva := iat_rva.clone() + table_offset.clone()
+        for fn_name in dll.1 {
+            hrva := hint_rvas[iat_index.clone()].clone()
+            entry_bytes, pack_err := binary::little_endian([(hrva, 8)])
+            if pack_err != noerr { return ([], 0, 0, 0, 0), pack_err }
+            blocks.push(("iat." + fn_name, entry_bytes.clone(), []))
+            for b in entry_bytes { ilt_bytes.push(b) }
+            iat_index = iat_index + 1
+            table_offset = table_offset + 8
+        }
+        blocks.push(("iat.end." + dll_idx.to_str(), zero_bytes(8), []))
+        for b in zero_bytes(8) { ilt_bytes.push(b) }
+        table_offset = table_offset + 8
+        desc, desc_err := binary::little_endian([
+                (dll_ilt_rva, 4),
+                (0, 4),
+                (0, 4),
+                (dll_name_rvas[dll_idx].clone(), 4),
+                (dll_iat_rva, 4),
+                ])
+        if desc_err != noerr { return ([], 0, 0, 0, 0), desc_err }
+        for b in desc { idt_bytes.push(b) }
+    }
+    for b in zero_bytes(20) { idt_bytes.push(b) }
+    blocks.push(("rt.pe_meta", ilt_bytes + idt_bytes + dll_name_bytes + hint_bytes, []))
+    return (blocks, idt_rva, idt_size, iat_rva, iat_size), noerr
+}
+
+func section_header(
+    name:            str,
+    virtual_size:    int,
+    virtual_address: int,
+    raw_size:        int,
+    raw_pointer:     int,
+    characteristics: int
+) (list<byte>, err) {
+    fields, problem := binary::little_endian([
+            (virtual_size, 4),
+            (virtual_address, 4),
+            (raw_size, 4),
+            (raw_pointer, 4),
+            (0, 4),
+            (0, 4),
+            (0, 2),
+            (0, 2),
+            (characteristics, 4),
+            ])
+    if problem != noerr { return [], problem }
+    return ascii_name(name, 8) + fields, noerr
+}
+
+func image(
+    linked:           list<byte>,
+    text_aligned_len: int,
+    import_dir_rva:   int,
+    import_dir_size:  int,
+    iat_rva:          int,
+    iat_size:         int
+) (list<byte>, err) {
+    if text_aligned_len < 0 || text_aligned_len > linked.len() {
+        return [], error("invalid PE32+ .text section length")
+    }
+    data_len     := linked.len() - text_aligned_len.clone()
+    data_raw_len := align_up(data_len.clone(), 0x200)
+    size_image   := align_up(text_rva + text_aligned_len.clone() + data_len.clone(), 0x1000)
+    dos_sig: list<byte> = [0x4d, 0x5a]
+    dos := dos_sig + zero_bytes(58)
+    lfanew, lfa_err := binary::little_endian([(0x40, 4)])
+    if lfa_err != noerr { return [], lfa_err }
+    pe_sig: list<byte> = [0x50, 0x45, 0x00, 0x00]
+    coff, coff_err := binary::little_endian([
+            (0x8664, 2),  # IMAGE_FILE_MACHINE_AMD64
+            (2, 2),  # NumberOfSections
+            (0, 4),  # TimeDateStamp (deterministic)
+            (0, 4),  # PointerToSymbolTable
+            (0, 4),  # NumberOfSymbols
+            (240, 2),  # SizeOfOptionalHeader
+            (0x0022, 2),  # EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+            ])
+    if coff_err != noerr { return [], coff_err }
+    opt_head, opt_err := binary::little_endian([
+            (0x020b, 2),  # PE32+
+            (0, 2),  # Linker versions
+            (text_aligned_len.clone(), 4),
+            (data_raw_len.clone(), 4),
+            (0, 4),  # SizeOfUninitializedData
+            (text_rva, 4),  # AddressOfEntryPoint
+            (text_rva, 4),  # BaseOfCode
+            (image_base, 8),  # ImageBase
+            (0x1000, 4),  # SectionAlignment
+            (0x200, 4),  # FileAlignment
+            (6, 2), (0, 2),  # OS version 6.0
+            (0, 2), (0, 2),  # Image version
+            (6, 2), (0, 2),  # Subsystem version 6.0
+            (0, 4),  # Win32VersionValue
+            (size_image, 4),
+            (header_len, 4),  # SizeOfHeaders
+            (0, 4),  # CheckSum
+            (3, 2),  # IMAGE_SUBSYSTEM_WINDOWS_CUI
+            (0x0100, 2),  # NX_COMPAT
+            (0x1000000, 8),  # SizeOfStackReserve (16 MiB)
+            (0x10000, 8),  # SizeOfStackCommit (64 KiB)
+            (0x100000, 8),  # SizeOfHeapReserve (1 MiB)
+            (0x1000, 8),  # SizeOfHeapCommit (4 KiB)
+            (0, 4),  # LoaderFlags
+            (16, 4),  # NumberOfRvaAndSizes
+            (0, 4), (0, 4),  # 0: Export
+            (import_dir_rva, 4), (import_dir_size, 4),  # 1: Import
+            (0, 4), (0, 4),  # 2: Resource
+            (0, 4), (0, 4),  # 3: Exception
+            (0, 4), (0, 4),  # 4: Security
+            (0, 4), (0, 4),  # 5: BaseReloc
+            (0, 4), (0, 4),  # 6: Debug
+            (0, 4), (0, 4),  # 7: Architecture
+            (0, 4), (0, 4),  # 8: GlobalPtr
+            (0, 4), (0, 4),  # 9: TLS
+            (0, 4), (0, 4),  # 10: LoadConfig
+            (0, 4), (0, 4),  # 11: BoundImport
+            (iat_rva, 4), (iat_size, 4),  # 12: IAT
+            (0, 4), (0, 4),  # 13: DelayImport
+            (0, 4), (0, 4),  # 14: CLR
+            (0, 4), (0, 4),  # 15: Reserved
+            ])
+    if opt_err != noerr { return [], opt_err }
+    text_sec, text_err := section_header(".text", text_aligned_len.clone(), text_rva,
+            text_aligned_len.clone(), header_len, 0x60000020)
+    if text_err != noerr { return [], text_err }
+    data_sec, data_err := section_header(".data", data_len.clone(), text_rva +
+            text_aligned_len.clone(), data_raw_len.clone(), header_len + text_aligned_len,
+            0xc0000040)
+    if data_err != noerr { return [], data_err }
+    headers := dos + lfanew + pe_sig + coff + opt_head + text_sec + data_sec
+    pad_to(&mut headers, header_len)
+    out := headers + linked
+    pad_to(&mut out, header_len + text_aligned_len + data_raw_len)
+    return out, noerr
+}

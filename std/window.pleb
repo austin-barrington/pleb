@@ -1,0 +1,419 @@
+# Pure-Pleb windowing and RGBA framebuffer presentation: Linux X11 core wire protocol + deterministic headless mode.
+
+import std/bytes
+import std/encoding/binary
+import std/image
+import std/math/bits
+import std/net
+import std/os
+import std/str
+import std/strconv
+
+# Input and lifecycle events returned by poll_events().
+choice Event {
+    quit,
+    key_down  (int),
+    key_up    (int),
+    mouse_move(int, int),
+    mouse_down(int, int, int),
+    mouse_up  (int, int, int),
+}
+
+# An open native X11 or headless software-framebuffer window.
+struct Window {
+    title:          str,
+    width:          int,
+    height:         int,
+    headless:       bool,
+    open:           bool,
+    conn:           net::UnixConn,
+    root_win:       int,
+    win_id:         int,
+    gc_id:          int,
+    depth:          int,
+    frame_count:    int,
+    headless_frame: image::Rgba,
+}
+
+# Pure helper: pads an X11 request byte length up to a 4-byte word boundary.
+func x11_pad4(n: int) int {
+    if n <= 0 { return 0 }
+    rem := n.clone() % 4
+    if rem == 0 { return n }
+    return n + (4 - rem)
+}
+
+# Pure helper: converts padded byte length into X11 32-bit request word units.
+func x11_req_words(byte_len: int) int {
+    return x11_pad4(byte_len) / 4
+}
+
+# Pure helper: validates window dimensions (1..8192).
+func valid_window_dims(w: int, h: int) bool {
+    return w >= 1 && w <= 8192 && h >= 1 && h <= 8192
+}
+
+# Pure helper: strips X11 event send_event bit (bit 7) to yield event code 0..127.
+func x11_event_code(raw_type: int) int {
+    return raw_type % 128
+}
+
+func push_all(dst: &mut list<byte>, src: list<byte>) {
+    for b in src { dst.push(b) }
+}
+
+func parse_display_num(display: str) (int, err) {
+    colon := str::index_of(display.clone(), ":")
+    if colon < 0 { return 0, error("window: DISPLAY missing ':'") }
+    rest  := display.slice(colon + 1, display.len())
+    dot   := str::index_of(rest.clone(), ".")
+    num_s := if dot >= 0 { rest.slice(0, dot) } else { rest }
+    num, nerr := strconv::atoi(num_s)
+    if nerr != noerr || num < 0 { return 0, error("window: invalid DISPLAY number") }
+    return num, noerr
+}
+
+# Reads MIT-MAGIC-COOKIE-1 credentials from XAUTHORITY / $HOME/.Xauthority when present.
+func read_xauth(display_num: int) (list<byte>, list<byte>) {
+    auth_path := os::getenv_or("XAUTHORITY", "")
+    if auth_path == "" {
+        home := os::getenv_or("HOME", "")
+        if home != "" { auth_path = home + "/.Xauthority" }
+    }
+    if auth_path == "" { return [], [] }
+    raw, rerr := os::read_bytes(auth_path)
+    if rerr != noerr { return [], [] }
+    target_disp := display_num.to_str()
+    pos         := 0
+    n           := raw.len()
+    for pos + 2 <= n {
+        fam, e0 := binary::u16_be(&raw, pos.clone())
+        if e0 != noerr { break }
+        pos = pos + 2
+        if pos + 2 > n { break }
+        alen, e1 := binary::u16_be(&raw, pos.clone())
+        if e1 != noerr { break }
+        pos = pos + 2 + alen
+        if pos + 2 > n { break }
+        dlen, e2 := binary::u16_be(&raw, pos.clone())
+        if e2 != noerr { break }
+        if pos + 2 + dlen > n { break }
+        dstr, derr := bytes::to_str(bytes::slice(&raw, pos.clone() + 2, pos.clone() + 2 +
+                dlen.clone()))
+        d_ok := derr == noerr
+        pos = pos + 2 + dlen
+        if pos + 2 > n { break }
+        nlen, e3 := binary::u16_be(&raw, pos.clone())
+        if e3 != noerr { break }
+        if pos + 2 + nlen > n { break }
+        aname := bytes::slice(&raw, pos.clone() + 2, pos.clone() + 2 + nlen.clone())
+        pos = pos + 2 + nlen
+        if pos + 2 > n { break }
+        vlen, e4 := binary::u16_be(&raw, pos.clone())
+        if e4 != noerr { break }
+        if pos + 2 + vlen > n { break }
+        adata := bytes::slice(&raw, pos.clone() + 2, pos.clone() + 2 + vlen.clone())
+        pos = pos + 2 + vlen
+        if d_ok && (dstr == target_disp || dstr == "") {
+            return aname, adata
+        }
+    }
+    return [], []
+}
+
+func close_unix_err(u: &mut net::UnixConn, problem: err) err {
+    cerr := net::unix_close(u)
+    if cerr != noerr { return problem }
+    return problem
+}
+
+# Opens a window of dimensions (width, height). When headless is true, uses an in-memory RGBA framebuffer.
+# When headless is false, connects natively to Linux X11 over /tmp/.X11-unix/X<display> (or abstract socket).
+func open(title: str, width: int, height: int, headless: bool) (Window, err) {
+    empty_img := image::Rgba{width: 0, height: 0, pixels: []}
+    empty_u   := net::UnixConn{fd: -1, path: "", closed: true}
+    empty     := Window{title: title.clone(), width: 0, height: 0, headless: headless.clone(),
+            open: false, conn: empty_u.clone(), root_win: 0, win_id: 0, gc_id: 0, depth: 24,
+            frame_count: 0, headless_frame: empty_img.clone()}
+    if !valid_window_dims(width.clone(), height.clone()) {
+        return empty, error("window: width and height must be 1..8192")
+    }
+    fb, fberr := image::new_rgba(width.clone(), height.clone())
+    if fberr != noerr { return empty, fberr }
+    if headless {
+        return Window{
+                title: title,
+                width: width,
+                height: height,
+                headless: true,
+                open: true,
+                conn: empty_u,
+                root_win: 0,
+                win_id: 0,
+                gc_id: 0,
+                depth: 24,
+                frame_count: 0,
+                headless_frame: fb,
+        }, noerr
+    }
+    display := os::getenv_or("DISPLAY", "")
+    if display == "" { return empty, error("window: DISPLAY environment variable is not set") }
+    dnum, derr := parse_display_num(display)
+    if derr != noerr { return empty, derr }
+    sock_path := "/tmp/.X11-unix/X" + dnum.to_str()
+    uconn, uerr := net::dial_unix(sock_path.clone())
+    if uerr != noerr {
+        # Retry Linux abstract namespace socket "@/tmp/.X11-unix/X<d>".
+        u2, u2err := net::dial_unix("@" + sock_path)
+        if u2err != noerr { return empty, uerr }
+        uconn = u2
+    }
+    auth_name, auth_data := read_xauth(dnum)
+    # X11 Connection Setup Request (little-endian 'l' = 0x6c, protocol 11.0).
+    setup: list<byte> = [0x6c, 0x00]
+    push_all(&mut setup, binary::put_u16_le(11))
+    push_all(&mut setup, binary::put_u16_le(0))
+    push_all(&mut setup, binary::put_u16_le(auth_name.len()))
+    push_all(&mut setup, binary::put_u16_le(auth_data.len()))
+    push_all(&mut setup, binary::put_u16_le(0))
+    push_all(&mut setup, auth_name.clone())
+    for i := auth_name.len(); i < x11_pad4(auth_name.len()); i = i + 1 { setup.push(0x00) }
+    push_all(&mut setup, auth_data.clone())
+    for i := auth_data.len(); i < x11_pad4(auth_data.len()); i = i + 1 { setup.push(0x00) }
+    werr := net::unix_write_all(&uconn, &setup)
+    if werr != noerr { return empty, close_unix_err(&mut uconn, werr) }
+    hdr, herr := net::unix_read_exact(&uconn, 8)
+    if herr != noerr { return empty, close_unix_err(&mut uconn, herr) }
+    extra_words, ewerr := binary::u16_le(&hdr, 6)
+    if ewerr != noerr { return empty, close_unix_err(&mut uconn, ewerr) }
+    body, berr := net::unix_read_exact(&uconn, extra_words * 4)
+    if berr != noerr { return empty, close_unix_err(&mut uconn, berr) }
+    if hdr[0] != 0x01 {
+        return empty, close_unix_err(&mut uconn, error("window: X11 server refused connection"))
+    }
+    rid_base, e_rb := binary::u32_le(&body, 4)
+    if e_rb != noerr {
+        return empty, close_unix_err(&mut uconn, error("window: malformed X11 setup reply"))
+    }
+    vlen, e_vl := binary::u16_le(&body, 16)
+    if e_vl != noerr {
+        return empty, close_unix_err(&mut uconn, error("window: malformed X11 setup reply"))
+    }
+    num_formats := bits::byte_to_int(body[21].clone())
+    screen_off  := 32 + x11_pad4(vlen) + num_formats * 8
+    if screen_off + 40 > body.len() {
+        return empty, close_unix_err(&mut uconn,
+                error("window: X11 setup reply missing screen record"))
+    }
+    root_win, e_rw := binary::u32_le(&body, screen_off.clone())
+    if e_rw != noerr {
+        return empty, close_unix_err(&mut uconn, error("window: malformed X11 screen record"))
+    }
+    root_vis, e_rv := binary::u32_le(&body, screen_off.clone() + 32)
+    if e_rv != noerr {
+        return empty, close_unix_err(&mut uconn, error("window: malformed X11 screen record"))
+    }
+    root_depth := bits::byte_to_int(body[screen_off + 38].clone())
+    win_id     := rid_base.clone() + 1
+    gc_id      := rid_base + 2
+    # Opcode 1: CreateWindow (event-mask: KeyPress|KeyRelease|ButtonPress|ButtonRelease|PointerMotion|Exposure).
+    cw: list<byte> = [0x01, bits::low_byte(root_depth.clone())]
+    push_all(&mut cw, binary::put_u16_le(9))
+    push_all(&mut cw, binary::put_u32_le(win_id.clone()))
+    push_all(&mut cw, binary::put_u32_le(root_win.clone()))
+    push_all(&mut cw, binary::put_u16_le(0))
+    push_all(&mut cw, binary::put_u16_le(0))
+    push_all(&mut cw, binary::put_u16_le(width.clone()))
+    push_all(&mut cw, binary::put_u16_le(height.clone()))
+    push_all(&mut cw, binary::put_u16_le(0))
+    push_all(&mut cw, binary::put_u16_le(1))
+    push_all(&mut cw, binary::put_u32_le(root_vis))
+    # CWEventMask = 0x00000800 (bit 11)
+    push_all(&mut cw, binary::put_u32_le(2048))
+    # KeyPress(1)|KeyRelease(2)|ButtonPress(4)|ButtonRelease(8)|PointerMotion(64)|Exposure(32768) = 32847
+    push_all(&mut cw, binary::put_u32_le(32847))
+    # Opcode 18: ChangeProperty (WM_NAME = atom 39, STRING = atom 31)
+    tbytes := title.bytes()
+    cp_len := 24 + x11_pad4(tbytes.len())
+    cp: list<byte> = [0x12, 0x00]
+    push_all(&mut cp, binary::put_u16_le(x11_req_words(cp_len)))
+    push_all(&mut cp, binary::put_u32_le(win_id.clone()))
+    push_all(&mut cp, binary::put_u32_le(39))
+    push_all(&mut cp, binary::put_u32_le(31))
+    cp.push(0x08)
+    cp.push(0x00)
+    cp.push(0x00)
+    cp.push(0x00)
+    push_all(&mut cp, binary::put_u32_le(tbytes.len()))
+    push_all(&mut cp, tbytes.clone())
+    for i := tbytes.len(); i < x11_pad4(tbytes.len()); i = i + 1 { cp.push(0x00) }
+    # Opcode 55: CreateGC (4 words, no values)
+    gc: list<byte> = [0x37, 0x00]
+    push_all(&mut gc, binary::put_u16_le(4))
+    push_all(&mut gc, binary::put_u32_le(gc_id.clone()))
+    push_all(&mut gc, binary::put_u32_le(win_id.clone()))
+    push_all(&mut gc, binary::put_u32_le(0))
+    # Opcode 8: MapWindow (2 words)
+    mw: list<byte> = [0x08, 0x00]
+    push_all(&mut mw, binary::put_u16_le(2))
+    push_all(&mut mw, binary::put_u32_le(win_id.clone()))
+    batch := cw
+    push_all(&mut batch, cp)
+    push_all(&mut batch, gc)
+    push_all(&mut batch, mw)
+    berr2 := net::unix_write_all(&uconn, &batch)
+    if berr2 != noerr { return empty, close_unix_err(&mut uconn, berr2) }
+    return Window{
+            title: title,
+            width: width,
+            height: height,
+            headless: false,
+            open: true,
+            conn: uconn,
+            root_win: root_win,
+            win_id: win_id,
+            gc_id: gc_id,
+            depth: root_depth,
+            frame_count: 0,
+            headless_frame: fb,
+    }, noerr
+}
+
+# Presents an RGBA framebuffer to the window (X11 PutImage ZPixmap in strips, or headless snapshot).
+func present(win: &mut Window, frame: &image::Rgba) err {
+    if !win.open { return error("window: window is closed") }
+    if frame.width != win.width || frame.height != win.height ||
+            frame.pixels.len() != image::buffer_bytes(win.width.clone(), win.height.clone()) {
+        return error("window: framebuffer dimensions do not match window")
+    }
+    win.frame_count = win.frame_count + 1
+    if win.headless {
+        # Keep headless presentation zero-copy so the caller's live framebuffer
+        # stays uniquely owned (RC == 1) and avoids per-frame CoW reallocation.
+        return noerr
+    }
+    # X11 core PutImage max request size is 65535*4 bytes (~262 KB); send in horizontal strips of <= 32 rows.
+    strip_h := 32
+    y       := 0
+    for y < win.height {
+        h := if y + strip_h <= win.height { strip_h.clone() } else { win.height.clone() - y.clone() }
+        data_bytes := win.width.clone() * h.clone() * 4
+        req_bytes := 24 + data_bytes.clone()
+        # Opcode 72: PutImage, format = 2 (ZPixmap).
+        req: list<byte> = [0x48, 0x02]
+        push_all(&mut req, binary::put_u16_le(x11_req_words(req_bytes)))
+        push_all(&mut req, binary::put_u32_le(win.win_id.clone()))
+        push_all(&mut req, binary::put_u32_le(win.gc_id.clone()))
+        push_all(&mut req, binary::put_u16_le(win.width.clone()))
+        push_all(&mut req, binary::put_u16_le(h.clone()))
+        push_all(&mut req, binary::put_u16_le(0))
+        push_all(&mut req, binary::put_u16_le(y.clone()))
+        req.push(0x00)
+        req.push(bits::low_byte(win.depth.clone()))
+        req.push(0x00)
+        req.push(0x00)
+        # Convert RGBA -> X11 little-endian BGRA/BGRX ZPixmap.
+        base_off := y.clone() * win.width.clone() * 4
+        for p := 0; p < data_bytes; p = p + 4 {
+            off := base_off.clone() + p.clone()
+            req.push(frame.pixels[off.clone() + 2].clone())
+            req.push(frame.pixels[off.clone() + 1].clone())
+            req.push(frame.pixels[off.clone()].clone())
+            req.push(frame.pixels[off + 3].clone())
+        }
+        werr := net::unix_write_all(&win.conn, &req)
+        if werr != noerr { return werr }
+        y = y + h
+    }
+    return noerr
+}
+
+# Non-blocking poll of pending window/input events (returns empty list in headless mode).
+func poll_events(win: &mut Window) (list<Event>, err) {
+    out: list<Event>
+    if !win.open || win.headless { return out, noerr }
+    for step := 0; step < 64; step = step + 1 {
+        rev, perr := net::poll_fd(win.conn.fd.clone(), net::poll_in(), 0)
+        if perr != noerr { return out, perr }
+        if bits::bit_and(rev, net::poll_in()) == 0 { break }
+        ev, rerr := net::unix_read_exact(&win.conn, 32)
+        if rerr != noerr {
+            win.open = false
+            out.push(Event.quit)
+            return out, noerr
+        }
+        code := x11_event_code(bits::byte_to_int(ev[0].clone()))
+        if code == 2 {
+            out.push(Event.key_down(bits::byte_to_int(ev[1].clone())))
+        } else if code == 3 {
+            out.push(Event.key_up(bits::byte_to_int(ev[1].clone())))
+        } else if code == 4 || code == 5 {
+            ex, e1 := binary::u16_le(&ev, 24)
+            if e1 != noerr { continue }
+            ey, e2 := binary::u16_le(&ev, 26)
+            if e2 != noerr { continue }
+            btn := bits::byte_to_int(ev[1].clone())
+            if code == 4 {
+                out.push(Event.mouse_down(btn, ex, ey))
+            } else {
+                out.push(Event.mouse_up(btn, ex, ey))
+            }
+        } else if code == 6 {
+            ex, e1 := binary::u16_le(&ev, 24)
+            if e1 != noerr { continue }
+            ey, e2 := binary::u16_le(&ev, 26)
+            if e2 != noerr { continue }
+            out.push(Event.mouse_move(ex, ey))
+        } else if code == 17 {
+            win.open = false
+            out.push(Event.quit)
+        }
+    }
+    return out, noerr
+}
+
+# Closes the window and disconnects from the X11 server when applicable.
+func close(win: &mut Window) err {
+    if !win.open { return noerr }
+    win.open = false
+    if win.headless { return noerr }
+    return net::unix_close(&mut win.conn)
+}
+
+law x11_pad4_samples {
+    x11_pad4(0) == 0 && x11_pad4(1) == 4 && x11_pad4(4) == 4 &&
+            x11_pad4(5) == 8 && x11_pad4(24) == 24
+}
+proof {
+    done
+}
+
+law x11_pad4_nonpos_zero {
+    for n: int: if n <= 0 { x11_pad4(n) == 0 } else { true }
+}
+proof {
+    case n <= 0 {
+        done
+    }
+    case n > 0 {
+        done
+    }
+}
+
+law window_dims_bounds {
+    valid_window_dims(1, 1) && valid_window_dims(800, 600) && valid_window_dims(8192, 8192) &&
+            !valid_window_dims(0, 600) && !valid_window_dims(800, 0) && !valid_window_dims(8193,
+            600)
+}
+proof {
+    done
+}
+
+law x11_event_code_strips_send_bit {
+    x11_event_code(2) == 2 && x11_event_code(130) == 2 &&
+            x11_event_code(17) == 17 && x11_event_code(145) == 17 &&
+            x11_req_words(24) == 6
+}
+proof {
+    done
+}

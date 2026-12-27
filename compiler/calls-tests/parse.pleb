@@ -1,0 +1,19 @@
+import std/io
+
+func show(text: str) str {
+    value := text.to_int()
+    if value.is_some { return text + "=" + value.value.to_str() }
+    return text + "=none"
+}
+
+func main() err {
+    # Texts in the i64 range; the native backend's ints are 64-bit, while the
+    # seed's are unbounded.
+    texts := ["0", "-0", "42", "-42", "0x7fffffffffffffff", "0xFF", "9223372036854775807",
+              "-9223372036854775808", "-0x10", "", "-", "0x", "12a", "1_000"]
+    line := ""
+    for text in texts { line = line + show(text) + " " }
+    low := -9223372036854775808
+    high := 9223372036854775807
+    return io::print(line + low.to_str() + " " + high.to_str() + " " + (-5).to_str() + " " + (0 - 7).to_str())
+}

@@ -1,0 +1,150 @@
+# RFC 4180 CSV reader and writer supporting quoted fields and escaped quotes.
+
+import std/bytes
+import std/math/bits
+import std/str
+
+# Pure helper: returns true when a CSV field byte requires double-quoting.
+func needs_quote_byte(b: int, delim: int) bool {
+    return b == delim || b == 34 || b == 10 || b == 13
+}
+
+# Pure helper: validates delimiter byte (printable ASCII other than quote/CR/LF).
+func valid_delim(delim: int) bool {
+    return delim >= 1 && delim <= 126 && delim != 34 && delim != 10 && delim != 13
+}
+
+# Parses RFC 4180 CSV text using comma delimiter into a table of rows.
+func parse(text: str) (list<list<str>>, err) {
+    return parse_with_delim(text, 44)
+}
+
+# Parses CSV text using a custom ASCII delimiter byte (e.g. 44 = ',', 9 = TAB).
+func parse_with_delim(text: str, delim: int) (list<list<str>>, err) {
+    if !valid_delim(delim.clone()) { return [], error("csv: invalid delimiter") }
+    bs := text.bytes()
+    n  := bs.len()
+    rows: list<list<str>>
+    if n == 0 { return rows, noerr }
+    row: list<str>
+    field: list<byte>
+    in_quotes := false
+    i         := 0
+    for i < n {
+        b := bits::byte_to_int(bs[i.clone()].clone())
+        if in_quotes {
+            if b == 34 {
+                if i + 1 < n && bits::byte_to_int(bs[i.clone() + 1].clone()) == 34 {
+                    field.push(0x22)
+                    i = i + 2
+                } else {
+                    in_quotes = false
+                    i = i + 1
+                }
+            } else {
+                field.push(bs[i.clone()].clone())
+                i = i + 1
+            }
+        } else {
+            if b == 34 && field.len() == 0 {
+                in_quotes = true
+                i = i + 1
+            } else if b == delim {
+                s, serr := bytes::to_str(field)
+                if serr != noerr { return [], serr }
+                row.push(s)
+                field = []
+                i = i + 1
+            } else if b == 13 || b == 10 {
+                s, serr := bytes::to_str(field)
+                if serr != noerr { return [], serr }
+                row.push(s)
+                rows.push(row)
+                row = []
+                field = []
+                if b == 13 && i + 1 < n && bits::byte_to_int(bs[i.clone() + 1].clone()) == 10 {
+                    i = i + 2
+                } else {
+                    i = i + 1
+                }
+            } else {
+                field.push(bs[i.clone()].clone())
+                i = i + 1
+            }
+        }
+    }
+    if in_quotes { return [], error("csv: unterminated quoted field") }
+    if field.len() > 0 || row.len() > 0 {
+        s, serr := bytes::to_str(field)
+        if serr != noerr { return [], serr }
+        row.push(s)
+        rows.push(row)
+    }
+    return rows, noerr
+}
+
+func format_field(cell: str, delim: int) str {
+    bs    := cell.bytes()
+    quote := false
+    for i := 0; i < bs.len(); i = i + 1 {
+        if needs_quote_byte(bits::byte_to_int(bs[i.clone()].clone()), delim.clone()) {
+            quote = true
+            break
+        }
+    }
+    if !quote { return cell }
+    out: list<byte>
+    out.push(0x22)
+    for i := 0; i < bs.len(); i = i + 1 {
+        b := bs[i.clone()].clone()
+        out.push(b.clone())
+        if b == 0x22 { out.push(0x22) }
+    }
+    out.push(0x22)
+    s, serr := bytes::to_str(out)
+    if serr != noerr { return cell }
+    return s
+}
+
+# Formats rows as RFC 4180 CSV text separated by ',' and LF newlines.
+func format(rows: &list<list<str>>) str {
+    nl := str::newline()
+    lines: list<str>
+    for i := 0; i < rows.len(); i = i + 1 {
+        r := rows[i.clone()].clone()
+        cells: list<str>
+        for c in r { cells.push(format_field(c, 44)) }
+        lines.push(str::join(",", cells))
+    }
+    if lines.len() == 0 { return "" }
+    return str::join(nl.clone(), lines) + nl
+}
+
+law comma_and_tab_valid_delims {
+    valid_delim(44) && valid_delim(9) && valid_delim(59) &&
+            !valid_delim(34) && !valid_delim(10) && !valid_delim(13) && !valid_delim(0)
+}
+proof {
+    done
+}
+
+law quote_and_newline_always_need_quoting {
+    for d: int: needs_quote_byte(34, d) && needs_quote_byte(10, d) && needs_quote_byte(13, d)
+}
+proof {
+    done
+}
+
+law delim_always_needs_quoting {
+    for d: int: needs_quote_byte(d, d)
+}
+proof {
+    done
+}
+
+law plain_ascii_no_quote_comma {
+    !needs_quote_byte(65, 44) && !needs_quote_byte(48, 44) && !needs_quote_byte(32, 44)
+}
+proof {
+    done
+}

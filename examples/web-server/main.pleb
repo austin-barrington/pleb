@@ -1,0 +1,662 @@
+# Flagship Pleb Example 1: Concurrent Task & Live Telemetry HTTP/1.1 Web Service.
+# Features:
+#   - Multi-threaded worker pool over typed channels (`std/sync`, zero data races)
+#   - Actor-owned persistent JSON task store + token-bucket rate limiter (`limiter_laws`)
+#   - Law-verified deterministic HTTP router (`router_laws`)
+#   - HTTP/1.1 keep-alive, JSON REST API, Server-Sent Events (SSE), ETag (SHA-256), gzip
+#
+# Usage:
+#   pleb build -O2 examples/web-server/main.pleb -o web-server
+#   ./web-server --port 8080 --workers 8 --data /tmp/tasks.json
+
+import std/bytes
+import std/crypto/sha256
+import std/encoding/json
+import std/flag
+import std/html
+import std/io
+import std/log
+import std/net
+import std/net/http
+import std/os
+import std/str
+import std/strconv
+import std/sync
+import std/time
+
+import limiter_laws
+import router_laws
+
+struct TaskItem {
+    id:        int,
+    title:     str,
+    completed: bool,
+}
+
+struct ConnState {
+    conn:        net::TcpConn,
+    read_buf:    list<byte>,
+    write_buf:   list<byte>,
+    write_off:   int,
+    close_after: bool,
+    want_out:    bool,
+}
+
+# State actor request: (worker_id, op, payload)
+# op: 1 = list_tasks, 2 = create_task, 3 = metrics, 4 = record_hit, 0 = shutdown
+type StateReq = (int, int, str)
+type StateResp = (int, str)
+
+func empty_conn_state() ConnState {
+    return ConnState{
+            conn: net::TcpConn{fd: -1, peer_host: "", peer_port: 0, closed: true},
+            read_buf: [],
+            write_buf: [],
+            write_off: 0,
+            close_after: false,
+            want_out: false,
+    }
+}
+
+func json_escape_str(text: str) str {
+    s := str::replace_all(text, "\\", "\\\\")
+    return str::replace_all(s, "\"", "\\\"")
+}
+
+func serialize_tasks_json(tasks: &list<TaskItem>) str {
+    parts: list<str>
+    for i := 0; i < tasks.len(); i = i + 1 {
+        t := tasks[i.clone()].clone()
+        d := if t.completed { "true" } else { "false" }
+        parts.push("{\"id\":" + t.id.to_str() + ",\"title\":\"" + json_escape_str(t.title) +
+                "\",\"done\":" + d + "}")
+    }
+    return "{\"tasks\":[" + str::join(",", parts) + "],\"count\":" + tasks.len().to_str() + "}"
+}
+
+func load_tasks_from_disk(data_path: str) list<TaskItem> {
+    out: list<TaskItem>
+    if data_path == "" || !os::exists(data_path.clone()) { return out }
+    raw, re := os::read_file(data_path)
+    if re != noerr { return out }
+    doc, pe := json::parse(raw)
+    if pe != noerr { return out }
+    arr_opt := json::obj_get(doc, "tasks")
+    if arr_opt.is_some {
+        arr := json::as_arr(arr_opt.value)
+        if arr.is_some {
+            items := arr.value
+            for elem in items {
+                id_v    := 0
+                title_v := ""
+                done_v  := false
+                io_opt  := json::obj_get(elem.clone(), "id")
+                if io_opt.is_some {
+                    iv := json::as_int(io_opt.value)
+                    if iv.is_some { id_v = iv.value }
+                }
+                to_opt := json::obj_get(elem.clone(), "title")
+                if to_opt.is_some {
+                    tv := json::as_str(to_opt.value)
+                    if tv.is_some { title_v = tv.value }
+                }
+                do_opt := json::obj_get(elem, "done")
+                if do_opt.is_some {
+                    dv := json::as_bool(do_opt.value)
+                    if dv.is_some { done_v = dv.value }
+                }
+                if id_v > 0 && title_v != "" {
+                    out.push(TaskItem{id: id_v, title: title_v, completed: done_v})
+                }
+            }
+        }
+    }
+    return out
+}
+
+func save_tasks_to_disk(data_path: str, body: str) err {
+    if data_path == "" { return noerr }
+    tmp_path := data_path.clone() + ".tmp"
+    we       := os::write_file(tmp_path.clone(), body)
+    if we != noerr { return we }
+    return os::rename(tmp_path, data_path)
+}
+
+func extract_title(body: str) str {
+    doc, pe := json::parse(body.clone())
+    if pe == noerr {
+        t_opt := json::obj_get(doc, "title")
+        if t_opt.is_some {
+            ts := json::as_str(t_opt.value)
+            if ts.is_some {
+                trimmed := ts.value.trim()
+                if trimmed != "" { return trimmed }
+            }
+        }
+    }
+    fallback := body.trim()
+    if fallback != "" && fallback.len() <= 120 { return fallback }
+    return "untitled task"
+}
+
+func dashboard_html() str {
+    return "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
+            "<title>Pleb Task &amp; Telemetry Service</title></head><body>" +
+            "<h1>Pleb Task &amp; Live Telemetry</h1>" +
+            "<p>Zero-dependency concurrent HTTP/1.1 service written in Pleb with Lean-replayed router &amp; rate-limiter laws.</p>" +
+            "<pre id=\"out\">Loading...</pre>" +
+            "<script>fetch('/api/tasks').then(r=>r.text()).then(t=>{document.getElementById('out').textContent=t});</script>" +
+            "</body></html>"
+}
+
+func state_actor(
+    req_ch:    channel<StateReq>,
+    replies:   list<channel<StateResp>>,
+    data_path: str,
+    rate_cap:  int,
+    start_ns:  int
+) err {
+    tasks   := load_tasks_from_disk(data_path.clone())
+    next_id := 1
+    for i := 0; i < tasks.len(); i = i + 1 {
+        if tasks[i.clone()].id >= next_id { next_id = tasks[i.clone()].id.clone() + 1 }
+    }
+    total_reqs := 0
+    tokens     := limiter_laws::safe_cap(rate_cap.clone())
+    last_ns    := start_ns.clone()
+    for {
+        req, rerr := req_ch.recv()
+        if rerr != noerr { return noerr }
+        wid, op, payload := req
+        if op == 0 { return noerr }
+        total_reqs = total_reqs + 1
+        # Refill token bucket based on elapsed milliseconds (up to rate_cap).
+        now_ns, te := time::monotonic_ns()
+        if te == noerr {
+            dt_ms := time::elapsed_ns(last_ns.clone(), now_ns.clone()) / 1000000
+            if dt_ms > 0 {
+                tokens = limiter_laws::refill_tokens(tokens, dt_ms * 100, rate_cap.clone())
+                last_ns = now_ns
+            }
+        }
+        status := 200
+        body   := ""
+        if op == 1 {
+            body = serialize_tasks_json(&tasks)
+        } else if op == 2 {
+            allowed, rem := limiter_laws::try_consume(tokens)
+            tokens = rem
+            if !allowed {
+                status = 429
+                body = "{\"error\":\"rate limit exceeded\"}"
+            } else {
+                title := html::strip_tags(extract_title(payload))
+                item  := TaskItem{id: next_id.clone(), title: title, completed: false}
+                next_id = next_id + 1
+                tasks.push(item.clone())
+                all_json := serialize_tasks_json(&tasks)
+                se       := save_tasks_to_disk(data_path.clone(), all_json)
+                if se != noerr {
+                    status = 500
+                    body = "{\"error\":\"storage write failed\"}"
+                } else {
+                    status = 201
+                    body = "{\"id\":" + item.id.to_str() + ",\"title\":\"" +
+                            json_escape_str(item.title) + "\",\"done\":false}"
+                }
+            }
+        } else if op == 3 {
+            cur_ns, ce := time::monotonic_ns()
+            up_ms := if ce == noerr { time::elapsed_ns(start_ns.clone(), cur_ns) / 1000000 } else { 0 }
+            body = "{\"requests\":" + total_reqs.to_str() + ",\"tasks\":" + tasks.len().to_str() +
+                    ",\"tokens\":" + tokens.to_str() + ",\"uptime_ms\":" + up_ms.to_str() + "}"
+        }
+        if wid >= 0 && wid < replies.len() {
+            serr := replies[wid].send((status, body))
+            if serr != noerr { return serr }
+        }
+    }
+}
+
+func wants_gzip(req: &http::Request) bool {
+    ae := http::header_get(&req.headers, "accept-encoding").to_lower()
+    return str::contains(ae, "gzip")
+}
+
+func handle_request(
+    req:      &http::Request,
+    wid:      int,
+    state_ch: &channel<StateReq>,
+    reply_ch: &channel<StateResp>
+) (http::Response, bool) {
+    route  := router_laws::match_route(req.method.clone(), req.path.clone())
+    use_gz := wants_gzip(req)
+    return case route{
+            index => (if use_gz { http::gzip_response(http::html_response(200, dashboard_html())) } else {
+        http::html_response(200, dashboard_html())
+            }, true),
+            health => (http::json_response(200, "{\"status\":\"ok\"}"), true),
+            tasks_list => handle_tasks_list(wid, state_ch, reply_ch, use_gz),
+            tasks_create => handle_tasks_create(req, wid, state_ch, reply_ch),
+            telemetry_sse => handle_sse(wid, state_ch, reply_ch),
+            metrics => handle_metrics(wid, state_ch, reply_ch),
+            method_not_allowed => (http::json_response(405, "{\"error\":\"method not allowed\"}"),
+            true),
+            not_found => (http::json_response(404, "{\"error\":\"not found\"}"), true),
+    }
+}
+
+func handle_tasks_list(
+    wid:      int,
+    state_ch: &channel<StateReq>,
+    reply_ch: &channel<StateResp>,
+    use_gz:   bool
+) (http::Response, bool) {
+    se := state_ch.send((wid, 1, ""))
+    if se != noerr { return http::json_response(503, "{\"error\":\"state unavailable\"}"), false }
+    res, re := reply_ch.recv()
+    if re != noerr { return http::json_response(503, "{\"error\":\"state timeout\"}"), false }
+    resp := http::json_response(res.0, res.1.clone())
+    etag := "\"" + sha256::hex_str(res.1).slice(0, 16) + "\""
+    http::header_set(&mut resp.headers, "etag", etag)
+    if use_gz { resp = http::gzip_response(resp) }
+    return resp, true
+}
+
+func handle_tasks_create(
+    req:      &http::Request,
+    wid:      int,
+    state_ch: &channel<StateReq>,
+    reply_ch: &channel<StateResp>
+) (http::Response, bool) {
+    body_s, be := bytes::to_str(req.body.clone())
+    if be != noerr { return http::json_response(400, "{\"error\":\"invalid utf-8 body\"}"), true }
+    se := state_ch.send((wid, 2, body_s))
+    if se != noerr { return http::json_response(503, "{\"error\":\"state unavailable\"}"), false }
+    res, re := reply_ch.recv()
+    if re != noerr { return http::json_response(503, "{\"error\":\"state timeout\"}"), false }
+    return http::json_response(res.0, res.1), true
+}
+
+func handle_metrics(
+    wid:      int,
+    state_ch: &channel<StateReq>,
+    reply_ch: &channel<StateResp>
+) (http::Response, bool) {
+    se := state_ch.send((wid, 3, ""))
+    if se != noerr { return http::json_response(503, "{\"error\":\"state unavailable\"}"), false }
+    res, re := reply_ch.recv()
+    if re != noerr { return http::json_response(503, "{\"error\":\"state timeout\"}"), false }
+    return http::json_response(res.0, res.1), true
+}
+
+func handle_sse(
+    wid:      int,
+    state_ch: &channel<StateReq>,
+    reply_ch: &channel<StateResp>
+) (http::Response, bool) {
+    se := state_ch.send((wid, 3, ""))
+    if se != noerr { return http::json_response(503, "{\"error\":\"state unavailable\"}"), false }
+    res, re := reply_ch.recv()
+    if re != noerr { return http::json_response(503, "{\"error\":\"state timeout\"}"), false }
+    sse_body := http::format_sse("telemetry", res.1) + http::format_sse("ping", "ok")
+    resp     := http::text_response(200, sse_body)
+    http::header_set(&mut resp.headers, "content-type", "text/event-stream")
+    http::header_set(&mut resp.headers, "cache-control", "no-cache")
+    return resp, false
+}
+
+func worker_loop(
+    wid:      int,
+    conn_ch:  channel<net::TcpConn>,
+    state_ch: channel<StateReq>,
+    reply_ch: channel<StateResp>
+) err {
+    for {
+        conn, cerr := conn_ch.recv()
+        if cerr != noerr { return noerr }
+        leftover: list<byte>
+        for step := 0; step < 200000; step = step + 1 {
+            req, has_req, rerr := http::read_request(&conn, &mut leftover)
+            if rerr != noerr || !has_req { break }
+            resp, allow_ka := handle_request(&req, wid.clone(), &state_ch, &reply_ch)
+            ka   := allow_ka && http::wants_keep_alive(&req)
+            werr := http::write_response(&conn, &resp, ka.clone())
+            if werr != noerr || !ka { break }
+        }
+        ce := net::tcp_close(&mut conn)
+        if ce != noerr { continue }
+    }
+}
+
+func epoll_close_slot(
+    poller:     &net::Poller,
+    fd:         int,
+    slot:       int,
+    cs:         &mut ConnState,
+    fd_to_slot: &mut map<int, int>,
+    free_slots: &mut list<int>
+) {
+    de   := net::poller_del(poller, fd.clone())
+    ok_d := de == noerr
+    ce   := net::tcp_close(&mut cs.conn)
+    ok_c := ce == noerr
+    fd_to_slot.delete(fd)
+    free_slots.push(slot)
+    if !ok_d || !ok_c {
+        # Best-effort teardown on closed/errored peer socket.
+    }
+}
+
+func epoll_worker_loop(
+    wid:      int,
+    listener: net::TcpListener,
+    state_ch: channel<StateReq>,
+    reply_ch: channel<StateResp>
+) err {
+    poller, perr := net::poller_new()
+    if perr != noerr { return perr }
+    lfd  := listener.fd.clone()
+    aerr := net::poller_add(&poller, lfd.clone(), net::epoll_in(), lfd.clone())
+    if aerr != noerr {
+        ce_p := net::poller_close(&mut poller)
+        if ce_p != noerr { return aerr }
+        return aerr
+    }
+    conns: list<ConnState>
+    free_slots: list<int>
+    fd_to_slot: map<int, int>
+    base_ev := net::epoll_in() + net::epoll_rdhup()
+    rw_ev   := base_ev.clone() + net::epoll_out()
+    for {
+        events, werr := net::poller_wait(&poller, 64, 1000)
+        if werr != noerr {
+            break
+        }
+        for i := 0; i < events.len(); i = i + 1 {
+            ev := events[i.clone()].clone()
+            if ev.token == lfd {
+                for a := 0; a < 128; a = a + 1 {
+                    conn, has_conn, ace := net::accept_nb(&listener)
+                    if ace != noerr || !has_conn { break }
+                    cfd := conn.fd.clone()
+                    ae  := net::poller_add(&poller, cfd.clone(), base_ev.clone(), cfd.clone())
+                    if ae != noerr {
+                        ce := net::tcp_close(&mut conn)
+                        if ce != noerr { continue }
+                        continue
+                    }
+                    new_cs := ConnState{
+                            conn: conn,
+                            read_buf: [],
+                            write_buf: [],
+                            write_off: 0,
+                            close_after: false,
+                            want_out: false,
+                    }
+                    slot := 0
+                    if free_slots.len() > 0 {
+                        popped := free_slots.pop()
+                        if popped.is_some {
+                            slot = popped.value
+                            conns[slot.clone()] = new_cs
+                        } else {
+                            slot = conns.len()
+                            conns.push(new_cs)
+                        }
+                    } else {
+                        slot = conns.len()
+                        conns.push(new_cs)
+                    }
+                    fd_to_slot.put(cfd, slot)
+                }
+                continue
+            }
+            fd       := ev.token
+            slot_opt := fd_to_slot.get(fd.clone())
+            if !slot_opt.is_some { continue }
+            slot := 0
+            if slot_opt.is_some { slot = slot_opt.value }
+            cs := conns[slot.clone()].clone()
+            conns[slot.clone()] = empty_conn_state()
+            peer_eof  := false
+            fatal_err := false
+
+            # Step A: drain readable bytes until EAGAIN/EOF/error.
+            if net::mask_has_in(ev.events.clone()) || net::mask_has_rdhup(ev.events.clone()) {
+                for r := 0; r < 16; r = r + 1 {
+                    chunk, wb, eof, rerr := net::tcp_read_nb(&cs.conn, 16384)
+                    if rerr != noerr {
+                        fatal_err = true
+                        break
+                    }
+                    if wb { break }
+                    if eof {
+                        peer_eof = true
+                        break
+                    }
+                    if cs.read_buf.len() == 0 {
+                        cs.read_buf = chunk
+                    } else {
+                        for j := 0; j < chunk.len(); j = j + 1 {
+                            cs.read_buf.push(chunk[j.clone()].clone())
+                        }
+                    }
+                    if cs.read_buf.len() > 16842752 {
+                        fatal_err = true
+                        break
+                    }
+                }
+            }
+            if net::mask_has_err_or_hup(ev.events.clone()) && cs.read_buf.len() == 0 {
+                peer_eof = true
+            }
+
+            # Step B: parse and handle all complete HTTP/1.1 requests.
+            if !fatal_err && !cs.close_after {
+                for step := 0; step < 64; step = step + 1 {
+                    hend := http::find_header_end(&cs.read_buf)
+                    if hend < 0 {
+                        if cs.read_buf.len() > 65536 { fatal_err = true }
+                        break
+                    }
+                    head_only := bytes::slice(&cs.read_buf, 0, hend.clone() + 4)
+                    req, rperr := http::parse_request(&head_only)
+                    if rperr != noerr {
+                        fatal_err = true
+                        break
+                    }
+                    cl_str  := http::header_get(&req.headers, "content-length")
+                    body_at := hend + 4
+                    want_cl := 0
+                    if cl_str != "" {
+                        parsed, cerr := strconv::atoi(cl_str)
+                        if cerr != noerr || parsed < 0 || parsed > 16777216 {
+                            fatal_err = true
+                            break
+                        }
+                        want_cl = parsed
+                    }
+                    need := body_at.clone() + want_cl.clone()
+                    if cs.read_buf.len() < need { break }
+                    req.body = bytes::slice(&cs.read_buf, body_at, need.clone())
+                    if need == cs.read_buf.len() {
+                        cs.read_buf = []
+                    } else {
+                        cs.read_buf = bytes::slice(&cs.read_buf, need, cs.read_buf.len())
+                    }
+                    resp, allow_ka := handle_request(&req, wid.clone(), &state_ch, &reply_ch)
+                    ka   := allow_ka && http::wants_keep_alive(&req)
+                    wire := http::format_response(&resp, ka.clone())
+                    if cs.write_buf.len() == 0 {
+                        cs.write_buf = wire
+                        cs.write_off = 0
+                    } else {
+                        for j := 0; j < wire.len(); j = j + 1 {
+                            cs.write_buf.push(wire[j.clone()].clone())
+                        }
+                    }
+                    if !ka {
+                        cs.close_after = true
+                        break
+                    }
+                }
+            }
+
+            # Step C: flush pending outbound bytes until drained or EAGAIN.
+            if !fatal_err {
+                for w := 0; w < 64; w = w + 1 {
+                    rem := cs.write_buf.len() - cs.write_off.clone()
+                    if rem <= 0 {
+                        if cs.write_buf.len() > 0 {
+                            cs.write_buf = []
+                            cs.write_off = 0
+                        }
+                        break
+                    }
+                    end := if rem > 65536 { cs.write_off.clone() + 65536 } else { cs.write_buf.len() }
+                    chunk := if cs.write_off == 0 && end == cs.write_buf.len() {
+                        cs.write_buf.clone()
+                    } else {
+                        bytes::slice(&cs.write_buf, cs.write_off.clone(), end)
+                    }
+                    sent, wb, swerr := net::tcp_write_nb(&cs.conn, chunk)
+                    if swerr != noerr {
+                        fatal_err = true
+                        break
+                    }
+                    if wb { break }
+                    if sent <= 0 {
+                        fatal_err = true
+                        break
+                    }
+                    cs.write_off = cs.write_off + sent
+                    if cs.write_off >= cs.write_buf.len() {
+                        cs.write_buf = []
+                        cs.write_off = 0
+                        break
+                    }
+                }
+            }
+
+            # Step D: close or update EPOLLOUT interest mask.
+            has_pending := cs.write_off < cs.write_buf.len()
+            if fatal_err || (!has_pending && (cs.close_after || peer_eof)) {
+                epoll_close_slot(&poller, fd, slot, &mut cs, &mut fd_to_slot, &mut free_slots)
+            } else {
+                if has_pending != cs.want_out {
+                    new_mask := if has_pending { rw_ev.clone() } else { base_ev.clone() }
+                    me       := net::poller_mod(&poller, fd.clone(), new_mask, fd.clone())
+                    if me != noerr {
+                        epoll_close_slot(&poller, fd, slot, &mut cs, &mut fd_to_slot,
+                                &mut free_slots)
+                        continue
+                    }
+                    cs.want_out = has_pending
+                }
+                conns[slot] = cs
+            }
+        }
+    }
+    for i := 0; i < conns.len(); i = i + 1 {
+        if !conns[i.clone()].conn.closed {
+            ce := net::tcp_close(&mut conns[i.clone()].conn)
+            if ce != noerr { continue }
+        }
+    }
+    return net::poller_close(&mut poller)
+}
+
+func main() err {
+    argv, ae := os::args()
+    if ae != noerr { return ae }
+    fs := flag::new("pleb-web-server")
+    flag::define_int(&mut fs, "port", 8080, "TCP port to listen on (0 for ephemeral)")
+    flag::define_str(&mut fs, "port-file", "", "optional file to write bound port number")
+    flag::define_int(&mut fs, "workers", 8, "number of worker threads (1..32)")
+    flag::define_str(&mut fs, "mode", "epoll", "event loop mode: epoll or threaded")
+    flag::define_str(&mut fs, "data", "", "optional JSON file path for task persistence")
+    flag::define_int(&mut fs, "rate-cap", 10000, "token-bucket burst capacity for POST /api/tasks")
+    pe := flag::parse(&mut fs, argv)
+    if pe != noerr { return pe }
+
+    port      := flag::get_int(&fs, "port")
+    port_file := flag::get_str(&fs, "port-file")
+    workers   := flag::get_int(&fs, "workers")
+    mode      := flag::get_str(&fs, "mode")
+    data_path := flag::get_str(&fs, "data")
+    rate_cap  := flag::get_int(&fs, "rate-cap")
+    if workers < 1 { workers = 1 }
+    if workers > 32 { workers = 32 }
+
+    start_ns, te := time::monotonic_ns()
+    if te != noerr { return te }
+    listener, le := net::listen_tcp("127.0.0.1", port)
+    if le != noerr { return le }
+    bound := listener.port.clone()
+    if port_file != "" {
+        we := os::write_file(port_file, bound.to_str())
+        if we != noerr {
+            c1 := net::close_listener(&mut listener)
+            if c1 != noerr { return we }
+            return we
+        }
+    }
+
+    state_ch := sync::channel<StateReq>(256)
+    replies: list<channel<StateResp>>
+    for i := 0; i < workers; i = i + 1 { replies.push(sync::channel<StateResp>(2)) }
+    actor_h := sync::spawn(state_actor, state_ch.clone(), replies.clone(), data_path, rate_cap,
+            start_ns)
+    logger := log::new(log::Level.info, "web-server")
+    le_log := log::emit(&logger, log::Level.info, "listening", [("addr", "127.0.0.1:" +
+            bound.to_str()), ("workers", workers.to_str()), ("mode", mode.clone())])
+    if le_log != noerr {
+        c1 := net::close_listener(&mut listener)
+        if c1 != noerr { return le_log }
+        return le_log
+    }
+
+    handles: list<handle<err>>
+    if mode == "threaded" {
+        conn_ch := sync::channel<net::TcpConn>(256)
+        for i := 0; i < workers; i = i + 1 {
+            handles.push(sync::spawn(worker_loop, i.clone(), conn_ch.clone(), state_ch.clone(),
+                    replies[i.clone()].clone()))
+        }
+        for {
+            conn, ace := net::accept(&listener)
+            if ace != noerr { break }
+            se := conn_ch.send(conn)
+            if se != noerr { break }
+        }
+        ce_c := conn_ch.close()
+        if ce_c != noerr {
+            # Best-effort shutdown
+        }
+    } else {
+        nbe := net::set_listener_nonblocking(&listener, true)
+        if nbe != noerr {
+            c1 := net::close_listener(&mut listener)
+            if c1 != noerr { return nbe }
+            return nbe
+        }
+        for i := 0; i < workers; i = i + 1 {
+            handles.push(sync::spawn(epoll_worker_loop, i.clone(), listener.clone(),
+                    state_ch.clone(), replies[i.clone()].clone()))
+        }
+    }
+
+    for h in handles {
+        je := h.join()
+        if je != noerr { return je }
+    }
+    ce_l := net::close_listener(&mut listener)
+    ok_l := ce_l == noerr
+    se_s := state_ch.send((-1, 0, ""))
+    ok_s := se_s == noerr
+    if !ok_l || !ok_s {
+        # Best-effort shutdown
+    }
+    return actor_h.join()
+}

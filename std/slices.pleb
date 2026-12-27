@@ -1,0 +1,251 @@
+# Common list and slice helpers for ints, strings, and bytes.
+
+# Pure helper: concatenates two integer lists.
+func concat_ints(a: list<int>, b: list<int>) list<int> {
+    return a + b
+}
+
+# Pure helper: prepends an element to an integer list.
+func prepend_int(x: int, xs: list<int>) list<int> {
+    return [x] + xs
+}
+
+# Pure helper: appends an element to an integer list.
+func append_int(xs: list<int>, x: int) list<int> {
+    return xs + [x]
+}
+
+# Pure helper: sum of all integers in xs.
+func sum_ints(xs: list<int>) int {
+    return xs.sum()
+}
+
+# Pure helper: checks whether x is non-negative.
+func is_nonneg(x: int) bool {
+    return x >= 0
+}
+
+# Pure helper: filters non-negative integers preserving order.
+func keep_nonneg(xs: list<int>) list<int> {
+    return xs.filter(is_nonneg)
+}
+
+# Returns the first index of target in xs, or -1 if absent.
+func index_int(xs: &list<int>, target: int) int {
+    for i := 0; i < xs.len(); i = i + 1 {
+        if xs[i.clone()] == target { return i }
+    }
+    return -1
+}
+
+# Returns true when target appears in xs.
+func contains_int(xs: &list<int>, target: int) bool {
+    return index_int(xs, target) >= 0
+}
+
+# Returns the first index of target in xs, or -1 if absent.
+func index_str(xs: &list<str>, target: str) int {
+    for i := 0; i < xs.len(); i = i + 1 {
+        if xs[i.clone()] == target { return i }
+    }
+    return -1
+}
+
+# Returns true when target appears in xs.
+func contains_str(xs: &list<str>, target: str) bool {
+    return index_str(xs, target) >= 0
+}
+
+# Returns true when a and b contain identical integers.
+func equal_ints(a: &list<int>, b: &list<int>) bool {
+    if a.len() != b.len() { return false }
+    for i := 0; i < a.len(); i = i + 1 {
+        if a[i.clone()] != b[i.clone()] { return false }
+    }
+    return true
+}
+
+# Returns true when a and b contain identical strings.
+func equal_strs(a: &list<str>, b: &list<str>) bool {
+    if a.len() != b.len() { return false }
+    for i := 0; i < a.len(); i = i + 1 {
+        if a[i.clone()] != b[i.clone()] { return false }
+    }
+    return true
+}
+
+# Returns true when a and b contain identical bytes.
+func equal_bytes(a: &list<byte>, b: &list<byte>) bool {
+    if a.len() != b.len() { return false }
+    for i := 0; i < a.len(); i = i + 1 {
+        if a[i.clone()] != b[i.clone()] { return false }
+    }
+    return true
+}
+
+# Returns a new list with elements of xs in reverse order.
+func reverse_ints(xs: list<int>) list<int> {
+    out := xs
+    out.reverse()
+    return out
+}
+
+# Returns a new list with string elements in reverse order.
+func reverse_strs(xs: list<str>) list<str> {
+    out := xs
+    out.reverse()
+    return out
+}
+
+# Returns the minimum integer in xs, or opt.none if xs is empty.
+func min_int(xs: &list<int>) opt<int> {
+    if xs.len() == 0 { return opt.none }
+    best := xs[0].clone()
+    for i := 1; i < xs.len(); i = i + 1 {
+        v := xs[i.clone()].clone()
+        if v < best { best = v }
+    }
+    return opt.some(best)
+}
+
+# Returns the maximum integer in xs, or opt.none if xs is empty.
+func max_int(xs: &list<int>) opt<int> {
+    if xs.len() == 0 { return opt.none }
+    best := xs[0].clone()
+    for i := 1; i < xs.len(); i = i + 1 {
+        v := xs[i.clone()].clone()
+        if v > best { best = v }
+    }
+    return opt.some(best)
+}
+
+# Removes consecutive duplicate integers from a sorted list.
+func unique_sorted_ints(xs: &list<int>) list<int> {
+    out: list<int>
+    for i := 0; i < xs.len(); i = i + 1 {
+        v := xs[i.clone()].clone()
+        if out.len() == 0 || out[out.len() - 1] != v { out.push(v) }
+    }
+    return out
+}
+
+# Removes consecutive duplicate strings from a sorted list.
+func unique_sorted_strs(xs: &list<str>) list<str> {
+    out: list<str>
+    for i := 0; i < xs.len(); i = i + 1 {
+        v := xs[i.clone()].clone()
+        if out.len() == 0 || out[out.len() - 1] != v { out.push(v) }
+    }
+    return out
+}
+
+# Concatenates two string lists.
+func concat_strs(a: list<str>, b: list<str>) list<str> {
+    return a + b
+}
+
+law concat_ints_len {
+    for a: list<int>, b: list<int>: concat_ints(a, b).len() == a.len() + b.len()
+}
+proof {
+    induct a {
+        case nil {
+            done
+        }
+        case cons(head, tail) {
+            ih(tail)
+            done
+        }
+    }
+}
+
+law concat_ints_nil_right {
+    for a: list<int>: concat_ints(a, []) == a
+}
+proof {
+    induct a {
+        case nil {
+            done
+        }
+        case cons(head, tail) {
+            ih(tail)
+            done
+        }
+    }
+}
+
+law concat_ints_assoc {
+    for a: list<int>, b: list<int>, c: list<int>: concat_ints(concat_ints(a, b), c) ==
+            concat_ints(a, concat_ints(b, c))
+}
+proof {
+    induct a {
+        case nil {
+            done
+        }
+        case cons(head, tail) {
+            ih(tail)
+            done
+        }
+    }
+}
+
+law prepend_int_len {
+    for x: int, xs: list<int>: prepend_int(x, xs).len() == xs.len() + 1
+}
+proof {
+    done
+}
+
+law append_int_len {
+    for xs: list<int>, x: int: append_int(xs, x).len() == xs.len() + 1
+}
+proof {
+    induct xs {
+        case nil {
+            done
+        }
+        case cons(head, tail) {
+            ih(tail)
+            done
+        }
+    }
+}
+
+law sum_ints_concat {
+    for a: list<int>, b: list<int>: sum_ints(concat_ints(a, b)) == sum_ints(a) + sum_ints(b)
+}
+proof {
+    induct a {
+        case nil {
+            done
+        }
+        case cons(head, tail) {
+            ih(tail)
+            done
+        }
+    }
+}
+
+law sum_ints_prepend {
+    for x: int, xs: list<int>: sum_ints(prepend_int(x, xs)) == x + sum_ints(xs)
+}
+proof {
+    done
+}
+
+law keep_nonneg_distributes {
+    for a: list<int>, b: list<int>: keep_nonneg(concat_ints(a, b)) ==
+            concat_ints(keep_nonneg(a), keep_nonneg(b))
+}
+proof {
+    induct a {
+        case nil {
+            done
+        }
+        case cons(head, tail) {
+            ih(tail)
+            done
+        }
+    }
+}

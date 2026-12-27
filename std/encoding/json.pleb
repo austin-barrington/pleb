@@ -1,0 +1,180 @@
+# RFC 8259 JSON encoding, decoding, typed accessors, and pretty-printing.
+
+import std/json
+import std/math
+import std/sort
+import std/str
+
+# Pure helper: classifies whether an ASCII byte requires escaping inside a JSON string.
+func needs_json_escape(b: int) bool {
+    return b == 34 || b == 92 || (b >= 0 && b < 32)
+}
+
+# Pure helper: nesting depth increment for opening/closing JSON container tokens.
+func depth_delta(is_open: bool, is_close: bool) int {
+    if is_open { return 1 }
+    if is_close { return -1 }
+    return 0
+}
+
+# Parses RFC 8259 JSON text into a closed `json` choice value.
+func parse(text: str) (json, err) {
+    return json::parse(text)
+}
+
+# Serializes a `json` value into compact RFC 8259 JSON text.
+func stringify(value: json) (str, err) {
+    return json::stringify(value)
+}
+
+# Extracts a string payload from a `json` value.
+func as_str(v: json) opt<str> {
+    return case v{
+            jnull => opt.none,
+            jbool(b) => opt.none,
+            jnum(n) => opt.none,
+            jstr(s) => opt.some(s),
+            jarr(xs) => opt.none,
+            jobj(m) => opt.none,
+    }
+}
+
+# Extracts a float payload from a `json` value.
+func as_float(v: json) opt<float> {
+    return case v{
+            jnull => opt.none,
+            jbool(b) => opt.none,
+            jnum(n) => opt.some(n),
+            jstr(s) => opt.none,
+            jarr(xs) => opt.none,
+            jobj(m) => opt.none,
+    }
+}
+
+# Extracts a truncated integer payload from a `json.jnum` value.
+func as_int(v: json) opt<int> {
+    f := as_float(v)
+    if f.is_some {
+        iv, problem := math::trunc_int(f.value)
+        if problem == noerr { return opt.some(iv) }
+    }
+    return opt.none
+}
+
+# Extracts a boolean payload from a `json` value.
+func as_bool(v: json) opt<bool> {
+    return case v{
+            jnull => opt.none,
+            jbool(b) => opt.some(b),
+            jnum(n) => opt.none,
+            jstr(s) => opt.none,
+            jarr(xs) => opt.none,
+            jobj(m) => opt.none,
+    }
+}
+
+# Extracts an array payload from a `json` value.
+func as_arr(v: json) opt<list<json>> {
+    return case v{
+            jnull => opt.none,
+            jbool(b) => opt.none,
+            jnum(n) => opt.none,
+            jstr(s) => opt.none,
+            jarr(xs) => opt.some(xs),
+            jobj(m) => opt.none,
+    }
+}
+
+# Extracts an object map payload from a `json` value.
+func as_obj(v: json) opt<map<str, json>> {
+    return case v{
+            jnull => opt.none,
+            jbool(b) => opt.none,
+            jnum(n) => opt.none,
+            jstr(s) => opt.none,
+            jarr(xs) => opt.none,
+            jobj(m) => opt.some(m),
+    }
+}
+
+# Looks up a field on a `json.jobj` value.
+func obj_get(v: json, key: str) opt<json> {
+    m := as_obj(v)
+    if m.is_some { return m.value.get(key) }
+    return opt.none
+}
+
+# Convenience helper: creates a `json.jnum` from an integer.
+func from_int(n: int) json {
+    return json.jnum(math::from_int(n))
+}
+
+# Serializes a map<str, json> with deterministically sorted keys.
+func stringify_sorted_obj(entries: map<str, json>) (str, err) {
+    keys := sort::strs(entries.keys())
+    parts: list<str>
+    for k in keys {
+        vopt := entries.get(k.clone())
+        if vopt.is_some {
+            ks, ke := json::stringify(json.jstr(k))
+            if ke != noerr { return "", ke }
+            vs, ve := json::stringify(vopt.value)
+            if ve != noerr { return "", ve }
+            parts.push(ks + ":" + vs)
+        }
+    }
+    return "{" + str::join(",", parts) + "}", noerr
+}
+
+law json_escape_control_chars {
+    for b: int: if b >= 0 { if b < 32 { needs_json_escape(b) } else { true } } else { true }
+}
+proof {
+    case b < 0 {
+        done
+    }
+    case b >= 0 {
+        case b < 32 {
+            done
+        }
+        case b >= 32 {
+            done
+        }
+    }
+}
+
+law json_escape_quote_and_backslash {
+    needs_json_escape(34) && needs_json_escape(92) &&
+            !needs_json_escape(32) && !needs_json_escape(65) && !needs_json_escape(126)
+}
+proof {
+    done
+}
+
+law depth_delta_bounds {
+    for o: bool, c: bool: depth_delta(o, c) >= -1 && depth_delta(o, c) <= 1
+}
+proof {
+    cases o {
+        case true {
+            done
+        }
+        case false {
+            cases c {
+                case true {
+                    done
+                }
+                case false {
+                    done
+                }
+            }
+        }
+    }
+}
+
+law depth_delta_balanced {
+    depth_delta(true, false) + depth_delta(false, true) == 0 && depth_delta(false, false) == 0
+}
+proof {
+    done
+}

@@ -1,0 +1,214 @@
+# PKZIP archive reader and writer supporting Stored (0) and DEFLATE (8) compression.
+
+import std/bytes
+import std/compress/flate
+import std/compress/gzip
+import std/encoding/binary
+
+# A single file entry inside a ZIP archive.
+struct Entry {
+    name:     str,
+    data:     list<byte>,
+    compress: bool,
+}
+
+# Pure helper: validates ZIP compression method (0 = stored, 8 = DEFLATE).
+func valid_zip_method(method: int) bool {
+    return method == 0 || method == 8
+}
+
+# Pure helper: local file header size in bytes (30 fixed bytes + name + extra).
+func local_header_size(name_len: int, extra_len: int) int {
+    return 30 + name_len + extra_len
+}
+
+# Pure helper: central directory record size in bytes (46 fixed bytes + name + extra + comment).
+func central_header_size(name_len: int, extra_len: int, comment_len: int) int {
+    return 46 + name_len + extra_len + comment_len
+}
+
+func push_all(dst: &mut list<byte>, src: list<byte>) {
+    for b in src { dst.push(b) }
+}
+
+# Writes entries into a standard PKZIP archive compatible with Python zipfile / Go archive/zip.
+func write(entries: &list<Entry>) (list<byte>, err) {
+    out: list<byte>
+    cd: list<byte>
+    count := entries.len()
+    for i := 0; i < count; i = i + 1 {
+        ent     := entries[i.clone()].clone()
+        name_bs := ent.name.bytes()
+        crc     := gzip::crc32(&ent.data)
+        raw_len := ent.data.len()
+        method  := 0
+        payload := ent.data.clone()
+        if ent.compress && raw_len > 0 {
+            defl, derr := flate::compress_level(ent.data, 6)
+            if derr != noerr { return [], derr }
+            if defl.len() < raw_len {
+                method = 8
+                payload = defl
+            }
+        }
+        comp_len := payload.len()
+        lho      := out.len()
+        # Local File Header signature 0x04034b50
+        push_all(&mut out, binary::put_u32_le(67324752))
+        push_all(&mut out, binary::put_u16_le(20))
+        push_all(&mut out, binary::put_u16_le(2048))
+        push_all(&mut out, binary::put_u16_le(method.clone()))
+        push_all(&mut out, binary::put_u16_le(0))
+        push_all(&mut out, binary::put_u16_le(0))
+        push_all(&mut out, binary::put_u32_le(crc.clone()))
+        push_all(&mut out, binary::put_u32_le(comp_len.clone()))
+        push_all(&mut out, binary::put_u32_le(raw_len.clone()))
+        push_all(&mut out, binary::put_u16_le(name_bs.len()))
+        push_all(&mut out, binary::put_u16_le(0))
+        push_all(&mut out, name_bs.clone())
+        push_all(&mut out, payload)
+        # Central Directory Header signature 0x02014b50
+        push_all(&mut cd, binary::put_u32_le(33639248))
+        push_all(&mut cd, binary::put_u16_le(20))
+        push_all(&mut cd, binary::put_u16_le(20))
+        push_all(&mut cd, binary::put_u16_le(2048))
+        push_all(&mut cd, binary::put_u16_le(method))
+        push_all(&mut cd, binary::put_u16_le(0))
+        push_all(&mut cd, binary::put_u16_le(0))
+        push_all(&mut cd, binary::put_u32_le(crc))
+        push_all(&mut cd, binary::put_u32_le(comp_len))
+        push_all(&mut cd, binary::put_u32_le(raw_len))
+        push_all(&mut cd, binary::put_u16_le(name_bs.len()))
+        push_all(&mut cd, binary::put_u16_le(0))
+        push_all(&mut cd, binary::put_u16_le(0))
+        push_all(&mut cd, binary::put_u16_le(0))
+        push_all(&mut cd, binary::put_u16_le(0))
+        push_all(&mut cd, binary::put_u32_le(0))
+        push_all(&mut cd, binary::put_u32_le(lho))
+        push_all(&mut cd, name_bs)
+    }
+    cd_off  := out.len()
+    cd_size := cd.len()
+    push_all(&mut out, cd)
+    # End of Central Directory signature 0x06054b50
+    push_all(&mut out, binary::put_u32_le(101010256))
+    push_all(&mut out, binary::put_u16_le(0))
+    push_all(&mut out, binary::put_u16_le(0))
+    push_all(&mut out, binary::put_u16_le(count.clone()))
+    push_all(&mut out, binary::put_u16_le(count))
+    push_all(&mut out, binary::put_u32_le(cd_size))
+    push_all(&mut out, binary::put_u32_le(cd_off))
+    push_all(&mut out, binary::put_u16_le(0))
+    return out, noerr
+}
+
+# Reads a PKZIP archive, verifying Central Directory, Local Headers, and CRC-32 checksums.
+func read(data: &list<byte>) (list<Entry>, err) {
+    n := data.len()
+    if n < 22 { return [], error("zip: archive too small for EOCD") }
+    # Locate End of Central Directory record (0x06054b50) scanning backward from end.
+    eocd    := -1
+    min_off := if n > 65557 { n.clone() - 65557 } else { 0 }
+    for pos := n.clone() - 22; pos >= min_off; pos = pos - 1 {
+        sig, serr := binary::u32_le(data, pos.clone())
+        if serr == noerr && sig == 101010256 {
+            eocd = pos
+            break
+        }
+    }
+    if eocd < 0 { return [], error("zip: missing End of Central Directory record") }
+    total_entries, e1 := binary::u16_le(data, eocd.clone() + 10)
+    if e1 != noerr { return [], e1 }
+    cd_size, e2 := binary::u32_le(data, eocd.clone() + 12)
+    if e2 != noerr { return [], e2 }
+    cd_off, e3 := binary::u32_le(data, eocd + 16)
+    if e3 != noerr { return [], e3 }
+    if cd_off < 0 || cd_off + cd_size > n { return [], error("zip: central directory out of bounds") }
+    entries: list<Entry>
+    cur := cd_off
+    for idx := 0; idx < total_entries; idx = idx + 1 {
+        if cur + 46 > n { return [], error("zip: truncated central directory entry") }
+        sig, s0 := binary::u32_le(data, cur.clone())
+        if s0 != noerr || sig != 33639248 { return [], error("zip: bad central directory signature") }
+        method, s1 := binary::u16_le(data, cur.clone() + 10)
+        if s1 != noerr { return [], s1 }
+        if !valid_zip_method(method.clone()) {
+            return [], error("zip: unsupported compression method")
+        }
+        want_crc, s2 := binary::u32_le(data, cur.clone() + 16)
+        if s2 != noerr { return [], s2 }
+        comp_len, s3 := binary::u32_le(data, cur.clone() + 20)
+        if s3 != noerr { return [], s3 }
+        raw_len, s4 := binary::u32_le(data, cur.clone() + 24)
+        if s4 != noerr { return [], s4 }
+        nlen, s5 := binary::u16_le(data, cur.clone() + 28)
+        if s5 != noerr { return [], s5 }
+        elen, s6 := binary::u16_le(data, cur.clone() + 30)
+        if s6 != noerr { return [], s6 }
+        clen, s7 := binary::u16_le(data, cur.clone() + 32)
+        if s7 != noerr { return [], s7 }
+        lho, s8 := binary::u32_le(data, cur.clone() + 42)
+        if s8 != noerr { return [], s8 }
+        if cur + 46 + nlen > n { return [], error("zip: truncated central directory name") }
+        name, nerr := bytes::to_str(bytes::slice(data, cur.clone() + 46, cur.clone() + 46 +
+                nlen.clone()))
+        if nerr != noerr { return [], nerr }
+        cur = cur + central_header_size(nlen, elen, clen)
+        if lho < 0 || lho + 30 > n { return [], error("zip: local header out of bounds") }
+        lsig, ls0 := binary::u32_le(data, lho.clone())
+        if ls0 != noerr || lsig != 67324752 { return [], error("zip: bad local header signature") }
+        lnlen, ls1 := binary::u16_le(data, lho.clone() + 26)
+        if ls1 != noerr { return [], ls1 }
+        lelen, ls2 := binary::u16_le(data, lho.clone() + 28)
+        if ls2 != noerr { return [], ls2 }
+        data_off := lho + local_header_size(lnlen, lelen)
+        if data_off + comp_len > n { return [], error("zip: truncated entry data") }
+        comp_bytes := bytes::slice(data, data_off.clone(), data_off + comp_len)
+        plain      := comp_bytes
+        if method == 8 {
+            inf, ierr := flate::decompress(plain)
+            if ierr != noerr { return [], ierr }
+            plain = inf
+        }
+        if plain.len() != raw_len { return [], error("zip: uncompressed size mismatch") }
+        if gzip::crc32(&plain) != want_crc { return [], error("zip: CRC-32 mismatch") }
+        entries.push(Entry{name: name, data: plain, compress: method == 8})
+    }
+    return entries, noerr
+}
+
+law zip_methods_supported {
+    valid_zip_method(0) && valid_zip_method(8) && !valid_zip_method(1) && !valid_zip_method(99)
+}
+proof {
+    done
+}
+
+law local_header_min_size {
+    local_header_size(0, 0) == 30 && local_header_size(10, 4) == 44
+}
+proof {
+    done
+}
+
+law central_header_min_size {
+    central_header_size(0, 0, 0) == 46 && central_header_size(10, 4, 2) == 62
+}
+proof {
+    done
+}
+
+law central_exceeds_local_by_16 {
+    for n: int, e: int: central_header_size(n, e, 0) == 46 + n + e
+}
+proof {
+    done
+}
+
+law central_local_delta_samples {
+    central_header_size(0, 0, 0) == local_header_size(0, 0) + 16 &&
+            central_header_size(12, 4, 0) == local_header_size(12, 4) + 16
+}
+proof {
+    done
+}

@@ -1,0 +1,347 @@
+# UTF-8 encoding, decoding, and validation over byte slices and strings.
+
+import std/math/bits
+
+# Returns the number of UTF-8 bytes required to encode r, or 0 if r is not a valid Unicode scalar.
+func rune_len(r: int) int {
+    if r < 0 || r > 1114111 { return 0 }
+    if r >= 55296 && r <= 57343 { return 0 }
+    if r <= 127 { return 1 }
+    if r <= 2047 { return 2 }
+    if r <= 65535 { return 3 }
+    return 4
+}
+
+# Pure helper: true when b is a UTF-8 continuation byte (0x80..0xBF).
+func is_cont_val(b: int) bool {
+    return b >= 128 && b <= 191
+}
+
+# Pure helper: true when b starts a UTF-8 sequence (not a continuation byte).
+func is_start_val(b: int) bool {
+    return b >= 0 && b <= 255 && !is_cont_val(b)
+}
+
+# Pure helper: lead byte of a 2-byte UTF-8 sequence for code point r (0x80..0x7FF).
+func enc2_b0(r: int) int {
+    return 192 + r / 64
+}
+
+# Pure helper: continuation byte of a 2-byte UTF-8 sequence.
+func enc2_b1(r: int) int {
+    return 128 + r % 64
+}
+
+# Pure helper: reconstruct a 2-byte UTF-8 code point from its two bytes.
+func dec2(b0: int, b1: int) int {
+    return (b0 - 192) * 64 + (b1 - 128)
+}
+
+# Pure helper: lead and continuation bytes of a 3-byte UTF-8 sequence.
+func enc3_b0(r: int) int { return 224 + r / 4096 }
+func enc3_b1(r: int) int { return 128 + (r / 64) % 64 }
+func enc3_b2(r: int) int { return 128 + r % 64 }
+
+# Pure helper: reconstruct a 3-byte UTF-8 code point from its three bytes.
+func dec3(b0: int, b1: int, b2: int) int {
+    return (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+}
+
+# Pure helper: lead and continuation bytes of a 4-byte UTF-8 sequence.
+func enc4_b0(r: int) int { return 240 + r / 262144 }
+func enc4_b1(r: int) int { return 128 + (r / 4096) % 64 }
+func enc4_b2(r: int) int { return 128 + (r / 64) % 64 }
+func enc4_b3(r: int) int { return 128 + r % 64 }
+
+# Pure helper: reconstruct a 4-byte UTF-8 code point from its four bytes.
+func dec4(b0: int, b1: int, b2: int, b3: int) int {
+    return (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
+}
+
+# Returns true when b is the start byte of a UTF-8 code point.
+func rune_start(b: byte) bool {
+    return is_start_val(bits::byte_to_int(b))
+}
+
+# Encodes a Unicode scalar value r into 1..4 UTF-8 bytes, or returns an error when invalid.
+func encode_rune(r: int) (list<byte>, err) {
+    n := rune_len(r.clone())
+    if n == 0 { return [], error("utf8: invalid Unicode scalar value") }
+    if n == 1 { return [bits::low_byte(r)], noerr }
+    if n == 2 {
+        return [bits::low_byte(enc2_b0(r.clone())), bits::low_byte(enc2_b1(r))], noerr
+    }
+    if n == 3 {
+        return [bits::low_byte(enc3_b0(r.clone())), bits::low_byte(enc3_b1(r.clone())),
+                bits::low_byte(enc3_b2(r))], noerr
+    }
+    return [bits::low_byte(enc4_b0(r.clone())), bits::low_byte(enc4_b1(r.clone())),
+            bits::low_byte(enc4_b2(r.clone())), bits::low_byte(enc4_b3(r))], noerr
+}
+
+# Decodes one UTF-8 rune starting at pos in data, returning (rune, byte_width, err).
+func decode_rune(data: &list<byte>, pos: int) (int, int, err) {
+    n := data.len()
+    if pos < 0 || pos >= n { return 0, 0, error("utf8: offset out of range") }
+    b0 := bits::byte_to_int(data[pos.clone()].clone())
+    if b0 < 128 { return b0, 1, noerr }
+    if b0 >= 194 && b0 <= 223 {
+        if pos + 1 >= n { return 0, 0, error("utf8: truncated 2-byte sequence") }
+        b1 := bits::byte_to_int(data[pos + 1].clone())
+        if !is_cont_val(b1.clone()) { return 0, 0, error("utf8: invalid continuation byte") }
+        return dec2(b0, b1), 2, noerr
+    }
+    if b0 >= 224 && b0 <= 239 {
+        if pos + 2 >= n { return 0, 0, error("utf8: truncated 3-byte sequence") }
+        b1 := bits::byte_to_int(data[pos.clone() + 1].clone())
+        b2 := bits::byte_to_int(data[pos + 2].clone())
+        if !is_cont_val(b1.clone()) || !is_cont_val(b2.clone()) {
+            return 0, 0, error("utf8: invalid continuation byte")
+        }
+        cp := dec3(b0, b1, b2)
+        if cp < 2048 || (cp >= 55296 && cp <= 57343) {
+            return 0, 0, error("utf8: overlong or surrogate 3-byte sequence")
+        }
+        return cp, 3, noerr
+    }
+    if b0 >= 240 && b0 <= 244 {
+        if pos + 3 >= n { return 0, 0, error("utf8: truncated 4-byte sequence") }
+        b1 := bits::byte_to_int(data[pos.clone() + 1].clone())
+        b2 := bits::byte_to_int(data[pos.clone() + 2].clone())
+        b3 := bits::byte_to_int(data[pos + 3].clone())
+        if !is_cont_val(b1.clone()) || !is_cont_val(b2.clone()) || !is_cont_val(b3.clone()) {
+            return 0, 0, error("utf8: invalid continuation byte")
+        }
+        cp := dec4(b0, b1, b2, b3)
+        if cp < 65536 || cp > 1114111 {
+            return 0, 0, error("utf8: overlong or out-of-range 4-byte sequence")
+        }
+        return cp, 4, noerr
+    }
+    return 0, 0, error("utf8: invalid leading byte")
+}
+
+# Returns true when data consists entirely of valid UTF-8 sequences.
+func valid(data: &list<byte>) bool {
+    pos := 0
+    n   := data.len()
+    for pos < n {
+        cp, width, problem := decode_rune(data, pos.clone())
+        if problem != noerr || width <= 0 { return false }
+        pos = pos + width
+    }
+    return true
+}
+
+# Returns true when string s is valid UTF-8.
+func valid_str(s: str) bool {
+    bs := s.bytes()
+    return valid(&bs)
+}
+
+# Counts the number of UTF-8 runes in data, or returns an error on invalid UTF-8.
+func rune_count(data: &list<byte>) (int, err) {
+    pos   := 0
+    count := 0
+    n     := data.len()
+    for pos < n {
+        cp, width, problem := decode_rune(data, pos.clone())
+        if problem != noerr { return 0, problem }
+        pos = pos + width
+        count = count + 1
+    }
+    return count, noerr
+}
+
+# Decodes every rune in data into a list of code points.
+func decode_all(data: &list<byte>) (list<int>, err) {
+    out: list<int>
+    pos := 0
+    n   := data.len()
+    for pos < n {
+        cp, width, problem := decode_rune(data, pos.clone())
+        if problem != noerr { return [], problem }
+        out.push(cp)
+        pos = pos + width
+    }
+    return out, noerr
+}
+
+# Encodes a list of Unicode scalar values into a UTF-8 byte sequence.
+func encode_all(runes: &list<int>) (list<byte>, err) {
+    out: list<byte>
+    for i := 0; i < runes.len(); i = i + 1 {
+        chunk, problem := encode_rune(runes[i.clone()].clone())
+        if problem != noerr { return [], problem }
+        for b in chunk { out.push(b) }
+    }
+    return out, noerr
+}
+
+law rune_len_bounds {
+    for r: int: rune_len(r) >= 0 && rune_len(r) <= 4
+}
+proof {
+    case r < 0 {
+        done
+    }
+    case r >= 0 {
+        case r > 1114111 {
+            done
+        }
+        case r <= 1114111 {
+            case r >= 55296 {
+                case r <= 57343 {
+                    done
+                }
+                case r > 57343 {
+                    case r <= 127 {
+                        done
+                    }
+                    case r > 127 {
+                        case r <= 2047 {
+                            done
+                        }
+                        case r > 2047 {
+                            case r <= 65535 {
+                                done
+                            }
+                            case r > 65535 {
+                                done
+                            }
+                        }
+                    }
+                }
+            }
+            case r < 55296 {
+                case r <= 127 {
+                    done
+                }
+                case r > 127 {
+                    case r <= 2047 {
+                        done
+                    }
+                    case r > 2047 {
+                        case r <= 65535 {
+                            done
+                        }
+                        case r > 65535 {
+                            done
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+law rune_len_boundaries {
+    rune_len(0) == 1 && rune_len(127) == 1 &&
+            rune_len(128) == 2 && rune_len(2047) == 2 &&
+            rune_len(2048) == 3 && rune_len(55295) == 3 &&
+            rune_len(55296) == 0 && rune_len(57343) == 0 &&
+            rune_len(57344) == 3 && rune_len(65535) == 3 &&
+            rune_len(65536) == 4 && rune_len(1114111) == 4 && rune_len(1114112) == 0
+}
+proof {
+    done
+}
+
+law above_max_rune_len_zero {
+    for r: int: if r > 1114111 { rune_len(r) == 0 } else { true }
+}
+proof {
+    case r > 1114111 {
+        done
+    }
+    case r <= 1114111 {
+        done
+    }
+}
+
+law surrogate_rune_len_zero {
+    for r: int: if r >= 55296 { if r <= 57343 { rune_len(r) == 0 } else { true } } else { true }
+}
+proof {
+    case r < 55296 {
+        done
+    }
+    case r >= 55296 {
+        case r <= 57343 {
+            case r < 0 {
+                done
+            }
+            case r >= 0 {
+                case r > 1114111 {
+                    done
+                }
+                case r <= 1114111 {
+                    done
+                }
+            }
+        }
+        case r > 57343 {
+            done
+        }
+    }
+}
+
+law negative_rune_len_zero {
+    for r: int: if r < 0 { rune_len(r) == 0 } else { true }
+}
+proof {
+    case r < 0 {
+        done
+    }
+    case r >= 0 {
+        done
+    }
+}
+
+law utf8_2byte_roundtrip_samples {
+    dec2(enc2_b0(128), enc2_b1(128)) == 128 &&
+            dec2(enc2_b0(955), enc2_b1(955)) == 955 &&
+            dec2(enc2_b0(2047), enc2_b1(2047)) == 2047
+}
+proof {
+    done
+}
+
+law utf8_3byte_roundtrip_samples {
+    dec3(enc3_b0(2048), enc3_b1(2048), enc3_b2(2048)) == 2048 &&
+            dec3(enc3_b0(8364), enc3_b1(8364), enc3_b2(8364)) == 8364 &&
+            dec3(enc3_b0(65535), enc3_b1(65535), enc3_b2(65535)) == 65535
+}
+proof {
+    done
+}
+
+law utf8_4byte_roundtrip_samples {
+    dec4(enc4_b0(65536), enc4_b1(65536), enc4_b2(65536), enc4_b3(65536)) == 65536 &&
+            dec4(enc4_b0(128640), enc4_b1(128640), enc4_b2(128640), enc4_b3(128640)) == 128640 &&
+            dec4(enc4_b0(1114111), enc4_b1(1114111), enc4_b2(1114111), enc4_b3(1114111)) == 1114111
+}
+proof {
+    done
+}
+
+law start_and_cont_disjoint {
+    for b: int: if is_cont_val(b) { !is_start_val(b) } else { true }
+}
+proof {
+    case is_cont_val(b) {
+        done
+    }
+    case !is_cont_val(b) {
+        done
+    }
+}
+
+law start_and_cont_samples {
+    is_start_val(0) && is_start_val(127) && !is_start_val(128) && !is_start_val(191) &&
+            is_start_val(192) && is_start_val(244) && is_cont_val(128) && is_cont_val(191) &&
+            !is_cont_val(127) && !is_cont_val(192)
+}
+proof {
+    done
+}

@@ -1,0 +1,152 @@
+# Logic-less HTML and text template renderer ({{ key }}, {{{ raw }}}, {{#if key}}...{{/if}}).
+
+import std/html
+import std/str
+
+# Classification of a template substitution directive.
+choice TagKind {
+    escaped,
+    raw_html,
+    if_open,
+    if_close,
+}
+
+# Pure helper: returns true when a tag kind produces output from a context variable.
+func outputs_value(k: TagKind) bool {
+    return case k{
+            escaped => true,
+            raw_html => true,
+            if_open => false,
+            if_close => false,
+    }
+}
+
+# Pure helper: returns true when a tag kind auto-escapes HTML output.
+func auto_escapes(k: TagKind) bool {
+    return case k{
+            escaped => true,
+            raw_html => false,
+            if_open => false,
+            if_close => false,
+    }
+}
+
+# Pure helper: truthiness check for template conditionals (non-empty and not "false"/"0").
+func is_truthy(val: str) bool {
+    return val != "" && val != "false" && val != "0"
+}
+
+func render_impl(tmpl: str, ctx: &map<str, str>, html_mode: bool) (str, err) {
+    out: list<str>
+    n   := tmpl.len()
+    pos := 0
+    if_mask: list<bool>
+    for pos < n {
+        open := str::index_of(tmpl.slice(pos.clone(), n.clone()), "{{")
+        if open < 0 {
+            if all_true(&if_mask) { out.push(tmpl.slice(pos, n)) }
+            break
+        }
+        abs_open := pos.clone() + open
+        if abs_open > pos && all_true(&if_mask) {
+            out.push(tmpl.slice(pos, abs_open.clone()))
+        }
+        # Raw unescaped triple-brace {{{ key }}}
+        if abs_open + 3 <= n && tmpl.slice(abs_open.clone(), abs_open.clone() + 3) == "{{{" {
+            close3 := str::index_of(tmpl.slice(abs_open.clone() + 3, n.clone()), "}}}")
+            if close3 < 0 { return "", error("template: unclosed '{{{' tag") }
+            key := tmpl.slice(abs_open.clone() + 3, abs_open.clone() + 3 + close3.clone()).trim()
+            if all_true(&if_mask) {
+                found := ctx.get(key)
+                if found.is_some { out.push(found.value) }
+            }
+            pos = abs_open + 3 + close3 + 3
+            continue
+        }
+        close2 := str::index_of(tmpl.slice(abs_open.clone() + 2, n.clone()), "}}")
+        if close2 < 0 { return "", error("template: unclosed '{{' tag") }
+        inner := tmpl.slice(abs_open.clone() + 2, abs_open.clone() + 2 + close2.clone()).trim()
+        pos = abs_open + 2 + close2 + 2
+        if inner.starts_with("#if ") {
+            cond_key := inner.slice(4, inner.len()).trim()
+            found    := ctx.get(cond_key)
+            val      := if found.is_some { found.value } else { "" }
+            if_mask.push(is_truthy(val))
+        } else if inner == "/if" {
+            if if_mask.len() == 0 { return "", error("template: unmatched '{{/if}}'") }
+            if_mask.pop()
+        } else if all_true(&if_mask) {
+            found := ctx.get(inner)
+            if found.is_some {
+                val := found.value
+                if html_mode {
+                    out.push(html::escape(val))
+                } else {
+                    out.push(val)
+                }
+            }
+        }
+    }
+    if if_mask.len() != 0 { return "", error("template: unclosed '{{#if}}' block") }
+    return str::join("", out), noerr
+}
+
+func all_true(flags: &list<bool>) bool {
+    for i := 0; i < flags.len(); i = i + 1 {
+        if !flags[i.clone()] { return false }
+    }
+    return true
+}
+
+# Renders an HTML template with automatic HTML escaping on `{{ key }}` and raw output on `{{{ key }}}`.
+func render_html(tmpl: str, ctx: &map<str, str>) (str, err) {
+    return render_impl(tmpl, ctx, true)
+}
+
+# Renders a plain-text template without HTML escaping.
+func render_text(tmpl: str, ctx: &map<str, str>) (str, err) {
+    return render_impl(tmpl, ctx, false)
+}
+
+law auto_escape_only_escaped_tag {
+    auto_escapes(TagKind.escaped) && !auto_escapes(TagKind.raw_html) &&
+            !auto_escapes(TagKind.if_open) && !auto_escapes(TagKind.if_close)
+}
+proof {
+    done
+}
+
+law auto_escape_implies_outputs_value {
+    for k: TagKind: if auto_escapes(k) { outputs_value(k) } else { true }
+}
+proof {
+    cases k {
+        case escaped {
+            done
+        }
+        case raw_html {
+            done
+        }
+        case if_open {
+            done
+        }
+        case if_close {
+            done
+        }
+    }
+}
+
+law truthy_standard_values {
+    !is_truthy("") && !is_truthy("false") && !is_truthy("0") &&
+            is_truthy("true") && is_truthy("1") && is_truthy("yes")
+}
+proof {
+    done
+}
+
+law control_tags_emit_no_value {
+    !outputs_value(TagKind.if_open) && !outputs_value(TagKind.if_close)
+}
+proof {
+    done
+}

@@ -1,0 +1,7 @@
+# The arena is shared by the compiler passes. A checked lookup copies just
+# the selected node on the bootstrap runtime.
+type Node = (str, str, int, int, list<int>)
+
+func get(nodes: &list<Node>, id: int) Node {
+    return nodes[id].clone()
+}

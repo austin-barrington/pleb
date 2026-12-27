@@ -1,0 +1,334 @@
+# Iterative O(n log n) sorting and binary search over lists.
+
+# Pure helper: midpoint of [lo, hi) avoiding overflow.
+func mid_point(lo: int, hi: int) int {
+    return lo.clone() + (hi - lo) / 2
+}
+
+# Pure helper: 3-way integer comparison (-1, 0, 1).
+func cmp_int(a: int, b: int) int {
+    if a < b { return -1 }
+    if a > b { return 1 }
+    return 0
+}
+
+# Pure helper: sorted-ints wrapper for algebraic laws.
+func sorted_canonical(xs: list<int>) list<int> {
+    return xs.sorted_ints()
+}
+
+# Returns true when xs is sorted in non-decreasing order.
+func is_sorted_ints(xs: &list<int>) bool {
+    for i := 1; i < xs.len(); i = i + 1 {
+        if xs[i.clone() - 1] > xs[i.clone()] { return false }
+    }
+    return true
+}
+
+# Returns true when xs is sorted in non-decreasing lexicographical order.
+func is_sorted_strs(xs: &list<str>) bool {
+    for i := 1; i < xs.len(); i = i + 1 {
+        if xs[i.clone() - 1] > xs[i.clone()] { return false }
+    }
+    return true
+}
+
+# Sorts a list of integers in ascending order (stable, iterative).
+func ints(xs: list<int>) list<int> {
+    return xs.sorted_ints()
+}
+
+# Sorts a list of integers using a custom `less(a, b)` comparator (bottom-up mergesort, O(n log n)).
+func ints_by(xs: list<int>, less: func(int, int) bool) list<int> {
+    n := xs.len()
+    if n <= 1 { return xs }
+    cur   := xs
+    width := 1
+    for width < n {
+        next: list<int>
+        i := 0
+        for i < n {
+            mid := i.clone() + width.clone()
+            if mid > n { mid = n.clone() }
+            end := i.clone() + width.clone() * 2
+            if end > n { end = n.clone() }
+            l := i.clone()
+            r := mid.clone()
+            for l < mid && r < end {
+                if less(cur[r.clone()].clone(), cur[l.clone()].clone()) {
+                    next.push(cur[r.clone()].clone())
+                    r = r + 1
+                } else {
+                    next.push(cur[l.clone()].clone())
+                    l = l + 1
+                }
+            }
+            for l < mid {
+                next.push(cur[l.clone()].clone())
+                l = l + 1
+            }
+            for r < end {
+                next.push(cur[r.clone()].clone())
+                r = r + 1
+            }
+            i = end
+        }
+        cur = next
+        width = width * 2
+    }
+    return cur
+}
+
+# Sorts a list of strings in ascending lexicographical order (bottom-up mergesort, O(n log n)).
+func strs(xs: list<str>) list<str> {
+    n := xs.len()
+    if n <= 1 { return xs }
+    cur   := xs
+    width := 1
+    for width < n {
+        next: list<str>
+        i := 0
+        for i < n {
+            mid := i.clone() + width.clone()
+            if mid > n { mid = n.clone() }
+            end := i.clone() + width.clone() * 2
+            if end > n { end = n.clone() }
+            l := i.clone()
+            r := mid.clone()
+            for l < mid && r < end {
+                if cur[r.clone()] < cur[l.clone()] {
+                    next.push(cur[r.clone()].clone())
+                    r = r + 1
+                } else {
+                    next.push(cur[l.clone()].clone())
+                    l = l + 1
+                }
+            }
+            for l < mid {
+                next.push(cur[l.clone()].clone())
+                l = l + 1
+            }
+            for r < end {
+                next.push(cur[r.clone()].clone())
+                r = r + 1
+            }
+            i = end
+        }
+        cur = next
+        width = width * 2
+    }
+    return cur
+}
+
+# Sorts a list of strings using a custom comparator (bottom-up mergesort, O(n log n)).
+func strs_by(xs: list<str>, less: func(str, str) bool) list<str> {
+    n := xs.len()
+    if n <= 1 { return xs }
+    cur   := xs
+    width := 1
+    for width < n {
+        next: list<str>
+        i := 0
+        for i < n {
+            mid := i.clone() + width.clone()
+            if mid > n { mid = n.clone() }
+            end := i.clone() + width.clone() * 2
+            if end > n { end = n.clone() }
+            l := i.clone()
+            r := mid.clone()
+            for l < mid && r < end {
+                if less(cur[r.clone()].clone(), cur[l.clone()].clone()) {
+                    next.push(cur[r.clone()].clone())
+                    r = r + 1
+                } else {
+                    next.push(cur[l.clone()].clone())
+                    l = l + 1
+                }
+            }
+            for l < mid {
+                next.push(cur[l.clone()].clone())
+                l = l + 1
+            }
+            for r < end {
+                next.push(cur[r.clone()].clone())
+                r = r + 1
+            }
+            i = end
+        }
+        cur = next
+        width = width * 2
+    }
+    return cur
+}
+
+# Sorts a list of floats in ascending order (bottom-up mergesort, O(n log n)).
+func floats(xs: list<float>) list<float> {
+    n := xs.len()
+    if n <= 1 { return xs }
+    cur   := xs
+    width := 1
+    for width < n {
+        next: list<float>
+        i := 0
+        for i < n {
+            mid := i.clone() + width.clone()
+            if mid > n { mid = n.clone() }
+            end := i.clone() + width.clone() * 2
+            if end > n { end = n.clone() }
+            l := i.clone()
+            r := mid.clone()
+            for l < mid && r < end {
+                if cur[r.clone()] < cur[l.clone()] {
+                    next.push(cur[r.clone()].clone())
+                    r = r + 1
+                } else {
+                    next.push(cur[l.clone()].clone())
+                    l = l + 1
+                }
+            }
+            for l < mid {
+                next.push(cur[l.clone()].clone())
+                l = l + 1
+            }
+            for r < end {
+                next.push(cur[r.clone()].clone())
+                r = r + 1
+            }
+            i = end
+        }
+        cur = next
+        width = width * 2
+    }
+    return cur
+}
+
+# Lower-bound binary search on a sorted list of integers: smallest index i where xs[i] >= target.
+func search_ints(xs: &list<int>, target: int) int {
+    lo := 0
+    hi := xs.len()
+    for lo < hi {
+        mid := mid_point(lo.clone(), hi.clone())
+        if xs[mid.clone()] < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+# Binary search on a sorted list of integers, returning (index, found).
+func binary_search_ints(xs: &list<int>, target: int) (int, bool) {
+    idx := search_ints(xs, target.clone())
+    if idx < xs.len() && xs[idx.clone()] == target { return idx, true }
+    return idx, false
+}
+
+# Lower-bound binary search on a sorted list of strings.
+func search_strs(xs: &list<str>, target: str) int {
+    lo := 0
+    hi := xs.len()
+    for lo < hi {
+        mid := mid_point(lo.clone(), hi.clone())
+        if xs[mid.clone()] < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+# Binary search on a sorted list of strings, returning (index, found).
+func binary_search_strs(xs: &list<str>, target: str) (int, bool) {
+    idx := search_strs(xs, target.clone())
+    if idx < xs.len() && xs[idx.clone()] == target { return idx, true }
+    return idx, false
+}
+
+law cmp_int_reflexive {
+    for x: int: cmp_int(x, x) == 0
+}
+proof {
+    done
+}
+
+law cmp_int_antisymmetric {
+    for a: int, b: int: cmp_int(a, b) == 0 - cmp_int(b, a)
+}
+proof {
+    case a < b {
+        done
+    }
+    case a >= b {
+        case a > b {
+            done
+        }
+        case a <= b {
+            done
+        }
+    }
+}
+
+law cmp_int_bounds {
+    for a: int, b: int: cmp_int(a, b) >= -1 && cmp_int(a, b) <= 1
+}
+proof {
+    case a < b {
+        done
+    }
+    case a >= b {
+        case a > b {
+            done
+        }
+        case a <= b {
+            done
+        }
+    }
+}
+
+law cmp_int_zero_iff_equal {
+    for a: int, b: int: (cmp_int(a, b) == 0) == (a == b)
+}
+proof {
+    case a < b {
+        done
+    }
+    case a >= b {
+        case a > b {
+            done
+        }
+        case a <= b {
+            done
+        }
+    }
+}
+
+law mid_point_equal {
+    for x: int: mid_point(x, x) == x
+}
+proof {
+    done
+}
+
+law mid_point_samples {
+    mid_point(0, 1) == 0 && mid_point(0, 2) == 1 && mid_point(0, 10) == 5 &&
+            mid_point(3, 4) == 3 && mid_point(10, 20) == 15
+}
+proof {
+    done
+}
+
+law mid_point_even_samples {
+    mid_point(0, 100) == 50 && mid_point(50, 100) == 75 && mid_point(7, 13) == 10
+}
+proof {
+    done
+}
+
+law sorted_canonical_idempotent {
+    for xs: list<int>: sorted_canonical(sorted_canonical(xs)) == sorted_canonical(xs)
+}
+proof {
+    done
+}

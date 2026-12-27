@@ -1,0 +1,61 @@
+import std/io
+
+func split(n: int) (int, int) {
+    return n / 7, n % 7
+}
+
+func sign(n: int) str {
+    if n < 0 { return "negative" }
+    if n == 0 { return "zero" }
+    return "positive"
+}
+
+func bump(counter: int, by: int) int {
+    return counter + by
+}
+
+func steps(limit: int) int {
+    count := 0
+    value := limit
+    for {
+        if value <= 1 { break }
+        count = count + 1
+        if value % 2 == 0 {
+            value = value / 2
+            continue
+        }
+        value = 3 * value + 1
+    }
+    return count
+}
+
+func main() err {
+    q, r := split(-45)
+    p1 := io::print("q=" + q.to_str() + " r=" + r.to_str())
+    if p1 != noerr { return p1 }
+    a, b := split(45)
+    p2 := io::print("q=" + a.to_str() + " r=" + b.to_str())
+    if p2 != noerr { return p2 }
+    p3 := io::print(sign(-3) + " " + sign(0) + " " + sign(9))
+    if p3 != noerr { return p3 }
+    total := 0
+    for i := 0; i < 10; i = i + 1 { total = bump(total, i.clone()) }
+    p4 := io::print("total " + total.to_str())
+    if p4 != noerr { return p4 }
+    p5 := io::print("collatz 27 " + steps(27).to_str())
+    if p5 != noerr { return p5 }
+    label := if total > 40 { "big" } else { "small" }
+    p6 := io::print(label)
+    if p6 != noerr { return p6 }
+    flag := total > 40 && !(total == 45) || total == 45
+    p7 := io::print(flag.to_str())
+    if p7 != noerr { return p7 }
+    p8 := io::print((-9223372036854775807 - 1).to_str())
+    if p8 != noerr { return p8 }
+    x: byte = 0xff
+    y: byte = 0x02
+    p9 := io::print((x + y == 0x01).to_str())
+    if p9 != noerr { return p9 }
+    if steps(6) != 8 { return error("collatz broke") }
+    return error("finished with an error")
+}

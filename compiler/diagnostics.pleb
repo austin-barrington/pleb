@@ -1,0 +1,148 @@
+import std/io
+
+# Checks report a problem as `PATH: Ennn START..END MESSAGE`, optionally
+# followed by ` ⇒ SUGGESTION`. START and END are byte offsets into the source
+# of PATH. This module renders such a problem the way the seed's
+# `Diagnostic::display` does:
+#
+#     PATH:LINE:COLUMN: error Ennn: MESSAGE
+#        |
+#     LINE | SOURCE LINE
+#        |     ^^^^
+#        = SUGGESTION
+#
+# Columns and underline widths count characters, not bytes.
+
+# A parsed problem: path, code, start, end, message and suggestion.
+type Parsed = (str, str, int, int, str, str)
+
+func byte_at(bytes: &list<byte>, index: int) byte {
+    found := bytes.get(index)
+    if found.is_some { return found.value }
+    return 0x00
+}
+
+# Whether `: Ennn ` starts at `start`. Scanning bytes keeps every slice on
+# an ASCII boundary, so paths with other characters are safe.
+func head_at(bytes: &list<byte>, start: int) bool {
+    if byte_at(bytes, start.clone()) != 0x3a || byte_at(bytes, start + 1) != 0x20 { return false }
+    if byte_at(bytes, start + 2) != 0x45 || byte_at(bytes, start + 6) != 0x20 { return false }
+    for index := start + 3; index < start + 6; index = index + 1 {
+        value := byte_at(bytes, index.clone())
+        if value < 0x30 || value > 0x39 { return false }
+    }
+    return true
+}
+
+# Split `START..END REST` into its offsets and the rest.
+func span(text: str) (int, int, str, bool) {
+    space := text.split(" ")
+    if space.len() < 2 { return 0, 0, "", false }
+    bounds := space[0].split("..")
+    if bounds.len() != 2 { return 0, 0, "", false }
+    start := bounds[0].to_int()
+    end := bounds[1].to_int()
+    rest := text.slice(space[0].len() + 1, text.len())
+    if start.is_some {
+        if end.is_some { return start.value, end.value, rest, true }
+    }
+    return 0, 0, "", false
+}
+
+func parse(text: str) (Parsed, bool) {
+    empty: Parsed
+    bytes := text.bytes()
+    for index := 0; index + 7 < bytes.len(); index = index + 1 {
+        if !head_at(&bytes, index.clone()) { continue }
+        path := text.slice(0, index.clone())
+        code := text.slice(index + 2, index + 6)
+        start, end, rest, ok := span(text.slice(index + 7, text.len()))
+        if !ok { return empty, false }
+        message := rest.clone()
+        suggestion := ""
+        pieces := rest.split(" ⇒ ")
+        if pieces.len() > 1 {
+            message = pieces[0].clone()
+            suggestion = rest.slice(message.len() + 5, rest.len())
+        }
+        return (path, code, start, end, message, suggestion), true
+    }
+    return empty, false
+}
+
+# Bytes 128..191 continue a UTF-8 character; every other byte starts one.
+func starts_char(value: byte) bool {
+    return value < 0x80 || value > 0xbf
+}
+
+func pad_line(line: int) str {
+    text := line.to_str()
+    if text.len() < 2 { return " " + text }
+    return text
+}
+
+func render(path: str, source: str, code: str, start: int, end: int, message: str, suggestion: str) list<str> {
+    bytes := source.bytes()
+    limit := start.clone()
+    if limit > bytes.len() { limit = bytes.len() }
+    line := 1
+    line_start := 0
+    for index := 0; index < limit; index = index + 1 {
+        if byte_at(&bytes, index.clone()) == 0x0a {
+            line = line + 1
+            line_start = index + 1
+        }
+    }
+    column := 1
+    for index := line_start.clone(); index < limit; index = index + 1 {
+        if starts_char(byte_at(&bytes, index.clone())) { column = column + 1 }
+    }
+    line_end := line_start.clone()
+    for line_end < bytes.len() && byte_at(&bytes, line_end.clone()) != 0x0a { line_end = line_end + 1 }
+    if line_end > line_start && byte_at(&bytes, line_end - 1) == 0x0d { line_end = line_end - 1 }
+    text := source.slice(line_start, line_end)
+    width := 0
+    stop := end.clone()
+    if stop > bytes.len() { stop = bytes.len() }
+    for index := limit.clone(); index < stop; index = index + 1 {
+        if byte_at(&bytes, index.clone()) == 0x0a { break }
+        if starts_char(byte_at(&bytes, index.clone())) { width = width + 1 }
+    }
+    if width < 1 { width = 1 }
+    lines: list<str>
+    lines.push(path + ":" + line.to_str() + ":" + column.to_str() + ": error " + code + ": " + message)
+    lines.push("   |")
+    lines.push(pad_line(line) + " | " + text)
+    lines.push("   | " + " ".repeat(column - 1) + "^".repeat(width))
+    lines.push("   = " + suggestion)
+    return lines
+}
+
+# The lines that report `problem`: the rendered diagnostic when the problem
+# names a readable source file and a span, otherwise the problem's text.
+func lines(problem: err) list<str> {
+    text := problem.to_str()
+    parsed, ok := parse(text.clone())
+    if !ok { return [text] }
+    path, code, start, end, message, suggestion := parsed
+    source, read_error := io::read_file(path.clone())
+    if read_error != noerr { return [text] }
+    return render(path, source, code, start, end, message, suggestion)
+}
+
+# Print every line but the last to stderr and return the last as the error,
+# so that `main` prints it and exits with status 1.
+func report(output: list<str>) err {
+    if output.len() == 0 { return noerr }
+    for index := 0; index + 1 < output.len(); index = index + 1 {
+        printed := io::eprint(output[index.clone()].clone())
+        if printed != noerr { return printed }
+    }
+    return error("%s", output[output.len() - 1].clone())
+}
+
+# Render a single problem for `main` to return.
+func display(problem: err) err {
+    if problem == noerr { return noerr }
+    return report(lines(problem))
+}

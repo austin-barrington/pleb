@@ -1,0 +1,89 @@
+import binary
+
+# Relocations name an instruction or immediate field and a byte offset within
+# the finished image. ARM instruction templates leave their immediate bits clear.
+type Fixup = (str, int, int)
+
+func instruction(code: &list<byte>, offset: int) int {
+    word := 0
+    for index := 3; index >= 0; index = index - 1 {
+        part := code[offset + index].to_str().to_int()
+        if part.is_some { word = word * 256 + part.value }
+    }
+    return word
+}
+
+func encode(format: str, place: int, destination: int, base: int, image_base: int) (int, err) {
+    if format == "x86-rel32" {
+        delta := destination - place - 4
+        if delta < -2147483648 || delta > 2147483647 {
+            return 0, error("x86 relative address exceeds a signed 32-bit field")
+        }
+        return if delta < 0 { delta + 4294967296 } else { delta }, noerr
+    }
+    delta := destination - place
+    if format == "a64-adr" {
+        if delta < -1048576 || delta > 1048575 {
+            return 0, error("AArch64 ADR address exceeds a signed 21-bit field")
+        }
+        imm := if delta < 0 { delta + 2097152 } else { delta }
+        return base + (imm % 4) * 536870912 + (imm / 4) * 32, noerr
+    }
+    if format == "a64-adrp" {
+        if place % 4 != 0 {
+            return 0, error("AArch64 relative instruction is not word aligned")
+        }
+        pages := (image_base.clone() + destination) / 4096 - (image_base + place) / 4096
+        if pages < -1048576 || pages > 1048575 {
+            return 0, error("AArch64 ADRP address exceeds a signed 21-bit page field")
+        }
+        imm := if pages < 0 { pages + 2097152 } else { pages }
+        return base + (imm % 4) * 536870912 + (imm / 4) * 32, noerr
+    }
+    if format == "a64-add12" {
+        if place % 4 != 0 {
+            return 0, error("AArch64 relative instruction is not word aligned")
+        }
+        imm := (image_base + destination) % 4096
+        return base + imm * 1024, noerr
+    }
+    if place % 4 != 0 || delta % 4 != 0 {
+        return 0, error("AArch64 relative instruction is not word aligned")
+    }
+    words := delta / 4
+    if format == "a64-imm19" {
+        if words < -262144 || words > 262143 { return 0, error("AArch64 signed 19-bit offset is out of range") }
+        imm := if words < 0 { words + 524288 } else { words }
+        return base + imm * 32, noerr
+    }
+    if format == "a64-branch" {
+        if words < -33554432 || words > 33554431 { return 0, error("AArch64 branch offset is out of range") }
+        imm := if words < 0 { words + 67108864 } else { words }
+        return base + imm, noerr
+    }
+    return 0, error("unknown relocation %s", format)
+}
+
+func apply(code: list<byte>, fixups: list<Fixup>) (list<byte>, err) {
+    return apply_at(code, fixups, 0x400000 + 176)
+}
+
+func apply_at(code: list<byte>, fixups: list<Fixup>, image_base: int) (list<byte>, err) {
+    for fixup in fixups {
+        place       := fixup.1.clone()
+        destination := fixup.2.clone()
+        if place < 0 || place + 4 > code.len() || destination < 0 || destination > code.len() {
+            return [], error("relocation is outside the executable image")
+        }
+        if fixup.0.starts_with("a64-") && place % 4 != 0 {
+            return [], error("AArch64 instruction is not word aligned")
+        }
+        base := if fixup.0 == "x86-rel32" { 0 } else { instruction(&code, place.clone()) }
+        word, problem := encode(fixup.0, place.clone(), destination, base, image_base.clone())
+        if problem != noerr { return [], problem }
+        bytes, pack_error := binary::little_endian([(word, 4)])
+        if pack_error != noerr { return [], pack_error }
+        for patch, offset in bytes { code[place + offset] = patch }
+    }
+    return code, noerr
+}

@@ -1,0 +1,902 @@
+# The seed's tooling commands: `run`, `test`, `doc` and `init`, and the
+# check cache, ported from src/tooling.rs, src/native.rs and src/project.rs.
+#
+# A string literal cannot hold a newline, so files are written from lines
+# assembled as bytes.
+
+import std/io
+import std/process
+import std/str
+
+import backend
+import diagnostics
+import format
+import manifest
+import paths
+import project
+import standard_source
+
+import runtime/raw
+
+# Bump when a change to the checks could turn a cached pass into a failure.
+const cache_version = "pleb-native-check-6"
+
+# ---------------------------------------------------------------------------
+# Files and directories
+
+func text_bytes(lines: list<str>) list<byte> {
+    bytes: list<byte>
+    for line in lines {
+        for value in line.bytes() { bytes.push(value) }
+        bytes.push(0x0a)
+    }
+    return bytes
+}
+
+# Write the lines to a sibling temp file and atomically replace `path`.
+func write_lines(path: str, lines: list<str>) err {
+    bytes    := text_bytes(lines)
+    tmp_path := path.clone() + ".pleb.tmp"
+    if io::exists(tmp_path.clone()) {
+        stale := io::remove(tmp_path.clone())
+        if stale != noerr { return stale }
+    }
+    created := io::create_bytes(tmp_path.clone(), bytes.clone())
+    if created != noerr { return created }
+    renamed := raw::rename_file(tmp_path.clone(), path.clone())
+    if renamed != noerr {
+        gone := io::remove(tmp_path)
+        if gone != noerr && raw::compiler_hash() != "" { return renamed }
+        if raw::compiler_hash() != "" { return renamed }
+        if io::kind(path.clone(), false) != "" {
+            removed := io::remove(path.clone())
+            if removed != noerr { return removed }
+        }
+        return io::create_bytes(path, bytes)
+    }
+    return noerr
+}
+
+func trimmed_path(path: str) str {
+    return paths::trimmed(path)
+}
+
+# The directory part of a path: "" when there is none.
+func parent_of(path: str) str {
+    return paths::directory(path)
+}
+
+func base_name(path: str) str {
+    return paths::base_name(path)
+}
+
+func joined(root: str, child: str) str {
+    return paths::join(root, child)
+}
+
+# Create a directory and any missing parents.
+func create_dir_all(path: str) err {
+    missing: list<str>
+    current := trimmed_path(path)
+    for current != "" && io::kind(current.clone(), true) != "dir" {
+        missing.push(current.clone())
+        if current == "/" || (current.len() == 3 && paths::is_absolute(current.clone())) { break }
+        next := parent_of(current.clone())
+        if next == current { break }
+        current = next
+    }
+    for index := missing.len() - 1; index >= 0; index = index - 1 {
+        target := missing[index.clone()].clone()
+        made   := io::create_dir(target.clone())
+        if made != noerr && io::kind(target, true) != "dir" { return made }
+    }
+    return noerr
+}
+
+# An absolute path without . or .. components.
+func absolute(path: str) (str, err) {
+    full := path.clone()
+    if !paths::is_absolute(path.clone()) {
+        here, problem := process::current_dir()
+        if problem != noerr { return "", problem }
+        full = joined(here, path)
+    }
+    prefix := ""
+    rest   := full.clone()
+    bytes  := full.bytes()
+    if bytes.len() >= 3 && paths::is_drive_letter(bytes[0].clone()) && bytes[1].clone() == 0x3a &&
+            paths::is_sep(bytes[2].clone()) {
+        prefix = full.slice(0, 2)
+        rest = full.slice(2, full.len())
+    }
+    normalized := ""
+    for ch in rest.chars() {
+        normalized = normalized + if ch == "\\" { "/" } else { ch }
+    }
+    parts: list<str>
+    for part in normalized.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." {
+            dropped := parts.pop()
+            continue
+        }
+        parts.push(part)
+    }
+    return prefix + "/" + str::join("/", parts), noerr
+}
+
+# The project root above the working directory, or the working directory.
+func root() (str, err) {
+    here, problem := process::current_dir()
+    if problem != noerr { return "", problem }
+    current := here.clone()
+    for {
+        if io::kind(joined(current.clone(), "pleb.toml"), true) == "file" { return current, noerr }
+        next := parent_of(current.clone())
+        if next == "" || next == current { break }
+        current = next
+    }
+    return here, noerr
+}
+
+func with_item(items: list<str>, value: str) list<str> {
+    result: list<str>
+    placed := false
+    for item in items {
+        if !placed && item == value { placed = true }
+        if !placed && value < item {
+            result.push(value.clone())
+            placed = true
+        }
+        result.push(item)
+    }
+    if !placed { result.push(value) }
+    return result
+}
+
+# The .pleb files under path, sorted: test files when testing and the
+# others otherwise. A path named directly is taken whatever its name, and a
+# directory beneath it that holds its own pleb.toml is skipped.
+func collect(path: str, testing: bool, found: list<str>) (list<str>, err) {
+    files := found
+    pending: list<(str, bool)> = [(path, true)]
+    for pending.len() > 0 {
+        entry := pending.pop()
+        if !entry.is_some { break }
+        current  := ""
+        explicit := false
+        if entry.is_some {
+            current = entry.value.0
+            explicit = entry.value.1
+        }
+        own := io::kind(current.clone(), false)
+        if own == "" { return files, error("%s: No such file or directory (os error 2)", current) }
+        followed := if explicit { io::kind(current.clone(), true) } else { own.clone() }
+        if own == "file" || followed == "file" {
+            name      := base_name(current.clone())
+            test_file := name.ends_with("_test.pleb")
+            if name.ends_with(".pleb") && name != ".pleb" && (explicit || test_file == testing) {
+                canonical, problem := io::canonical_file(current.clone())
+                if problem != noerr { return files, error("%s: %s", current, problem) }
+                if canonical.is_some { files = with_item(files, canonical.value) }
+            }
+        } else if own == "dir" || followed == "dir" {
+            if !explicit && io::kind(joined(current.clone(), "pleb.toml"), true) == "file" { continue }
+            names, problem := io::list_dir(current.clone())
+            if problem != noerr { return files, error("%s: %s", current, problem) }
+            for name in names {
+                if name == "target" || name.starts_with(".") { continue }
+                pending.push((joined(current.clone(), name), false))
+            }
+        }
+    }
+    return files, noerr
+}
+
+# The paths named, or the project root when none are.
+func targets(paths: list<str>) (list<str>, err) {
+    if paths.len() > 0 { return paths, noerr }
+    found, problem := root()
+    if problem != noerr { return [], problem }
+    return [found], noerr
+}
+
+# ---------------------------------------------------------------------------
+# Building into a scratch directory
+
+func temporary_dir() str {
+    for name in ["TMPDIR", "TEMP", "TMP"] {
+        values, problem := process::paths(name)
+        if problem == noerr && values.len() > 0 { return values[0].clone() }
+    }
+    return "/tmp"
+}
+
+# A new directory for build output.
+func workspace() (str, err) {
+    parent := temporary_dir()
+    for attempt := 0; attempt < 4096; attempt = attempt + 1 {
+        path := joined(parent.clone(), ".pleb-build-" + attempt.to_str())
+        made := io::create_dir(path.clone())
+        if made == noerr { return path, noerr }
+        text := made.to_str()
+        if !text.contains("(os error 17)") && !text.contains("(os error 183)") &&
+                !text.contains("(os error 80)") && io::kind(path, true) != "dir" {
+            return "", made
+        }
+    }
+    return "", error("cannot create a Pleb build directory")
+}
+
+func remove_workspace(path: str, files: list<str>) {
+    for name in files {
+        removed := io::remove(joined(path.clone(), name))
+        if removed != noerr { continue }
+    }
+    gone := io::remove_dir(path)
+    if gone != noerr { return }
+}
+
+# Check and build a program to an executable.
+func compile(input: str, search: list<str>, output: str) err {
+    units, problem := project::load(input, search)
+    if problem != noerr { return diagnostics::display(problem) }
+    image, build_error := backend::image_for_target_with_opts(units, backend::default_target(),
+            (0, true, false, false, false))
+    if build_error != noerr { return diagnostics::display(build_error) }
+    return io::create_executable(output, image)
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+
+# `run FILE [args...]`: build to a scratch directory, run the program with
+# the arguments and exit with its status.
+func run_command(arguments: list<str>) err {
+    if arguments.len() == 0 { return error("expected an input file") }
+    input := arguments[0].clone()
+    if input.starts_with("-") { return error("unknown option %s", input) }
+    directory, made := workspace()
+    if made != noerr { return made }
+    prog_name  := "program" + paths::exe_suffix(backend::default_target())
+    executable := joined(directory.clone(), prog_name.clone())
+    built      := compile(input, [], executable.clone())
+    if built != noerr {
+        remove_workspace(directory, [prog_name])
+        return built
+    }
+    status, problem := process::run(executable, arguments.slice(1, arguments.len()))
+    remove_workspace(directory, [prog_name])
+    if problem != noerr { return problem }
+    if status == 0 { return noerr }
+    return process::exit(status)
+}
+
+# `test [path...]`: check module laws and run each test_ function of each *_test.pleb file.
+func test_command(paths: list<str>) err {
+    named, target_error := targets(paths)
+    if target_error != noerr { return target_error }
+    files: list<str>
+    for target in named {
+        found, problem := collect(target, true, files.clone())
+        if problem != noerr { return problem }
+        files = found
+    }
+    proved := 0
+    passed := 0
+    failed := 0
+    for file in files {
+        laws, results, problem := test_file(file)
+        if problem != noerr { return problem }
+        for law_name in laws {
+            proved = proved + 1
+            printed := io::print("PROVED  " + law_name)
+            if printed != noerr { return printed }
+        }
+        for result in results {
+            name, ok, output := result
+            line := "PASS  " + name.clone()
+            if ok {
+                passed = passed + 1
+            } else {
+                failed = failed + 1
+                line = "FAIL  " + name + ": " + output.trim()
+            }
+            printed := io::print(line)
+            if printed != noerr { return printed }
+        }
+    }
+    summary := if proved > 0 {
+        proved.to_str() + " laws proved, " + passed.to_str() + " passed, " + failed.to_str() +
+                " failed"
+    } else {
+        passed.to_str() + " passed, " + failed.to_str() + " failed"
+    }
+    printed := io::print(summary)
+    if printed != noerr { return printed }
+    if failed > 0 { return process::exit(1) }
+    return noerr
+}
+
+# Build one test file into a program that runs the test its argument names,
+# then run each test: its name, whether it passed, and stderr then stdout.
+func test_file(input: str) (list<str>, list<(str, bool, str)>, err) {
+    laws: list<str>
+    results: list<(str, bool, str)>
+    units, problem := project::load(input.clone(), [])
+    if problem != noerr { return laws, results, diagnostics::display(problem) }
+    expansions, check_error := backend::check(units.clone())
+    if check_error != noerr { return laws, results, diagnostics::display(check_error) }
+    entry := units.0[units.0.len() - 1].clone()
+    found_laws, law_error := format::law_names(entry.1.clone())
+    if law_error != noerr { return laws, results, law_error }
+    laws = found_laws
+    tests, scan_error := format::test_functions(entry.1)
+    if scan_error != noerr { return laws, results, scan_error }
+    for test in tests.clone() {
+        if test.1 == "invalid" {
+            return laws, results,
+                    error("%s: %s must take no arguments and return err or no value", input,
+                    test.0)
+        }
+    }
+    if tests.len() == 0 { return laws, results, noerr }
+    module := base_name(input.clone())
+    module = module.slice(0, module.len() - 5)
+    harness := ["import std/process", "import " + module.clone(), "",
+            "func main() err {",
+            "    pleb_arguments, pleb_problem := process::args()",
+            "    if pleb_problem != noerr { return pleb_problem }",
+            "    if pleb_arguments.len() == 0 { return process::exit(1) }"]
+    for test in tests.clone() {
+        name, kind := test
+        if kind == "err" {
+            harness.push("    if pleb_arguments[0] == \"" + name.clone() + "\" { return " +
+                    module.clone() + "::" + name + "() }")
+        } else {
+            harness.push("    if pleb_arguments[0] == \"" + name.clone() + "\" {")
+            harness.push("        " + module.clone() + "::" + name + "()")
+            harness.push("        return noerr")
+            harness.push("    }")
+        }
+    }
+    harness.push("    return process::exit(1)")
+    harness.push("}")
+    directory, made := workspace()
+    if made != noerr { return laws, results, made }
+    harness_name := "harness" + paths::exe_suffix(backend::default_target())
+    scratch      := ["harness.pleb", harness_name.clone()]
+    source       := joined(directory.clone(), "harness.pleb")
+    executable   := joined(directory.clone(), harness_name)
+    written      := io::create_bytes(source.clone(), text_bytes(harness))
+    if written != noerr {
+        remove_workspace(directory, scratch)
+        return laws, results, written
+    }
+    built := compile(source, [parent_of(input)], executable.clone())
+    if built != noerr {
+        remove_workspace(directory, scratch)
+        return laws, results, built
+    }
+    for test in tests {
+        status, out, errors, run_error := process::output(executable.clone(), [test.0.clone()])
+        if run_error != noerr {
+            remove_workspace(directory, scratch)
+            return laws, results, run_error
+        }
+        output := errors + out
+        if status != 0 && output == "" { output = "exit status: " + status.to_str() }
+        results.push((test.0, status == 0, output))
+    }
+    remove_workspace(directory, scratch)
+    return laws, results, noerr
+}
+
+func escape(text: str) str {
+    result := ""
+    for character in text.chars() {
+        if character == "&" {
+            result = result + "&amp;"
+        } else if character == "<" {
+            result = result + "&lt;"
+        } else if character == ">" {
+            result = result + "&gt;"
+        } else if character == "\"" {
+            result = result + "&quot;"
+        } else {
+            result = result + character
+        }
+    }
+    return result
+}
+
+func json_body(text: str) str {
+    out := ""
+    bs  := text.bytes()
+    run := 0
+    for i := 0; i < bs.len(); i = i + 1 {
+        b := raw::byte_val(bs[i.clone()].clone())
+        if b == 34 || b == 92 || b < 32 {
+            # Escaped bytes are all ASCII, so run boundaries never split a UTF-8 sequence.
+            if i > run { out = out + text.slice(run.clone(), i.clone()) }
+            if b == 34 {
+                out = out + "\\\""
+            } else if b == 92 {
+                out = out + "\\\\"
+            } else if b == 10 {
+                out = out + "\\n"
+            } else if b == 13 {
+                out = out + "\\r"
+            } else if b == 9 {
+                out = out + "\\t"
+            } else {
+                out = out + " "
+            }
+            run = i + 1
+        }
+    }
+    if bs.len() > run { out = out + text.slice(run, bs.len()) }
+    return out
+}
+
+func json_escape(text: str) str {
+    return "\"" + json_body(text) + "\""
+}
+
+# Joins lines as one JSON string with escaped newlines (needs no newline value, so it
+# behaves the same under the Stage 0 seed, which lacks raw::slice_str).
+func json_lines(parts: list<str>) str {
+    escaped: list<str>
+    for part in parts { escaped.push(json_body(part)) }
+    return "\"" + str::join("\\n", escaped) + "\""
+}
+
+# Splits text on LF bytes (dropping a trailing CR) without needing a newline value.
+func split_lines(text: str) list<str> {
+    out: list<str>
+    bs    := text.bytes()
+    start := 0
+    for i := 0; i < bs.len(); i = i + 1 {
+        if raw::byte_val(bs[i.clone()].clone()) == 10 {
+            stop := i.clone()
+            if stop > start && raw::byte_val(bs[stop - 1].clone()) == 13 { stop = stop - 1 }
+            out.push(text.slice(start.clone(), stop))
+            start = i + 1
+        }
+    }
+    if start < bs.len() { out.push(text.slice(start, bs.len())) }
+    return out
+}
+
+func doc_ident_after(line: str, kw_len: int) str {
+    rest := line.slice(kw_len, line.len()).trim()
+    bs   := rest.bytes()
+    end  := 0
+    for end < bs.len() {
+        c  := raw::byte_val(bs[end.clone()].clone())
+        ok := (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+        if !ok { break }
+        end = end + 1
+    }
+    return rest.slice(0, end)
+}
+
+func doc_json_item(kind: str, name: str, doc: list<str>, sig: list<str>, line_no: int) str {
+    return "{\"kind\":" + json_escape(kind) + ",\"name\":" + json_escape(name) + ",\"doc\":" +
+            json_lines(doc) + ",\"signature\":" + json_lines(sig) + ",\"line\":" +
+            line_no.to_str() + "}"
+}
+
+func doc_json_module(mod_name: str, lines: &list<str>) str {
+    summary_parts: list<str>
+    imports: list<str>
+    types_json: list<str>
+    consts_json: list<str>
+    funcs_json: list<str>
+    laws_json: list<str>
+    pending_doc: list<str>
+    seen_decl := false
+    n         := lines.len()
+    for idx := 0; idx < n; idx = idx + 1 {
+        raw_line := lines[idx.clone()].clone()
+        trimmed  := raw_line.trim()
+        if trimmed == "" {
+            if !seen_decl && pending_doc.len() > 0 && summary_parts.len() == 0 {
+                for p in pending_doc { summary_parts.push(p) }
+            }
+            pending_doc = []
+            continue
+        }
+        if raw_line.starts_with("#") {
+            c := raw_line.slice(1, raw_line.len()).trim()
+            pending_doc.push(c)
+            continue
+        }
+        if raw_line.starts_with("import ") {
+            if !seen_decl && pending_doc.len() > 0 && summary_parts.len() == 0 {
+                for p in pending_doc { summary_parts.push(p) }
+                pending_doc = []
+            }
+            imports.push(raw_line.slice(7, raw_line.len()).trim())
+            continue
+        }
+        is_struct := raw_line.starts_with("struct ")
+        is_choice := raw_line.starts_with("choice ")
+        is_type   := raw_line.starts_with("type ")
+        is_const  := raw_line.starts_with("const ")
+        is_func   := raw_line.starts_with("func ")
+        is_law    := raw_line.starts_with("law ")
+        if !is_struct && !is_choice && !is_type && !is_const && !is_func && !is_law {
+            pending_doc = []
+            continue
+        }
+        seen_decl = true
+        doc_text := pending_doc.clone()
+        pending_doc = []
+        line_no := idx.clone() + 1
+        if is_type {
+            name := doc_ident_after(raw_line.clone(), 5)
+            types_json.push(doc_json_item("type", name, doc_text, [trimmed], line_no))
+        } else if is_const {
+            name := doc_ident_after(raw_line.clone(), 6)
+            consts_json.push(doc_json_item("const", name, doc_text, [trimmed], line_no))
+        } else if is_struct || is_choice {
+            kind        := if is_struct { "struct" } else { "choice" }
+            name        := doc_ident_after(raw_line.clone(), 7)
+            block_lines := [raw_line.clone()]
+            if !raw_line.contains("}") {
+                for j := idx.clone() + 1; j < n; j = j + 1 {
+                    bl := lines[j.clone()].clone()
+                    block_lines.push(bl.clone())
+                    if bl.starts_with("}") {
+                        idx = j
+                        break
+                    }
+                }
+            }
+            types_json.push(doc_json_item(kind, name, doc_text, block_lines, line_no))
+        } else if is_func {
+            name   := doc_ident_after(raw_line.clone(), 5)
+            hparts := [trimmed.clone()]
+            cur_l  := raw_line.clone()
+            for !cur_l.contains("{") && idx + 1 < n {
+                idx = idx + 1
+                cur_l = lines[idx.clone()].clone()
+                hparts.push(cur_l.trim())
+            }
+            joined := str::join(" ", hparts)
+            # Strip body from first '{' onward.
+            bpos := -1
+            jbs  := joined.bytes()
+            for k := 0; k < jbs.len(); k = k + 1 {
+                if raw::byte_val(jbs[k.clone()].clone()) == 123 {
+                    bpos = k
+                    break
+                }
+            }
+            sig := if bpos >= 0 { joined.slice(0, bpos).trim() } else { joined }
+            funcs_json.push(doc_json_item("func", name, doc_text, [sig], line_no))
+        } else if is_law {
+            name        := doc_ident_after(raw_line.clone(), 4)
+            block_lines := [raw_line.clone()]
+            if !raw_line.contains("}") {
+                for j := idx.clone() + 1; j < n; j = j + 1 {
+                    bl := lines[j.clone()].clone()
+                    block_lines.push(bl.clone())
+                    if bl.starts_with("}") {
+                        idx = j
+                        break
+                    }
+                }
+            }
+            laws_json.push(doc_json_item("law", name, doc_text, block_lines, line_no))
+        }
+    }
+    imp_json: list<str>
+    for imp in imports { imp_json.push(json_escape(imp)) }
+    return "{\"module\":" + json_escape(mod_name) + ",\"summary\":" + json_lines(summary_parts) +
+            ",\"imports\":[" + str::join(",", imp_json) + "],\"types\":[" +
+            str::join(",", types_json) + "],\"constants\":[" + str::join(",", consts_json) +
+            "],\"functions\":[" + str::join(",", funcs_json) + "],\"laws\":[" + str::join(",",
+            laws_json) + "]}"
+}
+
+# `doc [path...] [--std] [--format html|json] [-o path]`: generates HTML or JSON
+# documentation from Odin-style `#` comments and declarations.
+func doc_command(arguments: list<str>) err {
+    paths: list<str>
+    output   := ""
+    fmt_kind := "html"
+    std_mode := false
+    for index := 0; index < arguments.len(); index = index + 1 {
+        argument := arguments[index.clone()].clone()
+        if argument == "-o" {
+            following := arguments.get(index + 1)
+            if !following.is_some { return error("-o requires an output path") }
+            if following.is_some { output = following.value }
+            index = index + 1
+            continue
+        }
+        if argument == "--format" {
+            following := arguments.get(index + 1)
+            if !following.is_some { return error("--format requires html or json") }
+            if following.is_some { fmt_kind = following.value }
+            index = index + 1
+            continue
+        }
+        if argument == "--std" {
+            std_mode = true
+            continue
+        }
+        paths.push(argument)
+    }
+    if fmt_kind != "html" && fmt_kind != "json" {
+        return error("unsupported --format %s (expected html or json)", fmt_kind)
+    }
+    if fmt_kind == "json" {
+        mod_jsons: list<str>
+        if std_mode {
+            for mname in standard_source::module_names() {
+                mlines, mok := standard_source::module_lines(mname.clone())
+                if mok { mod_jsons.push(doc_json_module(mname, &mlines)) }
+            }
+        } else {
+            named, target_error := targets(paths)
+            if target_error != noerr { return target_error }
+            files: list<str>
+            for target in named {
+                found, problem := collect(target, false, files.clone())
+                if problem != noerr { return problem }
+                files = found
+            }
+            if files.len() == 0 { return error("no Pleb files found") }
+            seen: list<str>
+            for file in files {
+                if seen.contains(file.clone()) { continue }
+                seen.push(file.clone())
+                src, rerr := io::read_file(file.clone())
+                if rerr != noerr { return rerr }
+                slines := split_lines(src)
+                mod_jsons.push(doc_json_module(file, &slines))
+            }
+        }
+        payload := "{\"modules\":[" + str::join(",", mod_jsons) + "]}"
+        if output == "" { return io::print(payload) }
+        parent := parent_of(output.clone())
+        if parent != "" {
+            made := create_dir_all(parent.clone())
+            if made != noerr { return error("%s: %s", parent, made) }
+        }
+        written := write_lines(output.clone(), [payload])
+        if written != noerr { return error("%s: %s", output, written) }
+        return io::print("Wrote " + output)
+    }
+    if output == "" { output = "doc/index.html" }
+    named, target_error := targets(paths)
+    if target_error != noerr { return target_error }
+    files: list<str>
+    for target in named {
+        found, problem := collect(target, false, files.clone())
+        if problem != noerr { return problem }
+        files = found
+    }
+    if files.len() == 0 { return error("no Pleb files found") }
+    html := ["<!doctype html>",
+            "<html lang=\"en\"><meta charset=\"utf-8\"><title>Pleb documentation</title>",
+            "<h1>Pleb documentation</h1>"]
+    rendered: list<str>
+    for file in files {
+        if rendered.contains(file.clone()) { continue }
+        units, problem := project::load(file, [])
+        if problem != noerr { return diagnostics::display(problem) }
+        expansions, check_error := backend::check(units.clone())
+        if check_error != noerr { return diagnostics::display(check_error) }
+        for unit in units.0 {
+            path, source, first, count := unit
+            if rendered.contains(path.clone()) { continue }
+            rendered.push(path.clone())
+            html.push("<section><h2>" + escape(path) + "</h2>")
+            items, scan_error := format::declarations(source.clone())
+            if scan_error != noerr { return scan_error }
+            for item in items {
+                label, start, end := item
+                html.push("<article><h3>" + escape(label) + "</h3><pre><code>" +
+                        escape(source.slice(start, end).trim()) + "</code></pre></article>")
+            }
+            html.push("</section>")
+        }
+    }
+    html.push("</html>")
+    name     := base_name(output.clone())
+    distinct := !(name.ends_with(".pleb") && name != ".pleb")
+    resolved, lookup_error := io::canonical_file(output.clone())
+    known := lookup_error == noerr
+    if resolved.is_some {
+        if known && rendered.contains(resolved.value) { distinct = false }
+    }
+    if !distinct { return error("choose an HTML output distinct from the source files") }
+    parent := parent_of(output.clone())
+    if parent != "" {
+        made := create_dir_all(parent.clone())
+        if made != noerr { return error("%s: %s", parent, made) }
+    }
+    written := write_lines(output.clone(), html)
+    if written != noerr { return error("%s: %s", output, written) }
+    return io::print("Wrote " + output)
+}
+
+func lowercase(character: str) str {
+    upper := "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    lower := "abcdefghijklmnopqrstuvwxyz"
+    for index := 0; index < 26; index = index + 1 {
+        if upper.slice(index.clone(), index + 1) == character { return lower.slice(index.clone(), index + 1) }
+    }
+    return character
+}
+
+# A package name from a directory name, as the seed's init derives it.
+func package_name(directory: str) str {
+    name := ""
+    for character in directory.chars() {
+        bytes        := character.bytes()
+        alphanumeric := false
+        if bytes.len() == 1 {
+            value := bytes[0].clone()
+            alphanumeric = (value >= 0x30 && value <= 0x39) || (value >= 0x41 && value <= 0x5a) ||
+                    (value >= 0x61 && value <= 0x7a)
+        }
+        name = name + if alphanumeric { lowercase(character) } else { "_" }
+    }
+    if manifest::valid_name(name.clone()) && name != "std" && name != "host" { return name }
+    return "pleb_app"
+}
+
+# `init [directory | module-path]`: initializes a Pleb project.
+# When given a URL-style module path (e.g., `example.com/acme/app`), creates a
+# pleb.toml v2 manifest in the current directory without clobbering existing files.
+func init_command(arguments: list<str>) err {
+    if arguments.len() > 1 { return error("usage: pleb init [directory | module-path]") }
+    if arguments.len() == 1 {
+        arg    := arguments[0].clone()
+        is_mod := !arg.starts_with("/") && !arg.starts_with("./") && !arg.starts_with("../") &&
+                !arg.starts_with("\\") && arg != "." && arg != ".." &&
+                (arg.contains("/") || arg.contains(".")) &&
+                manifest::valid_module_path(arg.clone())
+        if is_mod {
+            cwd, ce := process::current_dir()
+            if ce != noerr { return ce }
+            mpath := joined(cwd, "pleb.toml")
+            if io::exists(mpath.clone()) {
+                return error("%s: pleb.toml already exists", mpath)
+            }
+            wt := write_lines(mpath, ["[package]", "module = \"" + arg.clone() + "\"",
+                    "pleb = \"1.0\"", "", "[deps]"])
+            if wt != noerr { return wt }
+            return io::print("Initialized Pleb module " + arg)
+        }
+    }
+    directory := if arguments.len() == 1 { arguments[0].clone() } else { "." }
+    made      := create_dir_all(directory.clone())
+    if made != noerr { return error("%s: %s", directory, made) }
+    full, problem := absolute(directory.clone())
+    if problem != noerr { return error("%s: %s", directory, problem) }
+    name  := package_name(base_name(full.clone()))
+    files := [("pleb.toml", ["[package]", "name = \"" + name + "\"", "version = \"0.1.0\"", "",
+            "[deps]"]),
+            ("main.pleb", ["import std/io", "",
+            "func main() err { return io::print(\"Hello, world.\") }"]),
+            ("lib.pleb", ["func greeting() str { return \"Hello, world.\" }"])]
+    created: list<str>
+    for file in files {
+        path    := joined(full.clone(), file.0)
+        written := io::create_bytes(path.clone(), text_bytes(file.1))
+        if written != noerr {
+            for previous in created {
+                removed := io::remove(previous)
+                if removed != noerr { continue }
+            }
+            return error("%s: %s", path, written)
+        }
+        created.push(path)
+    }
+    return io::print("Initialized Pleb project in " + directory)
+}
+
+# ---------------------------------------------------------------------------
+# The check cache
+
+# The cache directory: PLEB_CACHE_DIR, else XDG_CACHE_HOME/pleb, else
+# LOCALAPPDATA/pleb/cache, else HOME/.cache/pleb, when absolute; otherwise "".
+func cache_directory() str {
+    names    := ["PLEB_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA", "HOME"]
+    suffixes := ["", "/pleb", "/pleb/cache", "/.cache/pleb"]
+    for name, index in names {
+        values, problem := process::paths(name)
+        if problem != noerr { return "" }
+        if values.len() > 0 {
+            base := values[0].clone() + suffixes[index.clone()].clone()
+            if paths::is_absolute(base.clone()) { return base }
+            return ""
+        }
+    }
+    return ""
+}
+
+# Each byte value as an int, as bytes do not convert.
+func byte_values() map<byte, int> {
+    table: map<byte, int>
+    for value := 0; value < 256; value = value + 1 {
+        converted := value.to_byte()
+        if converted.is_some { table.put(converted.value, value.clone()) }
+    }
+    return table
+}
+
+# Mix text into four hash lanes, each below 2^31.
+func mix(table: &map<byte, int>, lanes: list<int>, text: str) list<int> {
+    result      := lanes
+    multipliers := [131, 137, 139, 149]
+    values      := text.bytes()
+    values.push(0xff)
+    for item in values {
+        found := table.get(item)
+        value := if found.is_some { found.value } else { 0 }
+        for lane := 0; lane < 4; lane = lane + 1 {
+            result[lane.clone()] = (result[lane.clone()] * multipliers[lane.clone()] + value + 1) %
+                    2147483647
+        }
+    }
+    return result
+}
+
+func compiler_fingerprint() str {
+    digest := raw::compiler_hash()
+    if digest != "" { return digest }
+    return cache_version
+}
+
+# The cache file for a loaded project, or "" when there is no cache.
+func cache_entry(units: list<(str, str, int, int)>, imports: list<(str, str)>) str {
+    base := cache_directory()
+    if base == "" { return "" }
+    table := byte_values()
+    lanes := mix(&table, [1, 2, 3, 4], cache_version)
+    lanes = mix(&table, lanes, compiler_fingerprint())
+    lanes = mix(&table, lanes, (units.len() - 1).to_str())
+    for unit in units {
+        # A unit's import rows run from first up to end.
+        path, source, first, end := unit
+        lanes = mix(&table, lanes, path)
+        lanes = mix(&table, lanes, source)
+        lanes = mix(&table, lanes, (end - first).to_str())
+        for index := first.clone(); index < end; index = index + 1 {
+            row := imports[index.clone()].clone()
+            lanes = mix(&table, lanes, row.0)
+            lanes = mix(&table, lanes, row.1)
+        }
+    }
+    key := ""
+    for lane in lanes { key = key + lane.to_str() + "-" }
+    return joined(base, key + "ok")
+}
+
+func cached(entry: str) bool {
+    if entry == "" { return false }
+    text, problem := io::read_file(entry)
+    if problem != noerr { return false }
+    bytes := text.bytes()
+    return bytes.len() == 3 && text.starts_with("ok") && bytes[2] == 0x0a
+}
+
+# Record a passed check. A failure only costs a later recheck.
+func remember(entry: str) {
+    if entry == "" { return }
+    made := create_dir_all(parent_of(entry.clone()))
+    if made != noerr { return }
+    if io::kind(entry.clone(), false) != "" {
+        removed := io::remove(entry.clone())
+        if removed != noerr { return }
+    }
+    written := io::create_bytes(entry, [0x6f, 0x6b, 0x0a])
+    if written != noerr { return }
+}

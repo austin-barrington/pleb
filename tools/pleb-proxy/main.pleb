@@ -1,0 +1,170 @@
+# Reference pure-Pleb module proxy server implementing the Go-style proxy protocol:
+#   GET /<module>/@v/list
+#   GET /<module>/@v/<ver>.info
+#   GET /<module>/@v/<ver>.mod
+#   GET /<module>/@v/<ver>.zip
+#   GET /healthz
+#
+# Usage: pleb-proxy --root <repo-dir> --port <port> [--port-file <path>]
+
+import std/archive/zip
+import std/flag
+import std/io
+import std/net
+import std/net/http
+import std/os
+import std/path
+import std/sort
+import std/str
+
+func collect_zip_entries(dir: str, prefix: str, out: &mut list<zip::Entry>) err {
+    items, le := os::read_dir(dir.clone())
+    if le != noerr { return le }
+    sorted := sort::strs(items)
+    for name in sorted {
+        if name == ".git" { continue }
+        full := path::join(dir.clone(), name.clone())
+        rel  := if prefix == "" { name.clone() } else { prefix.clone() + "/" + name.clone() }
+        k    := io::kind(full.clone(), false)
+        if k == "dir" {
+            sub_items, sle := os::read_dir(full.clone())
+            if sle != noerr { return sle }
+            for sname in sort::strs(sub_items) {
+                if sname == ".git" { continue }
+                sfull := path::join(full.clone(), sname.clone())
+                srel  := rel.clone() + "/" + sname
+                sk    := io::kind(sfull.clone(), false)
+                if sk == "file" {
+                    data, re := os::read_bytes(sfull)
+                    if re != noerr { return re }
+                    out.push(zip::Entry{name: srel, data: data, compress: true})
+                }
+            }
+        } else if k == "file" {
+            data, re := os::read_bytes(full)
+            if re != noerr { return re }
+            out.push(zip::Entry{name: rel, data: data, compress: true})
+        }
+    }
+    return noerr
+}
+
+func list_module_versions(root: str, mod_path: str) (list<str>, err) {
+    parts := str::split(mod_path, "/")
+    if parts.len() == 0 { return [], noerr }
+    parent_rel := str::join("/", parts.slice(0, parts.len() - 1))
+    leaf       := parts[parts.len() - 1].clone()
+    scan_dir   := if parent_rel == "" { root } else { path::join(root, parent_rel) }
+    if !os::exists(scan_dir.clone()) { return [], noerr }
+    entries, le := os::read_dir(scan_dir)
+    if le != noerr { return [], le }
+    prefix := leaf + "@"
+    vers: list<str>
+    for e in entries {
+        if str::starts_with(e.clone(), prefix.clone()) {
+            vers.push(e.slice(prefix.len(), e.len()))
+        }
+    }
+    return sort::strs(vers), noerr
+}
+
+func handle_proxy_request(root: str, req_path: str) http::Response {
+    if req_path == "/healthz" { return http::text_response(200, "ok") }
+    marker := str::index_of(req_path.clone(), "/@v/")
+    if marker <= 1 { return http::text_response(404, "not found") }
+    mod_path := req_path.slice(1, marker.clone())
+    tail     := req_path.slice(marker + 4, req_path.len())
+    if str::contains(mod_path.clone(), "..") || str::contains(tail.clone(), "..") {
+        return http::text_response(400, "bad path")
+    }
+    if tail == "list" {
+        vers, ve := list_module_versions(root, mod_path)
+        if ve != noerr { return http::text_response(500, ve.to_str()) }
+        if vers.len() == 0 { return http::text_response(404, "module not found") }
+        nl := str::newline()
+        return http::text_response(200, str::join(nl.clone(), vers) + nl)
+    }
+    if str::ends_with(tail.clone(), ".info") {
+        ver := tail.slice(0, tail.len() - 5)
+        dir := path::join(root, mod_path + "@" + ver.clone())
+        if !os::exists(dir) { return http::text_response(404, "version not found") }
+        return http::json_response(200, "{\"Version\":\"" + ver +
+                "\",\"Time\":\"2026-01-01T00:00:00Z\"}")
+    }
+    if str::ends_with(tail.clone(), ".mod") {
+        ver   := tail.slice(0, tail.len() - 4)
+        mfile := path::join(path::join(root, mod_path + "@" + ver), "pleb.toml")
+        if !os::exists(mfile.clone()) { return http::text_response(404, "pleb.toml not found") }
+        txt, re := os::read_file(mfile)
+        if re != noerr { return http::text_response(500, re.to_str()) }
+        return http::text_response(200, txt)
+    }
+    if str::ends_with(tail.clone(), ".zip") {
+        ver := tail.slice(0, tail.len() - 4)
+        dir := path::join(root, mod_path + "@" + ver)
+        if !os::exists(dir.clone()) { return http::text_response(404, "version not found") }
+        entries: list<zip::Entry>
+        ce := collect_zip_entries(dir, "", &mut entries)
+        if ce != noerr { return http::text_response(500, ce.to_str()) }
+        zbytes, ze := zip::write(&entries)
+        if ze != noerr { return http::text_response(500, ze.to_str()) }
+        h := map<str, str>{"content-type": "application/zip"}
+        return http::Response{status: 200, headers: h, body: zbytes}
+    }
+    return http::text_response(404, "unknown endpoint")
+}
+
+func main() err {
+    argv, ae := os::args()
+    if ae != noerr { return ae }
+    fs := flag::new("pleb-proxy")
+    flag::define_str(&mut fs, "root", ".", "repository root directory")
+    flag::define_int(&mut fs, "port", 0, "listen port (0 for ephemeral)")
+    flag::define_str(&mut fs, "port-file", "", "optional file to write bound port number")
+    flag::define_int(&mut fs, "max-requests", 0, "optional request limit before clean exit")
+    pe := flag::parse(&mut fs, argv)
+    if pe != noerr { return pe }
+    root      := flag::get_str(&fs, "root")
+    port      := flag::get_int(&fs, "port")
+    port_file := flag::get_str(&fs, "port-file")
+    max_reqs  := flag::get_int(&fs, "max-requests")
+
+    listener, le := net::listen_tcp("127.0.0.1", port)
+    if le != noerr { return le }
+    bound := listener.port.clone()
+    if port_file != "" {
+        we := os::write_file(port_file, bound.to_str())
+        if we != noerr {
+            c1 := net::close_listener(&mut listener)
+            if c1 != noerr { return we }
+            return we
+        }
+    }
+    pr := io::print("pleb-proxy listening on http://127.0.0.1:" + bound.to_str())
+    if pr != noerr {
+        c1 := net::close_listener(&mut listener)
+        if c1 != noerr { return pr }
+        return pr
+    }
+    handled := 0
+    for {
+        if max_reqs > 0 && handled >= max_reqs { break }
+        conn, ace := net::accept(&listener)
+        if ace != noerr { continue }
+        leftover: list<byte>
+        req, has_req, rerr := http::read_request(&conn, &mut leftover)
+        if rerr == noerr && has_req {
+            resp := handle_proxy_request(root.clone(), req.path)
+            werr := http::write_response(&conn, &resp, false)
+            if werr != noerr {
+                c1 := net::tcp_close(&mut conn)
+                if c1 != noerr { continue }
+                continue
+            }
+            handled = handled + 1
+        }
+        c1 := net::tcp_close(&mut conn)
+        if c1 != noerr { continue }
+    }
+    return net::close_listener(&mut listener)
+}

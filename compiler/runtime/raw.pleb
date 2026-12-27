@@ -1,0 +1,108 @@
+# Private intrinsics of the per-function backend's runtime. The backend
+# lowers each call inline; these bodies exist only so that the seed can
+# check the runtime module. Addresses, offsets and sizes are machine words.
+
+func load(address: int, offset: int) int { return address + offset }
+func store(address: int, offset: int, value: int) {
+}
+func load_byte(address: int, offset: int) int { return address + offset }
+func store_byte(address: int, offset: int, value: int) {
+}
+func copy(destination: int, source: int, count: int) {
+}
+# 1 when the two ranges of count bytes are equal, else 0.
+func same_bytes(left: int, right: int, count: int) int { return left + right + count }
+func alloc(size: int) int { return size }
+# Return a block to the allocator with the size it was allocated with.
+func free(address: int, size: int) {
+}
+func retain(tag: int, payload: int) {
+}
+func release(tag: int, payload: int) {
+}
+# Print the message to stderr and exit with status 1.
+func fault(message: str) {
+}
+func syscall(number: int, a: int, b: int, c: int, d: int, e: int, f: int) int { return number }
+# The payload word of a string value: the address of its object.
+func word(text: str) int { return text.len() }
+# The stack pointer at process entry, where argc, argv and envp start.
+func stack() int { return 0 }
+# Target architecture: 0 on x86-64, 1 on AArch64.
+func arch() int { return 0 }
+# Target OS: 0 on Linux, 1 on Windows, 2 on macOS.
+func os() int { return 0 }
+# Base address of the runtime globals page.
+func globals() int { return 0 }
+# Call a two-argument comparator function value (fn_addr) with (a_tag, a_pay)
+# and (b_tag, b_pay), writing the result (tag, payload) words into out_buf.
+func call_cmp(fn_addr: int, a_tag: int, a_pay: int, b_tag: int, b_pay: int, out_buf: int) {
+}
+# Atomically exchange the 64-bit word at address with value, returning old value.
+func atomic_swap(address: int, value: int) int { return value }
+func atomic_store(address: int, value: int) {
+}
+func atomic_load(address: int) int { return address }
+# Address of the runtime module's thread_entry function.
+func thread_entry_addr() int { return 0 }
+# Clone a Linux thread with CLONE_THREAD on stack_top (16-byte aligned).
+# Parent receives tid (or negative errno); child calls entry_fn(state_ptr) and exits via SYS_exit.
+func spawn_thread(stack_top: int, entry_fn: int, state_ptr: int) int { return 0 }
+# Call fn_addr with arg_count (tag, payload) pairs at args_buf, writing res_count pairs to out_buf.
+func call_thread_fn(fn_addr: int, args_buf: int, arg_count: int, out_buf: int, res_count: int) {
+}
+# Fingerprint of the running compiler executable (empty on the Stage 0 seed).
+func compiler_hash() str { return "" }
+# Atomically replace `to` with `from` on the same filesystem (unsupported on Stage 0 seed).
+func rename_file(from: str, to: str) err { return error("rename_file unsupported on seed") }
+# Hardware bitwise helpers (lowered inline by the per-function backend).
+func bit_and(a: int, b: int) int { return 0 }
+func bit_or(a: int, b: int) int { return 0 }
+func bit_xor(a: int, b: int) int { return 0 }
+func bit_shl(a: int, b: int) int { return 0 }
+func bit_shr(a: int, b: int) int { return 0 }
+func byte_val(b: byte) int {
+    n := b.to_str().to_int()
+    if n.is_some { return n.value }
+    return 0
+}
+# Read raw file bytes without UTF-8 validation (lowered to runtime read_bytes).
+func read_bytes(path: str) (list<byte>, err) {
+    return [], error("read_bytes unavailable in stage0")
+}
+# Decode a UTF-8 slice of a byte list into a string in O(length).
+func slice_str(data: &list<byte>, start: int, length: int) (str, bool) {
+    return "", false
+}
+# Fast 256-bit register-loop buffer mixer (updates four 64-bit lanes at state[0..24]).
+func hash_buf256(buf: int, len: int, state: int) {
+}
+# Fast 256-bit hex fingerprint of a string via rt.hash_buf256 (empty on stage0).
+func hash_str256(text: str) str { return "" }
+# Unsplit environment variable lookup (maps to runtime os_env_get; none on stage0).
+func env_get(name: str) (opt<str>, err) { return opt.none, noerr }
+# Native TCP socket hooks (map to runtime net_*; unavailable on stage0).
+func tcp_connect(host: str, port: int) (int, err) {
+    return -1, error("tcp_connect unavailable in stage0")
+}
+func sock_write(fd: int, data: list<byte>) (int, err) {
+    return 0, error("sock_write unavailable in stage0")
+}
+func sock_read(fd: int, max_len: int) (list<byte>, err) {
+    return [], error("sock_read unavailable in stage0")
+}
+func sock_close(fd: int) err {
+    return error("sock_close unavailable in stage0")
+}
+# Fast zero-boxing ELF writer: reads raw prefix file, appends entry bytes, applies
+# 32-bit LE relocations, and writes an executable directly to out_path.
+func emit_patched_elf(
+    prefix_path:   str,
+    elf_header:    list<byte>,
+    entry_bytes:   list<byte>,
+    patch_offsets: list<int>,
+    patch_words:   list<int>,
+    out_path:      str
+) err {
+    return error("emit_patched_elf unavailable in stage0")
+}

@@ -1,0 +1,61 @@
+func empty_ints() list<int> { return [] }
+func sum(values: list<int>) int { return values.sum() }
+func append(values: list<int>, value: int) list<int> { return values + [value] }
+
+func sort_ints(values: list<int>) list<int> { return values.sorted_ints() }
+
+func positive(value: int) bool { return value > 0 }
+func filter_positive(values: list<int>) list<int> { return values.filter(positive) }
+
+law sum_is_zero_for_empty {
+    sum(empty_ints()) == 0
+}
+proof {
+    done
+}
+
+law sum_cons {
+    for value: int, tail: list<int>: sum([value] + tail) == value + sum(tail)
+}
+proof {
+    done
+}
+
+law len_push {
+    for values: list<int>, value: int: append(values, value).len() == values.len() + 1
+}
+proof {
+    induct values {
+        case nil {
+            done
+        }
+        case cons(head, tail) {
+            ih(tail)
+            done
+        }
+    }
+}
+
+law filter_preserves_order {
+    for first: list<int>, second: list<int>: filter_positive(first + second) ==
+            filter_positive(first) + filter_positive(second)
+}
+proof {
+    induct first {
+        case nil {
+            done
+        }
+        case cons(head, tail) {
+            ih(tail)
+            done
+        }
+    }
+}
+
+
+law sort_is_idempotent {
+    for values: list<int>: sort_ints(sort_ints(values)) == sort_ints(values)
+}
+proof {
+    done
+}

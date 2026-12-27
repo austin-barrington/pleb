@@ -1,0 +1,2584 @@
+# Emit x86-64 Linux code for IR functions, with the startup code and the
+# first runtime routines.
+#
+# Frames. A function's slot k holds its tag at [rbp - 16(k+1)] and payload
+# eight bytes above. The caller reserves 16 bytes per result, then pushes
+# each argument's payload and tag from last to first, so argument i is at
+# [rbp + 16 + 16i] and result j at [rbp + 16 + 16n + 16j] for n arguments.
+# The prologue copies the arguments into slots 0..n-1.
+#
+# Runtime routines take a left value in rdi:rsi and a right value in rdx:rcx
+# and return a value in rax:rdx. Every register except rbp, rsp and r15 may
+# change across a routine. r15 points at the globals page: the heap cursor
+# at +0, the heap limit at +8 and the initial stack pointer at +16.
+#
+# Static strings use the heap object layout: a refcount word (-1, never
+# freed), a length word and the bytes.
+
+import x86
+
+type Block = (str, list<byte>, list<(str, int, str)>)
+type Instr = (str, int, int, int, str, list<int>)
+type Function = (str, int, int, int, list<Instr>, list<str>)
+type Asm = (list<Block>, str, list<byte>, list<(str, int, str)>)
+
+# The checking build (hardening/check-storage.sh) sets this to 1: retain and
+# release then fault on an object whose count is already zero, and freed
+# blocks are never reused, so a stale reference keeps seeing count zero.
+const checked_storage = 0
+
+const tag_int  = 1
+const tag_byte = 2
+const tag_bool = 3
+const tag_float = 4
+const tag_str  = 5
+const tag_err  = 6
+const tag_tuple = 7
+const tag_list = 8
+const tag_map  = 9
+const tag_struct = 10
+const tag_choice = 11
+const tag_opt  = 12
+const tag_ref  = 13
+const tag_big  = 14
+const tag_fn   = 15
+const tag_channel = 16
+const tag_thread  = 17
+
+const cc_o  = 0
+const cc_ae = 3
+const cc_e  = 4
+const cc_ne = 5
+const cc_be = 6
+const cc_a  = 7
+const cc_s  = 8
+const cc_p  = 10
+const cc_l  = 12
+const cc_ge = 13
+const cc_le = 14
+const cc_g  = 15
+
+const rax = 0
+const rcx = 1
+const rdx = 2
+const rsp = 4
+const rbp = 5
+const rsi = 6
+const rdi = 7
+const r8  = 8
+const r9  = 9
+const r10 = 10
+const r11 = 11
+const r15 = 15
+
+func tag_offset(slot: int) int { return -16 * (slot + 1) }
+func payload_offset(slot: int) int { return -16 * (slot + 1) + 8 }
+
+func load_value(asm: &mut Asm, tag: int, payload: int, slot: int) {
+    x86::load(asm, tag, rbp, tag_offset(slot.clone()))
+    x86::load(asm, payload, rbp, payload_offset(slot))
+}
+
+func store_value(asm: &mut Asm, slot: int, tag: int, payload: int) {
+    x86::store(asm, rbp, tag_offset(slot.clone()), tag)
+    x86::store(asm, rbp, payload_offset(slot), payload)
+}
+
+func operator_routine(operator: str) str {
+    if operator == "+" { return "rt.add" }
+    if operator == "-" { return "rt.sub" }
+    if operator == "*" { return "rt.mul" }
+    if operator == "/" { return "rt.div" }
+    if operator == "%" { return "rt.rem" }
+    if operator == "==" { return "rt.eq" }
+    if operator == "!=" { return "rt.ne" }
+    if operator == "<" { return "rt.lt" }
+    if operator == "<=" { return "rt.le" }
+    if operator == ">" { return "rt.gt" }
+    return "rt.ge"
+}
+
+# Slots whose static type can never hold a heap object skip refcounting.
+func counted(type_name: str) bool {
+    if type_name == "int" || type_name == "byte" || type_name == "bool" || type_name == "float" { return false }
+    if type_name.starts_with("func(") { return false }
+    # A borrowed temporary ("~T") reads a value owned elsewhere.
+    if type_name.starts_with("~") { return false }
+    return !type_name.starts_with("&mut ")
+}
+
+# O(1) borrowed list accessors (avoids whole-list copies in Stage 0 seed runtime).
+func at_str(xs: &list<str>, idx: int) str {
+    found := xs.get(idx)
+    if found.is_some { return found.value }
+    return ""
+}
+
+func at_int(xs: &list<int>, idx: int) int {
+    found := xs.get(idx)
+    if found.is_some { return found.value }
+    return 0
+}
+
+func at_bool(xs: &list<bool>, idx: int) bool {
+    found := xs.get(idx)
+    if found.is_some { return found.value }
+    return false
+}
+
+# Store rax:rdx into a slot. An owned value transfers its reference; a
+# borrowed one is retained first. The slot's previous value is released
+# after the new one is retained, so assigning a value to itself is safe.
+func assign(asm: &mut Asm, types: &list<str>, slot: int, owned: bool) {
+    if !counted(at_str(types, slot.clone())) {
+        store_value(asm, slot, rax, rdx)
+        return
+    }
+    if !owned {
+        x86::move(asm, rdi, rax)
+        x86::move(asm, rsi, rdx)
+        x86::call(asm, "rt.retain")
+    }
+    x86::push(asm, rax)
+    x86::push(asm, rdx)
+    load_value(asm, rdi, rsi, slot.clone())
+    x86::call(asm, "rt.release")
+    x86::pop(asm, rdx)
+    x86::pop(asm, rax)
+    store_value(asm, slot, rax, rdx)
+}
+
+func fcache_empty() list<int> {
+    return [-1, -1, -1, -1]
+}
+
+func fcache_clear(cache: &mut list<int>) {
+    for i := 0; i < 4; i = i + 1 { cache[i.clone()] = -1 }
+}
+
+func fcache_find(cache: &list<int>, slot: int) int {
+    idx := slot.clone() % 4
+    if at_int(cache, idx.clone()) == slot { return 2 + idx }
+    return -1
+}
+
+func fcache_evict(cache: &mut list<int>, slot: int) {
+    idx   := slot.clone() % 4
+    found := cache.get(idx.clone())
+    if found.is_some {
+        if found.value == slot { cache[idx] = -1 }
+    }
+}
+
+func compute_fixed_tags(code: &list<Instr>, types: &list<str>, arguments: int, frame: int) (list<int>, list<bool>) {
+    addrs: list<bool>
+    moved_src: list<bool>
+    tags: list<int>
+    for s := 0; s < frame; s = s + 1 {
+        addrs.push(false)
+        moved_src.push(false)
+        tags.push(0)
+    }
+    for idx := 0; idx < code.len(); idx = idx + 1 {
+        found := code.get(idx.clone())
+        if found.is_some {
+            ins := found.value
+            if ins.0 == "addr" && ins.2 >= 0 && ins.2 < frame {
+                addrs[ins.2.clone()] = true
+            }
+            if ins.0 == "move" && ins.2 >= 0 && ins.2 < frame {
+                moved_src[ins.2.clone()] = true
+            }
+        }
+    }
+    for s := arguments; s < frame; s = s + 1 {
+        if at_bool(&addrs, s.clone()) || at_bool(&moved_src, s.clone()) { continue }
+        ty := at_str(types, s.clone())
+        if ty == "float" { tags[s] = tag_float }
+        else if ty == "byte" { tags[s] = tag_byte }
+        else if ty == "bool" { tags[s] = tag_bool }
+    }
+    return tags, addrs
+}
+
+func function_blocks(function: Function, asm: &mut Asm, runtime: str, os: str) {
+    name, arguments, results, frame, code, types := function
+    fixed_tags, fn_addrs := compute_fixed_tags(&code, &types, arguments.clone(), frame.clone())
+    fcache     := fcache_empty()
+    x86::label(asm, name.clone())
+    x86::push(asm, rbp)
+    x86::move(asm, rbp, rsp)
+    if frame > 0 {
+        if os == "windows" && 16 * frame >= 4096 {
+            x86::set(asm, rax, 16 * frame)
+            x86::call(asm, "rt.chkstk")
+            x86::sub(asm, rsp, rax)
+        } else {
+            x86::sub_imm(asm, rsp, 16 * frame)
+        }
+        # Zero every slot so the first release of a slot sees the unit value.
+        x86::move(asm, rdi, rsp)
+        x86::set(asm, rcx, 2 * frame)
+        x86::set(asm, rax, 0)
+        x86::fill_words(asm)
+        for s := arguments.clone(); s < frame; s = s + 1 {
+            ft := at_int(&fixed_tags, s.clone())
+            if ft != 0 {
+                x86::set(asm, rax, ft)
+                x86::store(asm, rbp, tag_offset(s.clone()), rax)
+            }
+        }
+    }
+    for index := 0; index < arguments; index = index + 1 {
+        x86::load(asm, rax, rbp, 16 + 16 * index)
+        x86::load(asm, rdx, rbp, 24 + 16 * index)
+        assign(asm, &types, index.clone(), false)
+    }
+    uid_seq := 0
+    for instr in code {
+        uid_seq = uid_seq + 1
+        uid := name.clone() + ".o" + uid_seq.to_str()
+        op, a, b, c, text, operands := instr
+        if op == "bytes-get" || op == "bytes-push-fast" || op == "bytes-set-fast" ||
+                op == "list-get" {
+            emit_bytes_op(asm, &types, &mut fcache, runtime.clone(), uid, op, a, b, c, operands)
+            continue
+        }
+        if op == "const" {
+            if at_int(&fixed_tags, a.clone()) == b && b != 0 {
+                x86::set(asm, rdx, c)
+                x86::store(asm, rbp, payload_offset(a.clone()), rdx)
+                fcache_evict(&mut fcache, a)
+            } else {
+                x86::set(asm, rax, b)
+                x86::set(asm, rdx, c)
+                assign(asm, &types, a.clone(), true)
+                fcache_evict(&mut fcache, a)
+            }
+        } else if op == "str" {
+            x86::set(asm, rax, b)
+            x86::lea_label(asm, rdx, "s" + c.to_str())
+            assign(asm, &types, a.clone(), true)
+            fcache_evict(&mut fcache, a)
+        } else if op == "fn-addr" {
+            x86::set(asm, rax, tag_fn)
+            x86::lea_label(asm, rdx, text)
+            assign(asm, &types, a.clone(), true)
+            fcache_evict(&mut fcache, a)
+        } else if op == "copy" {
+            ta := at_str(&types, a.clone())
+            tb := at_str(&types, b.clone())
+            if ta == "float" && (tb == "float" || tb == "~float") {
+                sr := fcache_find(&fcache, b.clone())
+                if sr >= 0 {
+                    x86::movsd_reg(asm, 0, sr)
+                } else {
+                    x86::load_sd(asm, 0, rbp, payload_offset(b.clone()))
+                }
+                if at_int(&fixed_tags, a.clone()) != tag_float {
+                    x86::set(asm, rax, tag_float)
+                    x86::store(asm, rbp, tag_offset(a.clone()), rax)
+                }
+                x86::store_sd(asm, rbp, payload_offset(a.clone()), 0)
+                da := 2 + a.clone() % 4
+                x86::movsd_reg(asm, da.clone(), 0)
+                fcache[da - 2] = a
+            } else {
+                load_value(asm, rax, rdx, b)
+                assign(asm, &types, a.clone(), false)
+                fcache_evict(&mut fcache, a)
+            }
+        } else if op == "fbin" {
+            lr := fcache_find(&fcache, b.clone())
+            if lr >= 0 { x86::movsd_reg(asm, 0, lr) } else { x86::load_sd(asm, 0, rbp, payload_offset(b)) }
+            rr := fcache_find(&fcache, c.clone())
+            if rr < 0 {
+                x86::load_sd(asm, 1, rbp, payload_offset(c))
+                rr = 1
+            }
+            if text == "+" { x86::addsd(asm, 0, rr) }
+            else if text == "-" { x86::subsd(asm, 0, rr) }
+            else if text == "*" { x86::mulsd(asm, 0, rr) }
+            else { x86::divsd(asm, 0, rr) }
+            if at_int(&fixed_tags, a.clone()) != tag_float {
+                x86::set(asm, rax, tag_float)
+                x86::store(asm, rbp, tag_offset(a.clone()), rax)
+            }
+            x86::store_sd(asm, rbp, payload_offset(a.clone()), 0)
+            da := 2 + a.clone() % 4
+            x86::movsd_reg(asm, da.clone(), 0)
+            fcache[da - 2] = a
+        } else if op == "fneg" {
+            sr := fcache_find(&fcache, b.clone())
+            if sr >= 0 {
+                x86::movq_from_xmm(asm, rax, sr)
+            } else {
+                x86::load(asm, rax, rbp, payload_offset(b))
+            }
+            x86::set(asm, rcx, -9223372036854775807 - 1)
+            x86::xor(asm, rax, rcx)
+            if at_int(&fixed_tags, a.clone()) != tag_float {
+                x86::set(asm, rdx, tag_float)
+                x86::store(asm, rbp, tag_offset(a.clone()), rdx)
+            }
+            x86::store(asm, rbp, payload_offset(a.clone()), rax)
+            da := 2 + a.clone() % 4
+            x86::movq_to_xmm(asm, da.clone(), rax)
+            fcache[da - 2] = a
+        } else if op == "fbranch-cmp" {
+            parts := text.split(" ")
+            cmp_op := parts[0].clone()
+            yes := parts[1].clone()
+            no  := parts[2].clone()
+            lr := fcache_find(&fcache, b.clone())
+            if lr < 0 {
+                x86::load_sd(asm, 0, rbp, payload_offset(b))
+                lr = 0
+            }
+            rr := fcache_find(&fcache, c.clone())
+            if rr < 0 {
+                x86::load_sd(asm, 1, rbp, payload_offset(c))
+                rr = 1
+            }
+            if cmp_op == "<" {
+                x86::ucomisd(asm, rr, lr)
+                x86::branch(asm, cc_a, yes)
+                x86::jump(asm, no)
+            } else if cmp_op == "<=" {
+                x86::ucomisd(asm, rr, lr)
+                x86::branch(asm, cc_ae, yes)
+                x86::jump(asm, no)
+            } else if cmp_op == ">" {
+                x86::ucomisd(asm, lr, rr)
+                x86::branch(asm, cc_a, yes)
+                x86::jump(asm, no)
+            } else if cmp_op == ">=" {
+                x86::ucomisd(asm, lr, rr)
+                x86::branch(asm, cc_ae, yes)
+                x86::jump(asm, no)
+            } else if cmp_op == "==" {
+                x86::ucomisd(asm, lr, rr)
+                x86::branch(asm, cc_p, no.clone())
+                x86::branch(asm, cc_e, yes)
+                x86::jump(asm, no)
+            } else {
+                x86::ucomisd(asm, lr, rr)
+                x86::branch(asm, cc_p, yes.clone())
+                x86::branch(asm, cc_ne, yes)
+                x86::jump(asm, no)
+            }
+        } else if op == "branch-err" {
+            targets := text.split(" ")
+            x86::load(asm, rax, rbp, payload_offset(a))
+            x86::test(asm, rax, rax)
+            if b == 1 {
+                x86::branch(asm, cc_ne, targets[0].clone())
+            } else {
+                x86::branch(asm, cc_e, targets[0].clone())
+            }
+            x86::jump(asm, targets[1].clone())
+        } else if op == "bbin" {
+            x86::load(asm, rax, rbp, payload_offset(b))
+            x86::load(asm, rcx, rbp, payload_offset(c))
+            if text == "+" { x86::add(asm, rax, rcx) }
+            else if text == "-" { x86::sub(asm, rax, rcx) }
+            else { x86::imul(asm, rax, rcx) }
+            x86::and_imm(asm, rax, 255)
+            if at_int(&fixed_tags, a.clone()) != tag_byte {
+                x86::set(asm, rdx, tag_byte)
+                x86::store(asm, rbp, tag_offset(a.clone()), rdx)
+            }
+            x86::store(asm, rbp, payload_offset(a), rax)
+        } else if op == "ubranch-cmp" {
+            parts := text.split(" ")
+            cmp_op := parts[0].clone()
+            cond := cc_ge
+            if cmp_op == "<" { cond = cc_l }
+            else if cmp_op == "<=" { cond = cc_le }
+            else if cmp_op == ">" { cond = cc_g }
+            else if cmp_op == "==" { cond = cc_e }
+            else if cmp_op == "!=" { cond = cc_ne }
+            x86::load(asm, rax, rbp, payload_offset(b))
+            x86::load(asm, rcx, rbp, payload_offset(c))
+            x86::cmp(asm, rax, rcx)
+            x86::branch(asm, cond, parts[1].clone())
+            x86::jump(asm, parts[2].clone())
+        } else if op == "ibin" {
+            mask := operands[0].clone()
+            wrap := mask >= 4
+            both_i64 := (mask % 4) == 3
+            if !both_i64 {
+                load_value(asm, rdi, rsi, b.clone())
+                load_value(asm, rdx, rcx, c.clone())
+                x86::cmp_imm(asm, rdi, tag_int)
+                x86::branch(asm, cc_ne, uid.clone() + ".slow")
+                x86::cmp_imm(asm, rdx, tag_int)
+                x86::branch(asm, cc_ne, uid.clone() + ".slow")
+                x86::move(asm, rax, rsi)
+            } else {
+                x86::load(asm, rax, rbp, payload_offset(b.clone()))
+                x86::load(asm, rcx, rbp, payload_offset(c.clone()))
+            }
+            if text == "+" { x86::add(asm, rax, rcx) }
+            else if text == "-" { x86::sub(asm, rax, rcx) }
+            else { x86::imul(asm, rax, rcx) }
+            if !wrap {
+                x86::branch(asm, cc_o, uid.clone() + ".slow")
+            }
+            x86::set(asm, rdx, tag_int)
+            store_value(asm, a.clone(), rdx, rax)
+            if !both_i64 || !wrap {
+                x86::jump(asm, uid.clone() + ".done")
+                x86::label(asm, uid.clone() + ".slow")
+                load_value(asm, rdi, rsi, b)
+                load_value(asm, rdx, rcx, c)
+                x86::call(asm, operator_routine(text))
+                assign(asm, &types, a, true)
+                x86::label(asm, uid + ".done")
+            }
+        } else if op == "idivrem" {
+            mask := operands[0].clone()
+            safe_div := operands[1].clone()
+            both_i64 := (mask % 4) == 3
+            if !both_i64 {
+                load_value(asm, rdi, rsi, b.clone())
+                load_value(asm, rdx, rcx, c.clone())
+                x86::cmp_imm(asm, rdi, tag_int)
+                x86::branch(asm, cc_ne, uid.clone() + ".slow")
+                x86::cmp_imm(asm, rdx, tag_int)
+                x86::branch(asm, cc_ne, uid.clone() + ".slow")
+            } else {
+                x86::load(asm, rsi, rbp, payload_offset(b.clone()))
+                x86::load(asm, rcx, rbp, payload_offset(c.clone()))
+            }
+            if safe_div == 0 {
+                x86::test(asm, rcx, rcx)
+                x86::branch(asm, cc_e, "rt.divide-by-zero")
+                x86::cmp_imm(asm, rcx, -1)
+                x86::branch(asm, cc_ne, uid.clone() + ".div")
+                x86::set(asm, rax, -9223372036854775807 - 1)
+                x86::cmp(asm, rsi, rax)
+                x86::branch(asm, cc_e, uid.clone() + ".slow")
+                x86::label(asm, uid.clone() + ".div")
+            }
+            x86::move(asm, rax, rsi)
+            x86::cqo(asm)
+            x86::group3(asm, 7, rcx)
+            if text == "/" { x86::move(asm, rdx, rax) }
+            x86::set(asm, rax, tag_int)
+            store_value(asm, a.clone(), rax, rdx)
+            if !both_i64 || safe_div == 0 {
+                x86::jump(asm, uid.clone() + ".done")
+                x86::label(asm, uid.clone() + ".slow")
+                load_value(asm, rdi, rsi, b)
+                load_value(asm, rdx, rcx, c)
+                x86::call(asm, operator_routine(text))
+                assign(asm, &types, a, true)
+                x86::label(asm, uid + ".done")
+            }
+        } else if op == "ibranch-cmp" {
+            parts := text.split(" ")
+            cmp_op := parts[0].clone()
+            yes := parts[1].clone()
+            no  := parts[2].clone()
+            cond := cc_ge
+            if cmp_op == "<" { cond = cc_l }
+            else if cmp_op == "<=" { cond = cc_le }
+            else if cmp_op == ">" { cond = cc_g }
+            else if cmp_op == "==" { cond = cc_e }
+            else if cmp_op == "!=" { cond = cc_ne }
+            both_i64 := (a % 4) == 3
+            if !both_i64 {
+                load_value(asm, rdi, rsi, b.clone())
+                load_value(asm, rdx, rcx, c.clone())
+                x86::cmp_imm(asm, rdi, tag_int)
+                x86::branch(asm, cc_ne, uid.clone() + ".slow")
+                x86::cmp_imm(asm, rdx, tag_int)
+                x86::branch(asm, cc_ne, uid.clone() + ".slow")
+                x86::cmp(asm, rsi, rcx)
+                x86::branch(asm, cond, yes.clone())
+                x86::jump(asm, no.clone())
+                x86::label(asm, uid + ".slow")
+                x86::call(asm, operator_routine(cmp_op))
+                x86::test(asm, rdx, rdx)
+                x86::branch(asm, cc_ne, yes)
+                x86::jump(asm, no)
+            } else {
+                x86::load(asm, rax, rbp, payload_offset(b))
+                x86::load(asm, rcx, rbp, payload_offset(c))
+                x86::cmp(asm, rax, rcx)
+                x86::branch(asm, cond, yes)
+                x86::jump(asm, no)
+            }
+        } else if op == "len-fast" {
+            x86::load(asm, rcx, rbp, payload_offset(b))
+            x86::load(asm, rdx, rcx, 8)
+            x86::set(asm, rax, tag_int)
+            store_value(asm, a.clone(), rax, rdx)
+            fcache_evict(&mut fcache, a)
+        } else if op == "list-push-fast" {
+            x86::load(asm, rcx, rbp, payload_offset(a.clone()))
+            x86::load(asm, r8, rcx, 8)
+            x86::load(asm, r9, rcx, 16)
+            x86::cmp(asm, r8, r9)
+            x86::branch(asm, 12, uid.clone() + ".ok")
+            x86::move(asm, rdi, rcx)
+            x86::call(asm, "rt.list_grow")
+            x86::store(asm, rbp, payload_offset(a.clone()), rax)
+            x86::move(asm, rcx, rax)
+            x86::load(asm, r8, rcx, 8)
+            x86::label(asm, uid + ".ok")
+            load_value(asm, rdi, rsi, b.clone())
+            bt := at_str(&types, b)
+            if bt != "int" && bt != "byte" && bt != "bool" && bt != "float" && bt != "unit" {
+                x86::call(asm, "rt.retain")
+            }
+            x86::move(asm, r9, r8)
+            x86::shift_left_imm(asm, r9, 4)
+            x86::add(asm, r9, rcx)
+            x86::store(asm, r9, 32, rdi)
+            x86::store(asm, r9, 40, rsi)
+            x86::add_imm(asm, r8, 1)
+            x86::store(asm, rcx, 8, r8)
+            fcache_clear(&mut fcache)
+        } else if op == "return-fast" {
+            for slot, index in operands.clone() {
+                occ := 0
+                for other in operands.clone() {
+                    if other == slot { occ = occ + 1 }
+                }
+                if slot >= 0 && slot < frame && counted(at_str(&types, slot.clone())) &&
+                        !at_bool(&fn_addrs, slot.clone()) && occ == 1 {
+                    load_value(asm, rdi, rsi, slot.clone())
+                    x86::store(asm, rbp, 16 + 16 * arguments + 16 * index, rdi)
+                    x86::store(asm, rbp, 24 + 16 * arguments + 16 * index, rsi)
+                    x86::set(asm, rcx, 0)
+                    x86::store(asm, rbp, tag_offset(slot.clone()), rcx)
+                    x86::store(asm, rbp, payload_offset(slot), rcx)
+                } else {
+                    load_value(asm, rdi, rsi, slot)
+                    x86::call(asm, "rt.retain")
+                    x86::store(asm, rbp, 16 + 16 * arguments + 16 * index, rdi)
+                    x86::store(asm, rbp, 24 + 16 * arguments + 16 * index, rsi)
+                }
+            }
+            for slot := 0; slot < frame; slot = slot + 1 {
+                if counted(at_str(&types, slot.clone())) {
+                    load_value(asm, rdi, rsi, slot.clone())
+                    x86::call(asm, "rt.release")
+                }
+            }
+            x86::move(asm, rsp, rbp)
+            x86::pop(asm, rbp)
+            x86::ret(asm)
+        } else if op == "binary" {
+            load_value(asm, rdi, rsi, b)
+            load_value(asm, rdx, rcx, c)
+            x86::call(asm, operator_routine(text))
+            assign(asm, &types, a, true)
+        } else if op == "not" {
+            load_value(asm, rax, rdx, b)
+            x86::set(asm, rcx, 1)
+            x86::xor(asm, rdx, rcx)
+            x86::set(asm, rax, tag_bool)
+            assign(asm, &types, a, true)
+        } else if op == "neg" {
+            load_value(asm, rdi, rsi, b)
+            x86::call(asm, "rt.neg")
+            assign(asm, &types, a, true)
+        } else if op == "addr" {
+            x86::lea(asm, rdx, rbp, tag_offset(b))
+            x86::set(asm, rax, tag_ref)
+            assign(asm, &types, a, true)
+        } else if op == "load-ref" {
+            x86::load(asm, rcx, rbp, payload_offset(b))
+            x86::load(asm, rax, rcx, 0)
+            x86::load(asm, rdx, rcx, 8)
+            assign(asm, &types, a.clone(), false)
+            fcache_evict(&mut fcache, a)
+        } else if op == "store-ref" {
+            # Retain the new value, release the cell's old value, then store.
+            load_value(asm, rdi, rsi, b.clone())
+            x86::call(asm, "rt.retain")
+            x86::load(asm, rcx, rbp, payload_offset(a))
+            x86::push(asm, rcx)
+            x86::load(asm, rdi, rcx, 0)
+            x86::load(asm, rsi, rcx, 8)
+            x86::call(asm, "rt.release")
+            x86::pop(asm, rcx)
+            load_value(asm, rax, rdx, b)
+            x86::store(asm, rcx, 0, rax)
+            x86::store(asm, rcx, 8, rdx)
+            fcache_clear(&mut fcache)
+        } else if op == "label" {
+            fcache_clear(&mut fcache)
+            x86::label(asm, text)
+        } else if op == "jump" {
+            x86::jump(asm, text)
+        } else if op == "branch" {
+            targets := text.split(" ")
+            x86::load(asm, rax, rbp, payload_offset(a))
+            x86::test(asm, rax, rax)
+            x86::branch(asm, cc_ne, targets[0].clone())
+            x86::jump(asm, targets[1].clone())
+        } else if op == "call" {
+            if c > 0 { x86::sub_imm(asm, rsp, 16 * c) }
+            for index := operands.len() - 1; index >= 0; index = index - 1 {
+                argument := operands[index.clone()].clone()
+                x86::load(asm, rax, rbp, payload_offset(argument.clone()))
+                x86::push(asm, rax)
+                x86::load(asm, rax, rbp, tag_offset(argument))
+                x86::push(asm, rax)
+            }
+            x86::call(asm, text)
+            if operands.len() > 0 { x86::add_imm(asm, rsp, 16 * operands.len()) }
+            # The callee retained each result for the caller.
+            for index := 0; index < c; index = index + 1 {
+                x86::load(asm, rax, rsp, 16 * index)
+                x86::load(asm, rdx, rsp, 16 * index + 8)
+                assign(asm, &types, b + index, true)
+            }
+            if c > 0 { x86::add_imm(asm, rsp, 16 * c) }
+            fcache_clear(&mut fcache)
+        } else if op == "call-indirect" {
+            x86::load(asm, rcx, rbp, tag_offset(a.clone()))
+            x86::cmp_imm(asm, rcx, tag_fn)
+            x86::branch(asm, cc_ne, "rt.not-callable")
+            if c > 0 { x86::sub_imm(asm, rsp, 16 * c) }
+            for index := operands.len() - 1; index >= 0; index = index - 1 {
+                argument := operands[index.clone()].clone()
+                x86::load(asm, rax, rbp, payload_offset(argument.clone()))
+                x86::push(asm, rax)
+                x86::load(asm, rax, rbp, tag_offset(argument))
+                x86::push(asm, rax)
+            }
+            x86::load(asm, rax, rbp, payload_offset(a))
+            x86::call_reg(asm, rax)
+            if operands.len() > 0 { x86::add_imm(asm, rsp, 16 * operands.len()) }
+            for index := 0; index < c; index = index + 1 {
+                x86::load(asm, rax, rsp, 16 * index)
+                x86::load(asm, rdx, rsp, 16 * index + 8)
+                assign(asm, &types, b + index, true)
+            }
+            if c > 0 { x86::add_imm(asm, rsp, 16 * c) }
+            fcache_clear(&mut fcache)
+        } else if op == "return" {
+            for slot, index in operands {
+                load_value(asm, rdi, rsi, slot)
+                x86::call(asm, "rt.retain")
+                x86::store(asm, rbp, 16 + 16 * arguments + 16 * index, rdi)
+                x86::store(asm, rbp, 24 + 16 * arguments + 16 * index, rsi)
+            }
+            for slot := 0; slot < frame; slot = slot + 1 {
+                if counted(at_str(&types, slot.clone())) {
+                    load_value(asm, rdi, rsi, slot.clone())
+                    x86::call(asm, "rt.release")
+                }
+            }
+            x86::move(asm, rsp, rbp)
+            x86::pop(asm, rbp)
+            x86::ret(asm)
+        } else if op == "print" {
+            x86::set(asm, rdi, b)
+            x86::load(asm, rsi, rbp, payload_offset(c))
+            x86::call(asm, "rt.print")
+            assign(asm, &types, a, true)
+        } else if op == "to_str" {
+            load_value(asm, rdi, rsi, b)
+            x86::call(asm, "rt.to_str")
+            assign(asm, &types, a, true)
+        } else if op == "clear" {
+            # Drop a temporary at the end of its statement.
+            if counted(at_str(&types, a.clone())) {
+                load_value(asm, rdi, rsi, a.clone())
+                x86::call(asm, "rt.release")
+                x86::set(asm, rcx, 0)
+                x86::store(asm, rbp, tag_offset(a.clone()), rcx)
+                x86::store(asm, rbp, payload_offset(a), rcx)
+            }
+        } else if op == "move" {
+            # Transfer a temporary's reference without counting it twice.
+            load_value(asm, rax, rdx, b.clone())
+            assign(asm, &types, a.clone(), true)
+            x86::set(asm, rcx, 0)
+            x86::store(asm, rbp, tag_offset(b.clone()), rcx)
+            x86::store(asm, rbp, payload_offset(b.clone()), rcx)
+            fcache_evict(&mut fcache, a)
+            fcache_evict(&mut fcache, b)
+        } else if op == "rt" {
+            # A runtime function written in Pleb takes each value as two int
+            # arguments (tag, payload) and returns each result the same way.
+            if c > 0 { x86::sub_imm(asm, rsp, 32 * c) }
+            for index := operands.len() - 1; index >= 0; index = index - 1 {
+                argument := operands[index.clone()].clone()
+                push_word(asm, payload_offset(argument.clone()))
+                push_word(asm, tag_offset(argument))
+            }
+            x86::call(asm, text)
+            if operands.len() > 0 { x86::add_imm(asm, rsp, 32 * operands.len()) }
+            for index := 0; index < c; index = index + 1 {
+                x86::load(asm, rax, rsp, 32 * index + 8)
+                x86::load(asm, rdx, rsp, 32 * index + 24)
+                assign(asm, &types, b + index, true)
+            }
+            if c > 0 { x86::add_imm(asm, rsp, 32 * c) }
+            fcache_clear(&mut fcache)
+        } else if op == "record" {
+            record(asm, &types, a.clone(), b, c, text, operands)
+            fcache_evict(&mut fcache, a)
+        } else if op == "field" {
+            # Read the value at byte offset c of the object in slot b. Only
+            # an absent option has a null payload.
+            x86::load(asm, rcx, rbp, payload_offset(b))
+            x86::test(asm, rcx, rcx)
+            x86::branch(asm, cc_e, "rt.field-missing")
+            x86::load(asm, rax, rcx, c.clone())
+            x86::load(asm, rdx, rcx, c + 8)
+            assign(asm, &types, a.clone(), false)
+            fcache_evict(&mut fcache, a)
+        } else if op == "variant" {
+            x86::load(asm, rcx, rbp, payload_offset(b))
+            x86::load(asm, rdx, rcx, 24)
+            x86::set(asm, rax, tag_int)
+            store_value(asm, a.clone(), rax, rdx)
+            fcache_evict(&mut fcache, a)
+        } else if op == "is_some" {
+            x86::load(asm, rcx, rbp, payload_offset(b))
+            x86::test(asm, rcx, rcx)
+            x86::set_flag(asm, cc_ne)
+            x86::move(asm, rdx, rax)
+            x86::set(asm, rax, tag_bool)
+            store_value(asm, a.clone(), rax, rdx)
+            fcache_evict(&mut fcache, a)
+        } else if op == "retag" {
+            # The same object under another tag, such as a message str as an err.
+            x86::load(asm, rdx, rbp, payload_offset(c))
+            x86::set(asm, rax, b)
+            assign(asm, &types, a.clone(), false)
+            fcache_evict(&mut fcache, a)
+        } else if op == "raw" {
+            intrinsic(asm, a.clone(), text, operands, runtime.clone(), os.clone())
+            if a >= 0 { fcache_clear(&mut fcache) }
+        }
+    }
+}
+
+# Push a frame word as an int argument: its payload word, then the int tag.
+func push_word(asm: &mut Asm, offset: int) {
+    x86::load(asm, rax, rbp, offset)
+    x86::push(asm, rax)
+    x86::set(asm, rax, tag_int)
+    x86::push(asm, rax)
+}
+
+# Push a register as an int argument.
+func push_register(asm: &mut Asm, reg: int) {
+    x86::push(asm, reg)
+    x86::set(asm, r11, tag_int)
+    x86::push(asm, r11)
+}
+
+# Call a runtime function written in Pleb from a hand-written routine. The
+# argument words are in `registers`; the single result value returns in
+# rax:rdx.
+func bridge(asm: &mut Asm, label: str, registers: list<int>) {
+    x86::sub_imm(asm, rsp, 32)
+    for index := registers.len() - 1; index >= 0; index = index - 1 {
+        push_register(asm, registers[index.clone()].clone())
+    }
+    x86::call(asm, label)
+    x86::add_imm(asm, rsp, 16 * registers.len())
+    x86::load(asm, rax, rsp, 8)
+    x86::load(asm, rdx, rsp, 24)
+    x86::add_imm(asm, rsp, 32)
+    x86::ret(asm)
+}
+
+func emit_bytes_op(
+    asm:      &mut Asm,
+    types:    &list<str>,
+    fcache:   &mut list<int>,
+    runtime:  str,
+    uid:      str,
+    op:       str,
+    a:        int,
+    b:        int,
+    c:        int,
+    operands: list<int>
+) {
+    if op == "list-get" {
+        if operands.len() >= 2 && operands[1] == 0 {
+            x86::load(asm, r9, rbp, tag_offset(c.clone()))
+            x86::cmp_imm(asm, r9, tag_int)
+            x86::branch(asm, cc_ne, uid.clone() + ".idx_slow")
+        }
+        x86::load(asm, rcx, rbp, payload_offset(b.clone()))
+        x86::load(asm, r8, rbp, payload_offset(c.clone()))
+        if operands[0] == 0 {
+            x86::load(asm, r9, rcx, 8)
+            x86::cmp(asm, r8, r9)
+            x86::branch(asm, cc_ae, "rt.index-oob")
+        }
+        x86::shift_left_imm(asm, r8, 4)
+        x86::add(asm, rcx, r8)
+        x86::load(asm, rax, rcx, 32)
+        x86::load(asm, rdx, rcx, 40)
+        assign(asm, types, a.clone(), false)
+        if operands.len() >= 2 && operands[1] == 0 {
+            x86::jump(asm, uid.clone() + ".done_assigned")
+            x86::label(asm, uid.clone() + ".idx_slow")
+            x86::sub_imm(asm, rsp, 32)
+            push_word(asm, payload_offset(c.clone()))
+            push_word(asm, tag_offset(c))
+            push_word(asm, payload_offset(b.clone()))
+            push_word(asm, tag_offset(b))
+            x86::call(asm, runtime + "index")
+            x86::add_imm(asm, rsp, 64)
+            x86::load(asm, rax, rsp, 8)
+            x86::load(asm, rdx, rsp, 24)
+            x86::add_imm(asm, rsp, 32)
+            assign(asm, types, a.clone(), true)
+            x86::label(asm, uid + ".done_assigned")
+        }
+        fcache_evict(fcache, a)
+        return
+    }
+    if op == "bytes-get" {
+        if operands.len() >= 2 && operands[1] == 0 {
+            x86::load(asm, r9, rbp, tag_offset(c.clone()))
+            x86::cmp_imm(asm, r9, tag_int)
+            x86::branch(asm, cc_ne, uid.clone() + ".idx_slow")
+        }
+        x86::load(asm, rcx, rbp, payload_offset(b.clone()))
+        x86::load(asm, r8, rbp, payload_offset(c.clone()))
+        if operands[0] == 0 {
+            x86::load(asm, r9, rcx, 8)
+            x86::cmp(asm, r8, r9)
+            x86::branch(asm, cc_ae, "rt.index-oob")
+        }
+        x86::load(asm, r9, rcx, 24)
+        x86::cmp_imm(asm, r9, 1)
+        x86::branch(asm, cc_e, uid.clone() + ".packed")
+        x86::shift_left_imm(asm, r8, 4)
+        x86::add(asm, rcx, r8)
+        x86::load(asm, rax, rcx, 32)
+        x86::load(asm, rdx, rcx, 40)
+        x86::jump(asm, uid.clone() + ".done")
+        x86::label(asm, uid.clone() + ".packed")
+        x86::add(asm, rcx, r8)
+        x86::load_byte(asm, rdx, rcx, 32)
+        x86::set(asm, rax, tag_byte)
+        x86::label(asm, uid.clone() + ".done")
+        assign(asm, types, a.clone(), false)
+        if operands.len() >= 2 && operands[1] == 0 {
+            x86::jump(asm, uid.clone() + ".done_assigned")
+            x86::label(asm, uid.clone() + ".idx_slow")
+            x86::sub_imm(asm, rsp, 32)
+            push_word(asm, payload_offset(c.clone()))
+            push_word(asm, tag_offset(c))
+            push_word(asm, payload_offset(b.clone()))
+            push_word(asm, tag_offset(b))
+            x86::call(asm, runtime + "index")
+            x86::add_imm(asm, rsp, 64)
+            x86::load(asm, rax, rsp, 8)
+            x86::load(asm, rdx, rsp, 24)
+            x86::add_imm(asm, rsp, 32)
+            assign(asm, types, a.clone(), true)
+            x86::label(asm, uid + ".done_assigned")
+        }
+        fcache_evict(fcache, a)
+        return
+    }
+    if op == "bytes-push-fast" {
+        x86::load(asm, rcx, rbp, payload_offset(a.clone()))
+        x86::load(asm, r8, rcx, 8)
+        x86::load(asm, r9, rcx, 16)
+        x86::cmp(asm, r8, r9)
+        x86::branch(asm, 12, uid.clone() + ".ok")
+        x86::move(asm, rdi, rcx)
+        x86::call(asm, "rt.bytes_grow")
+        x86::store(asm, rbp, payload_offset(a.clone()), rax)
+        x86::move(asm, rcx, rax)
+        x86::load(asm, r8, rcx, 8)
+        x86::label(asm, uid + ".ok")
+        x86::load(asm, rsi, rbp, payload_offset(b))
+        x86::move(asm, r9, r8)
+        x86::add(asm, r9, rcx)
+        x86::store_byte(asm, r9, 32, rsi)
+        x86::add_imm(asm, r8, 1)
+        x86::store(asm, rcx, 8, r8)
+        fcache_clear(fcache)
+        return
+    }
+    if operands.len() >= 2 && operands[1] == 0 {
+        x86::load(asm, r9, rbp, tag_offset(b.clone()))
+        x86::cmp_imm(asm, r9, tag_int)
+        x86::branch(asm, cc_ne, uid.clone() + ".slow")
+    }
+    x86::load(asm, rcx, rbp, payload_offset(a.clone()))
+    x86::load(asm, r8, rbp, payload_offset(b.clone()))
+    if operands[0] == 0 {
+        x86::load(asm, r9, rcx, 8)
+        x86::cmp(asm, r8, r9)
+        x86::branch(asm, cc_ae, "rt.index-oob")
+    }
+    x86::load(asm, r9, rcx, 0)
+    x86::cmp_imm(asm, r9, 1)
+    x86::branch(asm, cc_ne, uid.clone() + ".slow")
+    x86::load(asm, r9, rcx, 24)
+    x86::cmp_imm(asm, r9, 1)
+    x86::branch(asm, cc_ne, uid.clone() + ".slow")
+    x86::add(asm, rcx, r8)
+    x86::load(asm, rsi, rbp, payload_offset(c.clone()))
+    x86::store_byte(asm, rcx, 32, rsi)
+    x86::jump(asm, uid.clone() + ".done")
+    x86::label(asm, uid.clone() + ".slow")
+    x86::sub_imm(asm, rsp, 32)
+    push_word(asm, payload_offset(c.clone()))
+    push_word(asm, tag_offset(c))
+    push_word(asm, payload_offset(b.clone()))
+    push_word(asm, tag_offset(b))
+    x86::lea(asm, rax, rbp, tag_offset(a))
+    push_register(asm, rax)
+    x86::set(asm, rax, tag_ref)
+    push_register(asm, rax)
+    x86::call(asm, runtime + "bytes_set")
+    x86::add_imm(asm, rsp, 128)
+    x86::label(asm, uid + ".done")
+    fcache_clear(fcache)
+}
+
+func header_size(tag: int) int {
+    if tag == tag_tuple || tag == tag_opt { return 16 }
+    return 32
+}
+
+# Allocate an object and fill it with the values in `operands`, each
+# retained. Lists and maps get a capacity equal to their length; a map's
+# operands alternate keys and values. Structs and choices point at a static
+# descriptor string, and choices record their variant index.
+func record(asm: &mut Asm, types: &list<str>, dst: int, tag: int, variant: int, descriptor: str, operands: list<int>) {
+    if tag == tag_list && variant == 1 {
+        x86::set(asm, rdi, 32 + operands.len())
+        x86::call(asm, "rt.alloc")
+        x86::set(asm, rcx, 1)
+        x86::store(asm, rax, 0, rcx)
+        x86::set(asm, rcx, operands.len())
+        x86::store(asm, rax, 8, rcx)
+        x86::store(asm, rax, 16, rcx)
+        x86::set(asm, rcx, 1)
+        x86::store(asm, rax, 24, rcx)
+        for slot, index in operands {
+            x86::load(asm, rsi, rbp, payload_offset(slot))
+            x86::store_byte(asm, rax, 32 + index, rsi)
+        }
+        x86::move(asm, rdx, rax)
+        x86::set(asm, rax, tag_list)
+        assign(asm, types, dst, true)
+        return
+    }
+    header := header_size(tag.clone())
+    x86::set(asm, rdi, header + 16 * operands.len())
+    x86::call(asm, "rt.alloc")
+    x86::set(asm, rcx, 1)
+    x86::store(asm, rax, 0, rcx)
+    count := operands.len()
+    if tag == tag_map { count = count / 2 }
+    x86::set(asm, rcx, count.clone())
+    x86::store(asm, rax, 8, rcx)
+    if tag == tag_list || tag == tag_map {
+        x86::store(asm, rax, 16, rcx)
+        x86::set(asm, rcx, 0)
+        x86::store(asm, rax, 24, rcx)
+    } else if header == 32 {
+        x86::lea_label(asm, rcx, descriptor)
+        x86::store(asm, rax, 16, rcx)
+        x86::set(asm, rcx, variant)
+        x86::store(asm, rax, 24, rcx)
+    }
+    for slot, index in operands {
+        load_value(asm, rdi, rsi, slot)
+        x86::call(asm, "rt.retain")
+        x86::store(asm, rax, header + 16 * index, rdi)
+        x86::store(asm, rax, header + 16 * index + 8, rsi)
+    }
+    x86::move(asm, rdx, rax)
+    x86::set(asm, rax, tag)
+    assign(asm, types, dst, true)
+}
+
+func word(asm: &mut Asm, reg: int, operands: &list<int>, index: int) {
+    x86::load(asm, reg, rbp, payload_offset(operands[index].clone()))
+}
+
+func int_result(asm: &mut Asm, dst: int, reg: int) {
+    if dst < 0 { return }
+    x86::set(asm, rcx, tag_int)
+    x86::store(asm, rbp, tag_offset(dst.clone()), rcx)
+    x86::store(asm, rbp, payload_offset(dst), reg)
+}
+
+# The private intrinsics available to the runtime module. Every operand is
+# an int slot holding a machine word.
+func intrinsic(asm: &mut Asm, dst: int, name: str, operands: list<int>, runtime: str, os: str) {
+    uid := asm.0.len().to_str() + "_" + asm.2.len().to_str()
+    if name.starts_with("ext:") {
+        sym := name.slice(4, name.len())
+        count := operands.len()
+        if os == "windows" {
+            stack_slots := if count > 4 { count - 4 } else { 0 }
+            if stack_slots % 2 == 1 { stack_slots = stack_slots + 1 }
+            alloc_bytes := 32 + 8 * stack_slots
+            x86::sub_imm(asm, rsp, alloc_bytes.clone())
+            for index := 4; index < count; index = index + 1 {
+                word(asm, rax, &operands, index.clone())
+                x86::store(asm, rsp, 32 + 8 * (index - 4), rax)
+            }
+            if count > 0 { word(asm, rcx, &operands, 0) }
+            if count > 1 { word(asm, rdx, &operands, 1) }
+            if count > 2 { word(asm, r8, &operands, 2) }
+            if count > 3 { word(asm, r9, &operands, 3) }
+            x86::call_rip(asm, "iat." + sym)
+            x86::add_imm(asm, rsp, alloc_bytes)
+            int_result(asm, dst, rax)
+        } else if os == "macos" {
+            stack_slots := if count > 6 { count - 6 } else { 0 }
+            if stack_slots % 2 == 1 { stack_slots = stack_slots + 1 }
+            alloc_bytes := 8 * stack_slots
+            if alloc_bytes > 0 { x86::sub_imm(asm, rsp, alloc_bytes.clone()) }
+            for index := 6; index < count; index = index + 1 {
+                word(asm, rax, &operands, index.clone())
+                x86::store(asm, rsp, 8 * (index - 6), rax)
+            }
+            if count > 0 { word(asm, rdi, &operands, 0) }
+            if count > 1 { word(asm, rsi, &operands, 1) }
+            if count > 2 { word(asm, rdx, &operands, 2) }
+            if count > 3 { word(asm, rcx, &operands, 3) }
+            if count > 4 { word(asm, r8, &operands, 4) }
+            if count > 5 { word(asm, r9, &operands, 5) }
+            x86::set(asm, rax, 0)
+            x86::call_rip(asm, "got." + sym)
+            if alloc_bytes > 0 { x86::add_imm(asm, rsp, alloc_bytes) }
+            int_result(asm, dst, rax)
+        } else {
+            x86::set(asm, rax, 0)
+            int_result(asm, dst, rax)
+        }
+        return
+    }
+    if name == "load" || name == "load_byte" {
+        word(asm, rcx, &operands, 0)
+        word(asm, rdx, &operands, 1)
+        x86::add(asm, rcx, rdx)
+        if name == "load" { x86::load(asm, rdx, rcx, 0) } else { x86::load_byte(asm, rdx, rcx, 0) }
+        int_result(asm, dst, rdx)
+    } else if name == "store" || name == "store_byte" {
+        word(asm, rcx, &operands, 0)
+        word(asm, rdx, &operands, 1)
+        x86::add(asm, rcx, rdx)
+        word(asm, rdx, &operands, 2)
+        if name == "store" { x86::store(asm, rcx, 0, rdx) } else { x86::store_byte(asm, rcx, 0, rdx) }
+    } else if name == "copy" {
+        word(asm, rdi, &operands, 0)
+        word(asm, rsi, &operands, 1)
+        word(asm, rcx, &operands, 2)
+        x86::copy_bytes(asm)
+    } else if name == "same_bytes" {
+        word(asm, rdi, &operands, 0)
+        word(asm, rsi, &operands, 1)
+        word(asm, rcx, &operands, 2)
+        x86::cmp(asm, rcx, rcx)
+        x86::compare_bytes(asm)
+        x86::set_flag(asm, cc_e)
+        int_result(asm, dst, rax)
+    } else if name == "hash_buf256" {
+        word(asm, rdi, &operands, 0)
+        word(asm, rsi, &operands, 1)
+        word(asm, rdx, &operands, 2)
+        x86::call(asm, "rt.hash_buf256")
+    } else if name == "alloc" {
+        word(asm, rdi, &operands, 0)
+        x86::call(asm, "rt.alloc")
+        int_result(asm, dst, rax)
+    } else if name == "free" {
+        word(asm, rdi, &operands, 0)
+        word(asm, rsi, &operands, 1)
+        x86::call(asm, "rt.free")
+    } else if name == "retain" || name == "release" {
+        word(asm, rdi, &operands, 0)
+        word(asm, rsi, &operands, 1)
+        x86::call(asm, "rt." + name)
+    } else if name == "fault" {
+        word(asm, rdi, &operands, 0)
+        x86::call(asm, "rt.fault")
+    } else if name == "syscall" {
+        word(asm, rax, &operands, 0)
+        word(asm, rdi, &operands, 1)
+        word(asm, rsi, &operands, 2)
+        word(asm, rdx, &operands, 3)
+        word(asm, r10, &operands, 4)
+        word(asm, r8, &operands, 5)
+        word(asm, r9, &operands, 6)
+        x86::syscall(asm)
+        int_result(asm, dst, rax)
+    } else if name == "word" {
+        word(asm, rdx, &operands, 0)
+        int_result(asm, dst, rdx)
+    } else if name == "stack" {
+        x86::load(asm, rdx, r15, 16)
+        int_result(asm, dst, rdx)
+    } else if name == "arch" {
+        x86::set(asm, rdx, 0)
+        int_result(asm, dst, rdx)
+    } else if name == "os" {
+        code := if os == "windows" { 1 } else { if os == "macos" { 2 } else { 0 } }
+        x86::set(asm, rdx, code)
+        int_result(asm, dst, rdx)
+    } else if name == "bit_and" {
+        word(asm, rdx, &operands, 0)
+        word(asm, rcx, &operands, 1)
+        x86::bit_and(asm, rdx, rcx)
+        int_result(asm, dst, rdx)
+    } else if name == "bit_or" {
+        word(asm, rdx, &operands, 0)
+        word(asm, rcx, &operands, 1)
+        x86::bit_or(asm, rdx, rcx)
+        int_result(asm, dst, rdx)
+    } else if name == "bit_xor" {
+        word(asm, rdx, &operands, 0)
+        word(asm, rcx, &operands, 1)
+        x86::xor(asm, rdx, rcx)
+        int_result(asm, dst, rdx)
+    } else if name == "bit_shl" {
+        word(asm, rdx, &operands, 0)
+        word(asm, rcx, &operands, 1)
+        x86::shift_left(asm, rdx)
+        int_result(asm, dst, rdx)
+    } else if name == "bit_shr" {
+        word(asm, rdx, &operands, 0)
+        word(asm, rcx, &operands, 1)
+        x86::shift_right(asm, rdx)
+        int_result(asm, dst, rdx)
+    } else if name == "byte_val" {
+        word(asm, rdx, &operands, 0)
+        int_result(asm, dst, rdx)
+    } else if name == "low_byte" {
+        word(asm, rdx, &operands, 0)
+        x86::and_imm(asm, rdx, 255)
+        if dst >= 0 {
+            x86::set(asm, rcx, tag_byte)
+            x86::store(asm, rbp, tag_offset(dst.clone()), rcx)
+            x86::store(asm, rbp, payload_offset(dst), rdx)
+        }
+    } else if name == "globals" {
+        x86::move(asm, rdx, r15)
+        int_result(asm, dst, rdx)
+    } else if name == "call_cmp" {
+        # operands: fn_addr, a_tag, a_pay, b_tag, b_pay, out_buf
+        # Reserve 16 bytes for single result, push arg1 then arg0.
+        x86::sub_imm(asm, rsp, 16)
+        word(asm, rax, &operands, 4)
+        x86::push(asm, rax)
+        word(asm, rax, &operands, 3)
+        x86::push(asm, rax)
+        word(asm, rax, &operands, 2)
+        x86::push(asm, rax)
+        word(asm, rax, &operands, 1)
+        x86::push(asm, rax)
+        word(asm, rax, &operands, 0)
+        x86::call_reg(asm, rax)
+        x86::add_imm(asm, rsp, 32)
+        x86::load(asm, rax, rsp, 0)
+        x86::load(asm, rdx, rsp, 8)
+        x86::add_imm(asm, rsp, 16)
+        word(asm, rcx, &operands, 5)
+        x86::store(asm, rcx, 0, rax)
+        x86::store(asm, rcx, 8, rdx)
+    } else if name == "atomic_swap" {
+        word(asm, rcx, &operands, 0)
+        word(asm, rdx, &operands, 1)
+        x86::xchg_mem(asm, rdx, rcx, 0)
+        int_result(asm, dst, rdx)
+    } else if name == "atomic_store" {
+        word(asm, rcx, &operands, 0)
+        word(asm, rdx, &operands, 1)
+        x86::xchg_mem(asm, rdx, rcx, 0)
+    } else if name == "atomic_load" {
+        word(asm, rcx, &operands, 0)
+        x86::load(asm, rdx, rcx, 0)
+        int_result(asm, dst, rdx)
+    } else if name == "thread_entry_addr" {
+        x86::lea_label(asm, rdx, runtime + "thread_entry")
+        int_result(asm, dst, rdx)
+    } else if name == "spawn_thread" {
+        if os == "windows" {
+            # operands: stack_top (unused on Win64), entry_fn (unused), state_ptr
+            word(asm, r9, &operands, 2)
+            x86::sub_imm(asm, rsp, 48)
+            x86::set(asm, rax, 0)
+            x86::store(asm, rsp, 32, rax)
+            x86::store(asm, rsp, 40, rax)
+            x86::set(asm, rcx, 0)
+            x86::set(asm, rdx, 8388608)
+            x86::lea_label(asm, r8, "rt.thread_trampoline")
+            x86::call_rip(asm, "iat.CreateThread")
+            x86::add_imm(asm, rsp, 48)
+            x86::test(asm, rax, rax)
+            x86::branch(asm, cc_ne, "rt.spawn.ok-" + uid.clone())
+            x86::sub_imm(asm, rsp, 32)
+            x86::call_rip(asm, "iat.GetLastError")
+            x86::add_imm(asm, rsp, 32)
+            x86::test(asm, rax, rax)
+            x86::branch(asm, cc_ne, "rt.spawn.neg-" + uid.clone())
+            x86::set(asm, rax, 1)
+            x86::label(asm, "rt.spawn.neg-" + uid.clone())
+            x86::group3(asm, 3, rax)
+            x86::jump(asm, "rt.spawn.done-" + uid.clone())
+            x86::label(asm, "rt.spawn.ok-" + uid.clone())
+            x86::move(asm, rcx, rax)
+            x86::sub_imm(asm, rsp, 32)
+            x86::call_rip(asm, "iat.CloseHandle")
+            x86::add_imm(asm, rsp, 32)
+            x86::set(asm, rax, 1)
+            x86::label(asm, "rt.spawn.done-" + uid)
+            int_result(asm, dst, rax)
+        } else if os == "macos" {
+            word(asm, rcx, &operands, 2)
+            x86::sub_imm(asm, rsp, 16)
+            x86::move(asm, rdi, rsp)
+            x86::set(asm, rsi, 0)
+            x86::lea_label(asm, rdx, "rt.thread_trampoline")
+            x86::call_rip(asm, "got._pthread_create")
+            x86::test(asm, rax, rax)
+            x86::branch(asm, cc_e, "rt.spawn.ok-" + uid.clone())
+            x86::group3(asm, 3, rax)
+            x86::jump(asm, "rt.spawn.done-" + uid.clone())
+            x86::label(asm, "rt.spawn.ok-" + uid.clone())
+            x86::load(asm, rdi, rsp, 0)
+            x86::call_rip(asm, "got._pthread_detach")
+            x86::set(asm, rax, 1)
+            x86::label(asm, "rt.spawn.done-" + uid)
+            x86::add_imm(asm, rsp, 16)
+            int_result(asm, dst, rax)
+        } else {
+            # operands: stack_top, entry_fn, state_ptr
+            word(asm, rsi, &operands, 0)
+            word(asm, rax, &operands, 1)
+            word(asm, rdx, &operands, 2)
+            x86::sub_imm(asm, rsi, 16)
+            x86::store(asm, rsi, 0, rax)
+            x86::store(asm, rsi, 8, rdx)
+            x86::set(asm, rax, 56)
+            x86::set(asm, rdi, 331520)
+            x86::set(asm, rdx, 0)
+            x86::set(asm, r10, 0)
+            x86::set(asm, r8, 0)
+            x86::syscall(asm)
+            x86::test(asm, rax, rax)
+            x86::branch(asm, cc_ne, "rt.spawn.parent-" + uid.clone())
+            x86::load(asm, r11, rsp, 0)
+            x86::load(asm, r10, rsp, 8)
+            x86::add_imm(asm, rsp, 16)
+            x86::set(asm, rbp, 0)
+            x86::sub_imm(asm, rsp, 16)
+            x86::push(asm, r10)
+            x86::set(asm, rax, tag_int)
+            x86::push(asm, rax)
+            x86::call_reg(asm, r11)
+            x86::set(asm, rax, 60)
+            x86::set(asm, rdi, 0)
+            x86::syscall(asm)
+            x86::label(asm, "rt.spawn.parent-" + uid)
+            int_result(asm, dst, rax)
+        }
+    } else if name == "call_thread_fn" {
+        # operands: fn_addr, args_buf, arg_count, out_buf, res_count
+        word(asm, r8, &operands, 0)
+        word(asm, r9, &operands, 1)
+        word(asm, r10, &operands, 2)
+        word(asm, r11, &operands, 3)
+        word(asm, rcx, &operands, 4)
+        x86::push(asm, rbp)
+        x86::move(asm, rbp, rsp)
+        x86::sub_imm(asm, rsp, 32)
+        x86::store(asm, rbp, -8, r10)
+        x86::store(asm, rbp, -16, r11)
+        x86::store(asm, rbp, -24, rcx)
+        x86::move(asm, rax, rcx)
+        x86::shift_left_imm(asm, rax, 4)
+        x86::sub(asm, rsp, rax)
+        # Push args from arg_count - 1 down to 0
+        x86::label(asm, "rt.ct.push-" + uid.clone())
+        x86::test(asm, r10, r10)
+        x86::branch(asm, cc_e, "rt.ct.call-" + uid.clone())
+        x86::sub_imm(asm, r10, 1)
+        x86::move(asm, rax, r10)
+        x86::shift_left_imm(asm, rax, 4)
+        x86::add(asm, rax, r9)
+        x86::load(asm, rdx, rax, 8)
+        x86::push(asm, rdx)
+        x86::load(asm, rdx, rax, 0)
+        x86::push(asm, rdx)
+        x86::jump(asm, "rt.ct.push-" + uid.clone())
+        x86::label(asm, "rt.ct.call-" + uid.clone())
+        x86::call_reg(asm, r8)
+        x86::load(asm, r10, rbp, -8)
+        x86::shift_left_imm(asm, r10, 4)
+        x86::add(asm, rsp, r10)
+        x86::load(asm, r11, rbp, -16)
+        x86::load(asm, rcx, rbp, -24)
+        x86::set(asm, r10, 0)
+        x86::label(asm, "rt.ct.out-" + uid.clone())
+        x86::cmp(asm, r10, rcx)
+        x86::branch(asm, cc_ge, "rt.ct.done-" + uid.clone())
+        x86::move(asm, rax, r10)
+        x86::shift_left_imm(asm, rax, 4)
+        x86::load(asm, rdx, rsp, 0)
+        x86::load(asm, r8, rsp, 8)
+        x86::add_imm(asm, rsp, 16)
+        x86::add(asm, rax, r11)
+        x86::store(asm, rax, 0, rdx)
+        x86::store(asm, rax, 8, r8)
+        x86::add_imm(asm, r10, 1)
+        x86::jump(asm, "rt.ct.out-" + uid.clone())
+        x86::label(asm, "rt.ct.done-" + uid)
+        x86::move(asm, rsp, rbp)
+        x86::pop(asm, rbp)
+    }
+}
+
+# A static string object.
+func string_block(name: str, text: str) Block {
+    bytes := x86::le(-1, 8) + x86::le(text.len(), 8)
+    for octet in text.bytes() { bytes.push(octet) }
+    return (name, bytes, [])
+}
+
+func mmap(asm: &mut Asm, size_register: int, os: str) {
+    if os == "windows" {
+        if size_register != rdx { x86::move(asm, rdx, size_register) }
+        x86::push(asm, rbp)
+        x86::move(asm, rbp, rsp)
+        x86::and_imm(asm, rsp, -16)
+        x86::sub_imm(asm, rsp, 32)
+        x86::set(asm, rcx, 0)
+        x86::set(asm, r8, 0x3000)
+        x86::set(asm, r9, 0x04)
+        x86::call_rip(asm, "iat.VirtualAlloc")
+        x86::move(asm, rsp, rbp)
+        x86::pop(asm, rbp)
+        return
+    }
+    if os == "macos" {
+        if size_register != rsi { x86::move(asm, rsi, size_register) }
+        x86::push(asm, rbp)
+        x86::move(asm, rbp, rsp)
+        x86::and_imm(asm, rsp, -16)
+        x86::set(asm, rdi, 0)
+        x86::set(asm, rdx, 3)
+        x86::set(asm, rcx, 0x1002)
+        x86::set(asm, r8, -1)
+        x86::set(asm, r9, 0)
+        x86::call_rip(asm, "got._mmap")
+        x86::move(asm, rsp, rbp)
+        x86::pop(asm, rbp)
+        return
+    }
+    if size_register != rsi { x86::move(asm, rsi, size_register) }
+    x86::set(asm, rax, 9)
+    x86::set(asm, rdi, 0)
+    x86::set(asm, rdx, 3)
+    x86::set(asm, r10, 0x22)
+    x86::set(asm, r8, -1)
+    x86::set(asm, r9, 0)
+    x86::syscall(asm)
+}
+
+func exit_group(asm: &mut Asm, status: int, os: str) {
+    if os == "windows" {
+        x86::and_imm(asm, rsp, -16)
+        x86::sub_imm(asm, rsp, 32)
+        x86::set(asm, rcx, status)
+        x86::call_rip(asm, "iat.ExitProcess")
+        return
+    }
+    if os == "macos" {
+        x86::and_imm(asm, rsp, -16)
+        x86::set(asm, rdi, status)
+        x86::call_rip(asm, "got.__exit")
+        return
+    }
+    x86::set(asm, rdi, status)
+    x86::set(asm, rax, 231)
+    x86::syscall(asm)
+}
+
+func fault_with(asm: &mut Asm, message: str) {
+    x86::lea_label(asm, rdi, message)
+    x86::jump(asm, "rt.fault")
+}
+
+func chkstk_routine(asm: &mut Asm) {
+    # Probe every 4096-byte page for frame allocations >= 4096 on Windows.
+    # Input: rax = byte count to allocate. Preserves rax and rcx.
+    x86::label(asm, "rt.chkstk")
+    x86::push(asm, rcx)
+    x86::push(asm, rax)
+    x86::lea(asm, rcx, rsp, 24)
+    x86::label(asm, "rt.chkstk.loop")
+    x86::cmp_imm(asm, rax, 4096)
+    x86::branch(asm, 2, "rt.chkstk.tail")
+    x86::sub_imm(asm, rcx, 4096)
+    x86::load(asm, r11, rcx, 0)
+    x86::sub_imm(asm, rax, 4096)
+    x86::jump(asm, "rt.chkstk.loop")
+    x86::label(asm, "rt.chkstk.tail")
+    x86::sub(asm, rcx, rax)
+    x86::load(asm, r11, rcx, 0)
+    x86::pop(asm, rax)
+    x86::pop(asm, rcx)
+    x86::ret(asm)
+}
+
+func thread_trampoline(asm: &mut Asm, runtime: str, os: str) {
+    x86::label(asm, "rt.thread_trampoline")
+    if os == "windows" {
+        x86::push(asm, rbp)
+        x86::push(asm, 3)
+        x86::push(asm, rdi)
+        x86::push(asm, rsi)
+        x86::push(asm, 12)
+        x86::push(asm, 13)
+        x86::push(asm, 14)
+        x86::push(asm, r15)
+        x86::sub_imm(asm, rsp, 8)
+        x86::load_rip(asm, r15, "rt.globals_ptr")
+        x86::sub_imm(asm, rsp, 16)
+        x86::push(asm, rcx)
+        x86::set(asm, rax, tag_int)
+        x86::push(asm, rax)
+        x86::call(asm, runtime + "thread_entry")
+        x86::add_imm(asm, rsp, 32)
+        x86::add_imm(asm, rsp, 8)
+        x86::pop(asm, r15)
+        x86::pop(asm, 14)
+        x86::pop(asm, 13)
+        x86::pop(asm, 12)
+        x86::pop(asm, rsi)
+        x86::pop(asm, rdi)
+        x86::pop(asm, 3)
+        x86::pop(asm, rbp)
+        x86::set(asm, rax, 0)
+        x86::ret(asm)
+        return
+    }
+    if os == "macos" {
+        x86::push(asm, rbp)
+        x86::push(asm, 3)
+        x86::push(asm, 12)
+        x86::push(asm, 13)
+        x86::push(asm, 14)
+        x86::push(asm, r15)
+        x86::sub_imm(asm, rsp, 8)
+        x86::load_rip(asm, r15, "rt.globals_ptr")
+        x86::sub_imm(asm, rsp, 16)
+        x86::push(asm, rdi)
+        x86::set(asm, rax, tag_int)
+        x86::push(asm, rax)
+        x86::call(asm, runtime + "thread_entry")
+        x86::add_imm(asm, rsp, 32)
+        x86::add_imm(asm, rsp, 8)
+        x86::pop(asm, r15)
+        x86::pop(asm, 14)
+        x86::pop(asm, 13)
+        x86::pop(asm, 12)
+        x86::pop(asm, 3)
+        x86::pop(asm, rbp)
+        x86::set(asm, rax, 0)
+        x86::ret(asm)
+    }
+}
+
+func startup(asm: &mut Asm, entry: str, os: str) {
+    if os == "windows" {
+        x86::and_imm(asm, rsp, -16)
+        x86::set(asm, rcx, 4096)
+        mmap(asm, rcx, os.clone())
+        x86::test(asm, rax, rax)
+        x86::branch(asm, cc_e, "rt.start-failed")
+        x86::move(asm, r15, rax)
+        x86::store_rip(asm, "rt.globals_ptr", r15)
+        x86::sub_imm(asm, rsp, 16)
+        x86::call(asm, entry)
+        x86::load(asm, rdi, rsp, 8)
+        x86::test(asm, rdi, rdi)
+        x86::branch(asm, cc_ne, "rt.fault")
+        exit_group(asm, 0, os.clone())
+        x86::label(asm, "rt.start-failed")
+        exit_group(asm, 1, os)
+        return
+    }
+    if os == "macos" {
+        x86::push(asm, rdi)
+        x86::push(asm, rsi)
+        x86::push(asm, rdx)
+        x86::set(asm, rcx, 4096)
+        mmap(asm, rcx, os.clone())
+        x86::pop(asm, rdx)
+        x86::pop(asm, rsi)
+        x86::pop(asm, rdi)
+        x86::cmp_imm(asm, rax, -1)
+        x86::branch(asm, cc_e, "rt.start-failed")
+        x86::move(asm, r15, rax)
+        x86::store_rip(asm, "rt.globals_ptr", r15)
+        x86::store(asm, r15, 512, rdi)
+        x86::store(asm, r15, 520, rsi)
+        x86::store(asm, r15, 528, rdx)
+        x86::and_imm(asm, rsp, -16)
+        x86::sub_imm(asm, rsp, 16)
+        x86::call(asm, entry)
+        x86::load(asm, rdi, rsp, 8)
+        x86::test(asm, rdi, rdi)
+        x86::branch(asm, cc_ne, "rt.fault")
+        exit_group(asm, 0, os.clone())
+        x86::label(asm, "rt.start-failed")
+        exit_group(asm, 1, os)
+        return
+    }
+    x86::move(asm, r10, rsp)
+    x86::push(asm, r10)
+    x86::set(asm, rcx, 4096)
+    mmap(asm, rcx, os.clone())
+    x86::pop(asm, r10)
+    x86::move(asm, r15, rax)
+    x86::test(asm, rax, rax)
+    x86::branch(asm, cc_s, "rt.start-failed")
+    x86::store(asm, r15, 16, r10)
+    x86::sub_imm(asm, rsp, 16)
+    x86::call(asm, entry)
+    x86::load(asm, rdi, rsp, 8)
+    x86::test(asm, rdi, rdi)
+    x86::branch(asm, cc_ne, "rt.fault")
+    exit_group(asm, 0, os.clone())
+    x86::label(asm, "rt.start-failed")
+    exit_group(asm, 1, os)
+}
+
+# Write rdx bytes at rsi to descriptor rdi, retrying after EINTR and short
+# writes. Returns 0 in rax, or a negative errno.
+func write_routine(asm: &mut Asm, os: str) {
+    x86::label(asm, "rt.write")
+    if os == "windows" {
+        x86::push(asm, rbp)
+        x86::move(asm, rbp, rsp)
+        x86::sub_imm(asm, rsp, 80)
+        x86::and_imm(asm, rsp, -16)
+        x86::store(asm, rbp, -16, rsi)
+        x86::store(asm, rbp, -24, rdx)
+        x86::set(asm, rcx, -11)
+        x86::cmp_imm(asm, rdi, 2)
+        x86::branch(asm, cc_ne, "rt.write.std")
+        x86::set(asm, rcx, -12)
+        x86::label(asm, "rt.write.std")
+        x86::call_rip(asm, "iat.GetStdHandle")
+        x86::test(asm, rax, rax)
+        x86::branch(asm, cc_e, "rt.write.failed")
+        x86::cmp_imm(asm, rax, -1)
+        x86::branch(asm, cc_e, "rt.write.failed")
+        x86::store(asm, rbp, -8, rax)
+        x86::label(asm, "rt.write.loop")
+        x86::load(asm, r8, rbp, -24)
+        x86::test(asm, r8, r8)
+        x86::branch(asm, cc_e, "rt.write.done")
+        x86::set(asm, rax, 1073741824)
+        x86::cmp(asm, r8, rax)
+        x86::branch(asm, cc_be, "rt.write.chunk")
+        x86::move(asm, r8, rax)
+        x86::label(asm, "rt.write.chunk")
+        x86::set(asm, rax, 0)
+        x86::store(asm, rbp, -32, rax)
+        x86::store(asm, rsp, 32, rax)
+        x86::load(asm, rcx, rbp, -8)
+        x86::load(asm, rdx, rbp, -16)
+        x86::lea(asm, r9, rbp, -32)
+        x86::call_rip(asm, "iat.WriteFile")
+        x86::test(asm, rax, rax)
+        x86::branch(asm, cc_e, "rt.write.failed")
+        x86::load(asm, rax, rbp, -32)
+        x86::test(asm, rax, rax)
+        x86::branch(asm, cc_e, "rt.write.failed")
+        x86::load(asm, r9, rbp, -16)
+        x86::add(asm, r9, rax)
+        x86::store(asm, rbp, -16, r9)
+        x86::load(asm, r10, rbp, -24)
+        x86::sub(asm, r10, rax)
+        x86::store(asm, rbp, -24, r10)
+        x86::jump(asm, "rt.write.loop")
+        x86::label(asm, "rt.write.done")
+        x86::set(asm, rax, 0)
+        x86::move(asm, rsp, rbp)
+        x86::pop(asm, rbp)
+        x86::ret(asm)
+        x86::label(asm, "rt.write.failed")
+        x86::set(asm, rax, -1)
+        x86::move(asm, rsp, rbp)
+        x86::pop(asm, rbp)
+        x86::ret(asm)
+        return
+    }
+    if os == "macos" {
+        x86::push(asm, rbp)
+        x86::move(asm, rbp, rsp)
+        x86::sub_imm(asm, rsp, 32)
+        x86::and_imm(asm, rsp, -16)
+        x86::store(asm, rbp, -8, rdi)
+        x86::store(asm, rbp, -16, rsi)
+        x86::store(asm, rbp, -24, rdx)
+        x86::label(asm, "rt.write.loop")
+        x86::load(asm, rdx, rbp, -24)
+        x86::test(asm, rdx, rdx)
+        x86::branch(asm, cc_e, "rt.write.done")
+        x86::load(asm, rdi, rbp, -8)
+        x86::load(asm, rsi, rbp, -16)
+        x86::call_rip(asm, "got._write")
+        x86::cmp_imm(asm, rax, -1)
+        x86::branch(asm, cc_ne, "rt.write.check")
+        x86::call_rip(asm, "got.___error")
+        x86::load_byte(asm, rcx, rax, 0)
+        x86::cmp_imm(asm, rcx, 4)
+        x86::branch(asm, cc_ne, "rt.write.failed")
+        x86::load_byte(asm, rcx, rax, 1)
+        x86::test(asm, rcx, rcx)
+        x86::branch(asm, cc_e, "rt.write.loop")
+        x86::jump(asm, "rt.write.failed")
+        x86::label(asm, "rt.write.check")
+        x86::test(asm, rax, rax)
+        x86::branch(asm, cc_le, "rt.write.failed")
+        x86::load(asm, r9, rbp, -16)
+        x86::add(asm, r9, rax)
+        x86::store(asm, rbp, -16, r9)
+        x86::load(asm, r10, rbp, -24)
+        x86::sub(asm, r10, rax)
+        x86::store(asm, rbp, -24, r10)
+        x86::jump(asm, "rt.write.loop")
+        x86::label(asm, "rt.write.done")
+        x86::set(asm, rax, 0)
+        x86::move(asm, rsp, rbp)
+        x86::pop(asm, rbp)
+        x86::ret(asm)
+        x86::label(asm, "rt.write.failed")
+        x86::set(asm, rax, -1)
+        x86::move(asm, rsp, rbp)
+        x86::pop(asm, rbp)
+        x86::ret(asm)
+        return
+    }
+    x86::move(asm, r8, rdi)
+    x86::move(asm, r9, rsi)
+    x86::move(asm, r10, rdx)
+    x86::label(asm, "rt.write.loop")
+    x86::test(asm, r10, r10)
+    x86::branch(asm, cc_e, "rt.write.done")
+    x86::set(asm, rax, 1)
+    x86::move(asm, rdi, r8)
+    x86::move(asm, rsi, r9)
+    x86::move(asm, rdx, r10)
+    x86::syscall(asm)
+    x86::cmp_imm(asm, rax, -4)
+    x86::branch(asm, cc_e, "rt.write.loop")
+    x86::test(asm, rax, rax)
+    x86::branch(asm, cc_le, "rt.write.failed")
+    x86::add(asm, r9, rax)
+    x86::sub(asm, r10, rax)
+    x86::jump(asm, "rt.write.loop")
+    x86::label(asm, "rt.write.done")
+    x86::set(asm, rax, 0)
+    x86::ret(asm)
+    x86::label(asm, "rt.write.failed")
+    x86::set(asm, rax, -1)
+    x86::ret(asm)
+}
+
+# rt.print writes the string object in rsi and a newline to descriptor rdi
+# and returns an err. rt.fault prints the string object in rdi to stderr and
+# exits with status 1.
+func print_routines(asm: &mut Asm, os: str) {
+    x86::label(asm, "rt.print")
+    x86::push(asm, rdi)
+    x86::load(asm, rdx, rsi, 8)
+    x86::add_imm(asm, rsi, 16)
+    x86::call(asm, "rt.write")
+    x86::pop(asm, rdi)
+    x86::test(asm, rax, rax)
+    x86::branch(asm, cc_ne, "rt.print.failed")
+    x86::lea_label(asm, rsi, "rt.newline")
+    x86::set(asm, rdx, 1)
+    x86::call(asm, "rt.write")
+    x86::test(asm, rax, rax)
+    x86::branch(asm, cc_ne, "rt.print.failed")
+    x86::set(asm, rax, tag_err)
+    x86::set(asm, rdx, 0)
+    x86::ret(asm)
+    x86::label(asm, "rt.print.failed")
+    x86::set(asm, rax, tag_err)
+    x86::lea_label(asm, rdx, "rt.m.write")
+    x86::ret(asm)
+
+    x86::label(asm, "rt.fault")
+    x86::move(asm, rsi, rdi)
+    x86::set(asm, rdi, 2)
+    x86::call(asm, "rt.print")
+    exit_group(asm, 1, os)
+}
+
+# Allocation uses power-of-two size classes from 32 bytes. Each class keeps a
+# free list whose head is at [r15 + 64 + 8 * class]; a free block's first
+# word links to the next. rt.alloc returns rdi bytes in rax. rt.free takes
+# the block in rdi and the size it was allocated with in rsi.
+func size_class(asm: &mut Asm, size: int) {
+    # rcx = max(5, bsr(size - 1) + 1)
+    x86::sub_imm(asm, size.clone(), 1)
+    x86::set(asm, rcx, 4)
+    x86::bsr(asm, rcx, size.clone())
+    x86::add_imm(asm, rcx, 1)
+    x86::cmp_imm(asm, rcx, 5)
+    x86::branch(asm, cc_ge, "rt.class.done-" + size.to_str())
+    x86::set(asm, rcx, 5)
+    x86::label(asm, "rt.class.done-" + size.to_str())
+}
+
+func heap_lock(asm: &mut Asm, suffix: str) {
+    x86::label(asm, "rt.lock-" + suffix.clone())
+    x86::set(asm, r11, 1)
+    x86::xchg_mem(asm, r11, r15, 24)
+    x86::test(asm, r11, r11)
+    x86::branch(asm, cc_e, "rt.locked-" + suffix.clone())
+    x86::pause(asm)
+    x86::jump(asm, "rt.lock-" + suffix.clone())
+    x86::label(asm, "rt.locked-" + suffix)
+}
+
+func heap_unlock(asm: &mut Asm) {
+    x86::set(asm, r11, 0)
+    x86::store(asm, r15, 24, r11)
+}
+
+func alloc_routine(asm: &mut Asm, os: str) {
+    x86::label(asm, "rt.alloc")
+    heap_lock(asm, "alloc")
+    x86::cmp_imm(asm, rdi, 1)
+    x86::branch(asm, cc_ge, "rt.alloc.sized")
+    x86::set(asm, rdi, 1)
+    x86::label(asm, "rt.alloc.sized")
+    size_class(asm, rdi)
+    x86::lea(asm, r8, r15, 64)
+    # r8 = address of this class's list head
+    x86::move(asm, r9, rcx)
+    x86::shift_left_imm(asm, r9, 3)
+    x86::add(asm, r8, r9)
+    x86::load(asm, rax, r8, 0)
+    x86::test(asm, rax, rax)
+    x86::branch(asm, cc_e, "rt.alloc.bump")
+    x86::load(asm, rdx, rax, 0)
+    x86::store(asm, r8, 0, rdx)
+    heap_unlock(asm)
+    x86::ret(asm)
+    x86::label(asm, "rt.alloc.bump")
+    x86::set(asm, rdi, 1)
+    x86::shift_left(asm, rdi)
+    x86::load(asm, rax, r15, 0)
+    x86::move(asm, rdx, rax)
+    x86::add(asm, rdx, rdi)
+    x86::load(asm, r8, r15, 8)
+    x86::cmp(asm, rdx, r8)
+    x86::branch(asm, cc_a, "rt.alloc.grow")
+    x86::store(asm, r15, 0, rdx)
+    heap_unlock(asm)
+    x86::ret(asm)
+    x86::label(asm, "rt.alloc.grow")
+    x86::set(asm, rsi, 67108864)
+    x86::cmp(asm, rdi, rsi)
+    x86::branch(asm, cc_be, "rt.alloc.map")
+    x86::move(asm, rsi, rdi)
+    x86::label(asm, "rt.alloc.map")
+    x86::push(asm, rdi)
+    x86::push(asm, rsi)
+    mmap(asm, rsi, os.clone())
+    x86::pop(asm, rsi)
+    x86::pop(asm, rdi)
+    if os == "windows" {
+        x86::test(asm, rax, rax)
+        x86::branch(asm, cc_e, "rt.alloc.failed")
+    } else if os == "macos" {
+        x86::cmp_imm(asm, rax, -1)
+        x86::branch(asm, cc_e, "rt.alloc.failed")
+    } else {
+        x86::test(asm, rax, rax)
+        x86::branch(asm, cc_s, "rt.alloc.failed")
+    }
+    x86::move(asm, rdx, rax)
+    x86::add(asm, rdx, rdi)
+    x86::store(asm, r15, 0, rdx)
+    x86::move(asm, rdx, rax)
+    x86::add(asm, rdx, rsi)
+    x86::store(asm, r15, 8, rdx)
+    heap_unlock(asm)
+    x86::ret(asm)
+    x86::label(asm, "rt.alloc.failed")
+    heap_unlock(asm)
+    fault_with(asm, "rt.m.memory")
+
+    x86::label(asm, "rt.free")
+    if checked_storage == 1 {
+        x86::set(asm, rax, 0)
+        x86::store(asm, rdi, 0, rax)
+        x86::ret(asm)
+    }
+    heap_lock(asm, "free")
+    size_class(asm, rsi)
+    x86::lea(asm, r8, r15, 64)
+    x86::shift_left_imm(asm, rcx, 3)
+    x86::add(asm, r8, rcx)
+    x86::load(asm, rax, r8, 0)
+    x86::store(asm, rdi, 0, rax)
+    x86::store(asm, r8, 0, rdi)
+    heap_unlock(asm)
+    x86::ret(asm)
+}
+
+# rt.retain adds a reference to the value in rdi:rsi and preserves every
+# register. rt.release drops one and frees the object, releasing its
+# contents first, when none remain. Static objects have a negative count.
+# Heap tags run from str (5) to opt (12); err and opt use a null payload for
+# noerr and none.
+func refcount_routines(asm: &mut Asm, runtime: str) {
+    x86::label(asm, "rt.retain")
+    x86::cmp_imm(asm, rdi, 5)
+    x86::branch(asm, cc_l, "rt.retain.done")
+    x86::cmp_imm(asm, rdi, 12)
+    x86::branch(asm, cc_le, "rt.retain.check")
+    x86::cmp_imm(asm, rdi, tag_channel)
+    x86::branch(asm, cc_l, "rt.retain.done")
+    x86::cmp_imm(asm, rdi, tag_thread)
+    x86::branch(asm, cc_g, "rt.retain.done")
+    x86::label(asm, "rt.retain.check")
+    x86::test(asm, rsi, rsi)
+    x86::branch(asm, cc_e, "rt.retain.done")
+    x86::push(asm, rax)
+    x86::push(asm, rcx)
+    x86::load(asm, rax, rsi, 0)
+    x86::test(asm, rax, rax)
+    if checked_storage == 1 { x86::branch(asm, cc_e, "rt.storage-freed") }
+    x86::branch(asm, cc_s, "rt.retain.static")
+    x86::set(asm, rcx, 1)
+    x86::lock_xadd(asm, rsi, 0, rcx)
+    x86::label(asm, "rt.retain.static")
+    x86::pop(asm, rcx)
+    x86::pop(asm, rax)
+    x86::label(asm, "rt.retain.done")
+    x86::ret(asm)
+
+    x86::label(asm, "rt.release")
+    x86::cmp_imm(asm, rdi, 5)
+    x86::branch(asm, cc_l, "rt.release.done")
+    x86::cmp_imm(asm, rdi, 12)
+    x86::branch(asm, cc_le, "rt.release.check")
+    x86::cmp_imm(asm, rdi, tag_channel)
+    x86::branch(asm, cc_l, "rt.release.done")
+    x86::cmp_imm(asm, rdi, tag_thread)
+    x86::branch(asm, cc_g, "rt.release.done")
+    x86::label(asm, "rt.release.check")
+    x86::test(asm, rsi, rsi)
+    x86::branch(asm, cc_e, "rt.release.done")
+    x86::load(asm, rax, rsi, 0)
+    x86::test(asm, rax, rax)
+    if checked_storage == 1 { x86::branch(asm, cc_e, "rt.storage-freed") }
+    x86::branch(asm, cc_s, "rt.release.done")
+    x86::set(asm, rcx, -1)
+    x86::lock_xadd(asm, rsi, 0, rcx)
+    x86::cmp_imm(asm, rcx, 1)
+    x86::branch(asm, cc_ne, "rt.release.done")
+    x86::cmp_imm(asm, rdi, tag_channel)
+    x86::branch(asm, cc_ge, "rt.release.sync")
+    # Free the object. Locals: [rbp-8] object, [rbp-16] size,
+    # [rbp-24] cursor, [rbp-32] values left.
+    x86::push(asm, rbp)
+    x86::move(asm, rbp, rsp)
+    x86::sub_imm(asm, rsp, 32)
+    x86::store(asm, rbp, -8, rsi)
+    x86::load(asm, rcx, rsi, 8)
+    # Strings and errors: no contents, size 16 + length.
+    x86::cmp_imm(asm, rdi, 6)
+    x86::branch(asm, cc_g, "rt.release.records")
+    x86::lea(asm, rax, rcx, 16)
+    x86::store(asm, rbp, -16, rax)
+    x86::set(asm, rcx, 0)
+    x86::jump(asm, "rt.release.contents")
+    x86::label(asm, "rt.release.records")
+    # Tuples (7) and options (12): count values from +16.
+    x86::cmp_imm(asm, rdi, 8)
+    x86::branch(asm, cc_e, "rt.release.list")
+    x86::cmp_imm(asm, rdi, 9)
+    x86::branch(asm, cc_e, "rt.release.map")
+    x86::cmp_imm(asm, rdi, 10)
+    x86::branch(asm, cc_e, "rt.release.choice")
+    x86::cmp_imm(asm, rdi, 11)
+    x86::branch(asm, cc_e, "rt.release.choice")
+    x86::move(asm, rax, rcx)
+    x86::shift_left_imm(asm, rax, 4)
+    x86::add_imm(asm, rax, 16)
+    x86::store(asm, rbp, -16, rax)
+    x86::lea(asm, rax, rsi, 16)
+    x86::jump(asm, "rt.release.contents-at")
+    x86::label(asm, "rt.release.list")
+    # Lists: flags at +24 (1 = packed bytes, 0 = generic 16-byte values), capacity at +16.
+    x86::load(asm, rax, rsi, 24)
+    x86::cmp_imm(asm, rax, 1)
+    x86::branch(asm, cc_ne, "rt.release.list.generic")
+    x86::load(asm, rax, rsi, 16)
+    x86::add_imm(asm, rax, 32)
+    x86::store(asm, rbp, -16, rax)
+    x86::jump(asm, "rt.release.free")
+    x86::label(asm, "rt.release.list.generic")
+    x86::load(asm, rax, rsi, 16)
+    x86::shift_left_imm(asm, rax, 4)
+    x86::add_imm(asm, rax, 32)
+    x86::store(asm, rbp, -16, rax)
+    x86::lea(asm, rax, rsi, 32)
+    x86::jump(asm, "rt.release.contents-at")
+    x86::label(asm, "rt.release.map")
+    # Maps: count entries of two values from +32, capacity at +16, optional hash index at +24.
+    x86::load(asm, rax, rsi, 24)
+    x86::test(asm, rax, rax)
+    x86::branch(asm, cc_e, "rt.release.map.body")
+    x86::move(asm, rdi, rax)
+    x86::load(asm, rsi, rax, 8)
+    x86::call(asm, "rt.free")
+    x86::load(asm, rsi, rbp, -8)
+    x86::load(asm, rcx, rsi, 8)
+    x86::label(asm, "rt.release.map.body")
+    x86::load(asm, rax, rsi, 16)
+    x86::shift_left_imm(asm, rax, 4)
+    x86::add(asm, rax, rax)
+    x86::add_imm(asm, rax, 32)
+    x86::store(asm, rbp, -16, rax)
+    x86::add(asm, rcx, rcx)
+    x86::lea(asm, rax, rsi, 32)
+    x86::jump(asm, "rt.release.contents-at")
+    x86::label(asm, "rt.release.choice")
+    # Structs and choices: count values from +32.
+    x86::move(asm, rax, rcx)
+    x86::shift_left_imm(asm, rax, 4)
+    x86::add_imm(asm, rax, 32)
+    x86::store(asm, rbp, -16, rax)
+    x86::lea(asm, rax, rsi, 32)
+    x86::label(asm, "rt.release.contents-at")
+    x86::store(asm, rbp, -24, rax)
+    x86::label(asm, "rt.release.contents")
+    x86::store(asm, rbp, -32, rcx)
+    x86::label(asm, "rt.release.loop")
+    x86::load(asm, rcx, rbp, -32)
+    x86::test(asm, rcx, rcx)
+    x86::branch(asm, cc_e, "rt.release.free")
+    x86::sub_imm(asm, rcx, 1)
+    x86::store(asm, rbp, -32, rcx)
+    x86::load(asm, rax, rbp, -24)
+    x86::load(asm, rdi, rax, 0)
+    x86::load(asm, rsi, rax, 8)
+    x86::add_imm(asm, rax, 16)
+    x86::store(asm, rbp, -24, rax)
+    x86::call(asm, "rt.release")
+    x86::jump(asm, "rt.release.loop")
+    x86::label(asm, "rt.release.free")
+    x86::load(asm, rdi, rbp, -8)
+    x86::load(asm, rsi, rbp, -16)
+    x86::call(asm, "rt.free")
+    x86::move(asm, rsp, rbp)
+    x86::pop(asm, rbp)
+    x86::label(asm, "rt.release.done")
+    x86::ret(asm)
+    x86::label(asm, "rt.release.sync")
+    bridge(asm, runtime + "drop_sync", [rdi, rsi])
+    x86::label(asm, "rt.storage-freed")
+    fault_with(asm, "rt.m.storage-freed")
+}
+
+# Integer and byte arithmetic. Bytes wrap. Ints that overflow, and any big
+# operand, go to the runtime's big routines.
+func arithmetic_routines(asm: &mut Asm, runtime: str) {
+    operators := ["add", "sub", "mul"]
+    for name in operators {
+        routine := "rt." + name
+        x86::label(asm, routine.clone())
+        x86::cmp_imm(asm, rdi, tag_int)
+        x86::branch(asm, cc_ne, routine.clone() + ".other")
+        x86::cmp_imm(asm, rdx, tag_int)
+        x86::branch(asm, cc_ne, routine.clone() + ".other")
+        x86::move(asm, rax, rsi)
+        if name == "add" { x86::add(asm, rax, rcx) }
+        else if name == "sub" { x86::sub(asm, rax, rcx) }
+        else { x86::imul(asm, rax, rcx) }
+        x86::branch(asm, cc_o, routine.clone() + ".big")
+        x86::move(asm, rdx, rax)
+        x86::set(asm, rax, tag_int)
+        x86::ret(asm)
+        x86::label(asm, routine.clone() + ".other")
+        x86::cmp(asm, rdi, rdx)
+        x86::branch(asm, cc_ne, routine.clone() + ".unsupported")
+        x86::cmp_imm(asm, rdi, tag_float)
+        x86::branch(asm, cc_e, routine.clone() + ".float")
+        x86::cmp_imm(asm, rdi, tag_byte)
+        x86::branch(asm, cc_ne, if name == "add" { routine.clone() + ".str" } else { routine.clone() + ".unsupported" })
+        if name == "add" { x86::add(asm, rsi, rcx) }
+        else if name == "sub" { x86::sub(asm, rsi, rcx) }
+        else { x86::imul(asm, rsi, rcx) }
+        x86::and_imm(asm, rsi, 255)
+        x86::set(asm, rax, tag_byte)
+        x86::move(asm, rdx, rsi)
+        x86::ret(asm)
+        x86::label(asm, routine.clone() + ".float")
+        x86::movq_to_xmm(asm, 0, rsi)
+        x86::movq_to_xmm(asm, 1, rcx)
+        if name == "add" { x86::addsd(asm, 0, 1) }
+        else if name == "sub" { x86::subsd(asm, 0, 1) }
+        else { x86::mulsd(asm, 0, 1) }
+        x86::movq_from_xmm(asm, rdx, 0)
+        x86::set(asm, rax, tag_float)
+        x86::ret(asm)
+        if name == "add" {
+            x86::label(asm, routine.clone() + ".str")
+            x86::cmp_imm(asm, rdi, tag_str)
+            x86::branch(asm, cc_e, "rt.concat")
+            x86::cmp_imm(asm, rdi, tag_list)
+            x86::branch(asm, cc_ne, routine.clone() + ".unsupported")
+            bridge(asm, runtime.clone() + "concat_lists", [rdi, rsi, rdx, rcx])
+        }
+        x86::label(asm, routine.clone() + ".unsupported")
+        integer_operands(asm, routine.clone())
+        fault_with(asm, "rt.m.operands-" + name)
+        x86::label(asm, routine.clone() + ".big")
+        bridge(asm, runtime.clone() + "big_" + name, [rdi, rsi, rdx, rcx])
+    }
+
+    for name in ["div", "rem"] {
+        routine := "rt." + name
+        x86::label(asm, routine.clone())
+        x86::cmp(asm, rdi, rdx)
+        x86::branch(asm, cc_ne, routine.clone() + ".unsupported")
+        x86::cmp_imm(asm, rdi, tag_int)
+        x86::branch(asm, cc_ne, routine.clone() + ".byte")
+        x86::test(asm, rcx, rcx)
+        x86::branch(asm, cc_e, "rt.divide-by-zero")
+        x86::cmp_imm(asm, rcx, -1)
+        x86::branch(asm, cc_ne, routine.clone() + ".divide")
+        # The most negative int divided by -1 is 2^63, a big.
+        x86::set(asm, rax, -9223372036854775807 - 1)
+        x86::cmp(asm, rsi, rax)
+        x86::branch(asm, cc_e, routine.clone() + ".big")
+        x86::label(asm, routine.clone() + ".divide")
+        x86::move(asm, rax, rsi)
+        x86::cqo(asm)
+        x86::group3(asm, 7, rcx)
+        if name == "div" { x86::move(asm, rdx, rax) }
+        x86::set(asm, rax, tag_int)
+        x86::ret(asm)
+        x86::label(asm, routine.clone() + ".byte")
+        x86::cmp_imm(asm, rdi, tag_float)
+        x86::branch(asm, cc_e, routine.clone() + ".float")
+        x86::cmp_imm(asm, rdi, tag_byte)
+        x86::branch(asm, cc_ne, routine.clone() + ".unsupported")
+        x86::test(asm, rcx, rcx)
+        x86::branch(asm, cc_e, "rt.byte-divide-by-zero")
+        x86::move(asm, rax, rsi)
+        x86::set(asm, rdx, 0)
+        x86::group3(asm, 6, rcx)
+        if name == "div" { x86::move(asm, rdx, rax) }
+        x86::set(asm, rax, tag_byte)
+        x86::ret(asm)
+        x86::label(asm, routine.clone() + ".float")
+        if name == "div" {
+            x86::movq_to_xmm(asm, 0, rsi)
+            x86::movq_to_xmm(asm, 1, rcx)
+            x86::divsd(asm, 0, 1)
+            x86::movq_from_xmm(asm, rdx, 0)
+            x86::set(asm, rax, tag_float)
+            x86::ret(asm)
+        } else {
+            bridge(asm, runtime.clone() + "float_rem", [rdi, rsi, rdx, rcx])
+        }
+        x86::label(asm, routine.clone() + ".unsupported")
+        integer_operands(asm, routine.clone())
+        fault_with(asm, "rt.m.operands-" + name)
+        x86::label(asm, routine.clone() + ".big")
+        bridge(asm, runtime.clone() + "big_" + name, [rdi, rsi, rdx, rcx])
+    }
+
+    x86::label(asm, "rt.neg")
+    x86::cmp_imm(asm, rdi, tag_int)
+    x86::branch(asm, cc_ne, "rt.neg.byte")
+    x86::move(asm, rax, rsi)
+    x86::group3(asm, 3, rax)
+    x86::branch(asm, cc_o, "rt.neg.big")
+    x86::move(asm, rdx, rax)
+    x86::move(asm, rax, rdi)
+    x86::ret(asm)
+    x86::label(asm, "rt.neg.byte")
+    x86::cmp_imm(asm, rdi, tag_float)
+    x86::branch(asm, cc_e, "rt.neg.float")
+    x86::cmp_imm(asm, rdi, tag_byte)
+    x86::branch(asm, cc_ne, "rt.neg.unsupported")
+    x86::group3(asm, 3, rsi)
+    x86::and_imm(asm, rsi, 255)
+    x86::move(asm, rax, rdi)
+    x86::move(asm, rdx, rsi)
+    x86::ret(asm)
+    x86::label(asm, "rt.neg.float")
+    x86::set(asm, rcx, -9223372036854775807 - 1)
+    x86::xor(asm, rsi, rcx)
+    x86::move(asm, rax, rdi)
+    x86::move(asm, rdx, rsi)
+    x86::ret(asm)
+    x86::label(asm, "rt.neg.unsupported")
+    x86::cmp_imm(asm, rdi, tag_big)
+    x86::branch(asm, cc_e, "rt.neg.big")
+    fault_with(asm, "rt.m.unary")
+    x86::label(asm, "rt.neg.big")
+    bridge(asm, runtime + "big_neg", [rdi, rsi])
+
+    x86::label(asm, "rt.divide-by-zero")
+    fault_with(asm, "rt.m.divide")
+    x86::label(asm, "rt.byte-divide-by-zero")
+    fault_with(asm, "rt.m.byte-divide")
+}
+
+# Jump to `routine`.big when both operands are ints and at least one is a
+# big; otherwise fall through.
+func integer_operands(asm: &mut Asm, routine: str) {
+    x86::cmp_imm(asm, rdi, tag_int)
+    x86::branch(asm, cc_e, routine.clone() + ".left")
+    x86::cmp_imm(asm, rdi, tag_big)
+    x86::branch(asm, cc_ne, routine.clone() + ".fault")
+    x86::label(asm, routine.clone() + ".left")
+    x86::cmp_imm(asm, rdx, tag_int)
+    x86::branch(asm, cc_e, routine.clone() + ".big")
+    x86::cmp_imm(asm, rdx, tag_big)
+    x86::branch(asm, cc_e, routine.clone() + ".big")
+    x86::label(asm, routine + ".fault")
+}
+
+# Comparisons return a bool. Ordering is defined for ints and bytes here;
+# equality also covers bools, the unit value, strings and errors.
+func comparison_routines(asm: &mut Asm, runtime: str) {
+    for name in ["lt", "le", "gt", "ge"] {
+        routine := "rt." + name
+        condition := cc_ge
+        if name == "lt" { condition = cc_l }
+        if name == "le" { condition = cc_le }
+        if name == "gt" { condition = cc_g }
+        x86::label(asm, routine.clone())
+        x86::cmp(asm, rdi, rdx)
+        x86::branch(asm, cc_ne, routine.clone() + ".unsupported")
+        x86::cmp_imm(asm, rdi, tag_int)
+        x86::branch(asm, cc_e, routine.clone() + ".compare")
+        x86::cmp_imm(asm, rdi, tag_float)
+        x86::branch(asm, cc_e, routine.clone() + ".float")
+        x86::cmp_imm(asm, rdi, tag_byte)
+        x86::branch(asm, cc_ne, routine.clone() + ".unsupported")
+        x86::label(asm, routine.clone() + ".compare")
+        x86::cmp(asm, rsi, rcx)
+        x86::set_flag(asm, condition)
+        x86::move(asm, rdx, rax)
+        x86::set(asm, rax, tag_bool)
+        x86::ret(asm)
+        x86::label(asm, routine.clone() + ".float")
+        x86::movq_to_xmm(asm, 0, rsi)
+        x86::movq_to_xmm(asm, 1, rcx)
+        if name == "lt" || name == "le" { x86::ucomisd(asm, 1, 0) } else { x86::ucomisd(asm, 0, 1) }
+        x86::set_flag(asm, if name == "lt" || name == "gt" { cc_a } else { cc_ae })
+        x86::move(asm, rdx, rax)
+        x86::set(asm, rax, tag_bool)
+        x86::ret(asm)
+        x86::label(asm, routine.clone() + ".unsupported")
+        x86::cmp_imm(asm, rdi, tag_str)
+        x86::branch(asm, cc_ne, routine.clone() + ".ints")
+        x86::cmp_imm(asm, rdx, tag_str)
+        x86::branch(asm, cc_ne, routine.clone() + ".ints")
+        bridge(asm, runtime.clone() + "str_" + name, [rdi, rsi, rdx, rcx])
+        x86::label(asm, routine.clone() + ".ints")
+        integer_operands(asm, routine.clone())
+        fault_with(asm, "rt.m.operands-" + name)
+        x86::label(asm, routine.clone() + ".big")
+        bridge(asm, runtime.clone() + "big_" + name, [rdi, rsi, rdx, rcx])
+    }
+
+    x86::label(asm, "rt.ne")
+    x86::call(asm, "rt.eq")
+    x86::set(asm, rcx, 1)
+    x86::xor(asm, rdx, rcx)
+    x86::ret(asm)
+
+    x86::label(asm, "rt.eq")
+    x86::cmp(asm, rdi, rdx)
+    x86::branch(asm, cc_ne, "rt.eq.false")
+    x86::cmp_imm(asm, rdi, tag_float)
+    x86::branch(asm, cc_e, "rt.eq.float")
+    x86::cmp_imm(asm, rdi, tag_str)
+    x86::branch(asm, cc_e, "rt.eq.str")
+    x86::cmp_imm(asm, rdi, tag_err)
+    x86::branch(asm, cc_e, "rt.eq.err")
+    x86::cmp_imm(asm, rdi, tag_str)
+    x86::branch(asm, cc_a, "rt.eq.unsupported")
+    x86::cmp(asm, rsi, rcx)
+    x86::set_flag(asm, cc_e)
+    x86::move(asm, rdx, rax)
+    x86::set(asm, rax, tag_bool)
+    x86::ret(asm)
+    x86::label(asm, "rt.eq.float")
+    x86::movq_to_xmm(asm, 0, rsi)
+    x86::movq_to_xmm(asm, 1, rcx)
+    x86::ucomisd(asm, 0, 1)
+    x86::branch(asm, cc_p, "rt.eq.false")
+    x86::branch(asm, cc_ne, "rt.eq.false")
+    x86::jump(asm, "rt.eq.true")
+    x86::label(asm, "rt.eq.err")
+    # noerr has a null payload. Two errors compare by message.
+    x86::cmp(asm, rsi, rcx)
+    x86::branch(asm, cc_e, "rt.eq.true")
+    x86::test(asm, rsi, rsi)
+    x86::branch(asm, cc_e, "rt.eq.false")
+    x86::test(asm, rcx, rcx)
+    x86::branch(asm, cc_e, "rt.eq.false")
+    x86::label(asm, "rt.eq.str")
+    x86::load(asm, r8, rsi, 8)
+    x86::load(asm, r9, rcx, 8)
+    x86::cmp(asm, r8, r9)
+    x86::branch(asm, cc_ne, "rt.eq.false")
+    x86::lea(asm, rdi, rcx, 16)
+    x86::add_imm(asm, rsi, 16)
+    x86::move(asm, rcx, r8)
+    # The equal lengths set ZF, so an empty comparison reports equal.
+    x86::cmp(asm, r8, r9)
+    x86::append(asm, [0xf3, 0xa6])
+    x86::set_flag(asm, cc_e)
+    x86::move(asm, rdx, rax)
+    x86::set(asm, rax, tag_bool)
+    x86::ret(asm)
+    x86::label(asm, "rt.eq.true")
+    x86::set(asm, rax, tag_bool)
+    x86::set(asm, rdx, 1)
+    x86::ret(asm)
+    x86::label(asm, "rt.eq.false")
+    x86::set(asm, rax, tag_bool)
+    x86::set(asm, rdx, 0)
+    x86::ret(asm)
+    x86::label(asm, "rt.eq.unsupported")
+    bridge(asm, runtime + "equal", [rdi, rsi, rdx, rcx])
+}
+
+# rt.concat joins the string objects in rsi and rcx into a new object.
+func string_routines(asm: &mut Asm, runtime: str) {
+    x86::label(asm, "rt.concat")
+    x86::push(asm, rsi)
+    x86::push(asm, rcx)
+    x86::load(asm, r8, rsi, 8)
+    x86::load(asm, r9, rcx, 8)
+    x86::add(asm, r8, r9)
+    x86::push(asm, r8)
+    x86::lea(asm, rdi, r8, 16)
+    x86::call(asm, "rt.alloc")
+    x86::pop(asm, r8)
+    x86::pop(asm, r9)
+    x86::pop(asm, rsi)
+    x86::set(asm, rdx, 1)
+    x86::store(asm, rax, 0, rdx)
+    x86::store(asm, rax, 8, r8)
+    x86::move(asm, r10, rax)
+    x86::lea(asm, rdi, rax, 16)
+    x86::load(asm, rcx, rsi, 8)
+    x86::add_imm(asm, rsi, 16)
+    x86::copy_bytes(asm)
+    x86::load(asm, rcx, r9, 8)
+    x86::lea(asm, rsi, r9, 16)
+    x86::copy_bytes(asm)
+    x86::set(asm, rax, tag_str)
+    x86::move(asm, rdx, r10)
+    x86::ret(asm)
+
+    # rt.to_str renders ints, bools and strings.
+    x86::label(asm, "rt.to_str")
+    x86::cmp_imm(asm, rdi, tag_str)
+    x86::branch(asm, cc_ne, "rt.to_str.bool")
+    x86::call(asm, "rt.retain")
+    x86::move(asm, rax, rdi)
+    x86::move(asm, rdx, rsi)
+    x86::ret(asm)
+    x86::label(asm, "rt.to_str.bool")
+    x86::cmp_imm(asm, rdi, tag_bool)
+    x86::branch(asm, cc_ne, "rt.to_str.int")
+    x86::set(asm, rax, tag_str)
+    x86::lea_label(asm, rdx, "rt.s.true")
+    x86::test(asm, rsi, rsi)
+    x86::branch(asm, cc_ne, "rt.to_str.return")
+    x86::lea_label(asm, rdx, "rt.s.false")
+    x86::label(asm, "rt.to_str.return")
+    x86::ret(asm)
+    x86::label(asm, "rt.to_str.int")
+    x86::cmp_imm(asm, rdi, tag_int)
+    x86::branch(asm, cc_ne, "rt.to_str.unsupported")
+    # Write the digits backward into a 32-byte stack buffer. Unsigned
+    # division handles the most negative value after negation.
+    x86::sub_imm(asm, rsp, 32)
+    x86::lea(asm, r8, rsp, 32)
+    x86::move(asm, r9, rsi)
+    x86::set(asm, r10, 0)
+    x86::test(asm, r9, r9)
+    x86::branch(asm, cc_ge, "rt.to_str.digits")
+    x86::group3(asm, 3, r9)
+    x86::set(asm, r10, 1)
+    x86::label(asm, "rt.to_str.digits")
+    x86::move(asm, rax, r9)
+    x86::set(asm, rdx, 0)
+    x86::set(asm, rcx, 10)
+    x86::group3(asm, 6, rcx)
+    x86::add_imm(asm, rdx, 48)
+    x86::sub_imm(asm, r8, 1)
+    x86::store_byte(asm, r8, 0, rdx)
+    x86::move(asm, r9, rax)
+    x86::test(asm, rax, rax)
+    x86::branch(asm, cc_ne, "rt.to_str.digits")
+    x86::test(asm, r10, r10)
+    x86::branch(asm, cc_e, "rt.to_str.copy")
+    x86::sub_imm(asm, r8, 1)
+    x86::set(asm, rdx, 45)
+    x86::store_byte(asm, r8, 0, rdx)
+    x86::label(asm, "rt.to_str.copy")
+    x86::lea(asm, r9, rsp, 32)
+    x86::sub(asm, r9, r8)
+    x86::push(asm, r8)
+    x86::push(asm, r9)
+    x86::lea(asm, rdi, r9, 16)
+    x86::call(asm, "rt.alloc")
+    x86::pop(asm, r9)
+    x86::pop(asm, r8)
+    x86::set(asm, rdx, 1)
+    x86::store(asm, rax, 0, rdx)
+    x86::store(asm, rax, 8, r9)
+    x86::move(asm, r10, rax)
+    x86::lea(asm, rdi, rax, 16)
+    x86::move(asm, rsi, r8)
+    x86::move(asm, rcx, r9)
+    x86::copy_bytes(asm)
+    x86::add_imm(asm, rsp, 32)
+    x86::set(asm, rax, tag_str)
+    x86::move(asm, rdx, r10)
+    x86::ret(asm)
+    x86::label(asm, "rt.to_str.unsupported")
+    bridge(asm, runtime + "render", [rdi, rsi])
+
+    x86::label(asm, "rt.field-missing")
+    fault_with(asm, "rt.m.field-value")
+    x86::label(asm, "rt.not-callable")
+    fault_with(asm, "rt.m.callable")
+    x86::label(asm, "rt.index-oob")
+    x86::test(asm, r8, r8)
+    x86::branch(asm, cc_s, "rt.index-neg")
+    fault_with(asm, "rt.m.index-oob")
+    x86::label(asm, "rt.index-neg")
+    fault_with(asm, "rt.m.index-neg")
+
+    # rt.list_grow(rdi = list_ptr) -> rax = grown_list_ptr
+    x86::label(asm, "rt.list_grow")
+    x86::push(asm, rbp)
+    x86::move(asm, rbp, rsp)
+    x86::sub_imm(asm, rsp, 48)
+    x86::store(asm, rbp, -8, rdi)
+    x86::load(asm, rax, rdi, 8)
+    x86::store(asm, rbp, -24, rax)
+    x86::load(asm, rcx, rdi, 16)
+    x86::store(asm, rbp, -16, rcx)
+    x86::add(asm, rcx, rcx)
+    x86::cmp_imm(asm, rcx, 4)
+    x86::branch(asm, cc_ge, "rt.list_grow.sized")
+    x86::set(asm, rcx, 4)
+    x86::label(asm, "rt.list_grow.sized")
+    x86::store(asm, rbp, -32, rcx)
+    x86::shift_left_imm(asm, rcx, 4)
+    x86::add_imm(asm, rcx, 32)
+    x86::move(asm, rdi, rcx)
+    x86::call(asm, "rt.alloc")
+    x86::store(asm, rbp, -40, rax)
+    x86::move(asm, rdi, rax)
+    x86::load(asm, rsi, rbp, -8)
+    x86::load(asm, rcx, rbp, -24)
+    x86::shift_left_imm(asm, rcx, 4)
+    x86::add_imm(asm, rcx, 32)
+    x86::copy_bytes(asm)
+    x86::load(asm, rax, rbp, -40)
+    x86::load(asm, rcx, rbp, -32)
+    x86::store(asm, rax, 16, rcx)
+    x86::load(asm, rdi, rbp, -8)
+    x86::load(asm, rsi, rbp, -16)
+    x86::shift_left_imm(asm, rsi, 4)
+    x86::add_imm(asm, rsi, 32)
+    x86::call(asm, "rt.free")
+    x86::load(asm, rax, rbp, -40)
+    x86::move(asm, rsp, rbp)
+    x86::pop(asm, rbp)
+    x86::ret(asm)
+
+    # rt.bytes_grow(rdi = packed_list_ptr) -> rax = grown_list_ptr
+    x86::label(asm, "rt.bytes_grow")
+    x86::push(asm, rbp)
+    x86::move(asm, rbp, rsp)
+    x86::sub_imm(asm, rsp, 48)
+    x86::store(asm, rbp, -8, rdi)
+    x86::load(asm, rax, rdi, 8)
+    x86::store(asm, rbp, -24, rax)
+    x86::load(asm, rcx, rdi, 16)
+    x86::store(asm, rbp, -16, rcx)
+    x86::add(asm, rcx, rcx)
+    x86::cmp_imm(asm, rcx, 16)
+    x86::branch(asm, cc_ge, "rt.bytes_grow.sized")
+    x86::set(asm, rcx, 16)
+    x86::label(asm, "rt.bytes_grow.sized")
+    x86::store(asm, rbp, -32, rcx)
+    x86::add_imm(asm, rcx, 32)
+    x86::move(asm, rdi, rcx)
+    x86::call(asm, "rt.alloc")
+    x86::store(asm, rbp, -40, rax)
+    x86::move(asm, rdi, rax)
+    x86::load(asm, rsi, rbp, -8)
+    x86::load(asm, rcx, rbp, -24)
+    x86::add_imm(asm, rcx, 32)
+    x86::copy_bytes(asm)
+    x86::load(asm, rax, rbp, -40)
+    x86::load(asm, rcx, rbp, -32)
+    x86::store(asm, rax, 16, rcx)
+    x86::load(asm, rdi, rbp, -8)
+    x86::load(asm, rsi, rbp, -16)
+    x86::add_imm(asm, rsi, 32)
+    x86::call(asm, "rt.free")
+    x86::load(asm, rax, rbp, -40)
+    x86::move(asm, rsp, rbp)
+    x86::pop(asm, rbp)
+    x86::ret(asm)
+}
+
+func runtime_messages() list<(str, str)> {
+    return [
+        ("rt.m.divide", "integer division by zero"),
+        ("rt.m.storage-freed", "storage check: a value refers to a freed object"),
+        ("rt.m.byte-divide", "byte division by zero"),
+        ("rt.m.operands-add", "unsupported operands for +"),
+        ("rt.m.operands-sub", "unsupported operands for -"),
+        ("rt.m.operands-mul", "unsupported operands for *"),
+        ("rt.m.operands-div", "unsupported operands for /"),
+        ("rt.m.operands-rem", "unsupported operands for %"),
+        ("rt.m.operands-lt", "unsupported operands for <"),
+        ("rt.m.operands-le", "unsupported operands for <="),
+        ("rt.m.operands-gt", "unsupported operands for >"),
+        ("rt.m.operands-ge", "unsupported operands for >="),
+        ("rt.m.unary", "unsupported unary operator -"),
+        ("rt.m.equality", "equality is not supported for this value yet"),
+        ("rt.m.to_str", "to_str is not supported for this value yet"),
+        ("rt.m.memory", "out of memory"),
+        ("rt.m.write", "could not write output"),
+        ("rt.m.field-value", "cannot read field value"),
+        ("rt.m.callable", "value is not callable"),
+        ("rt.m.index-oob", "index or key is out of range"),
+        ("rt.m.index-neg", "index is negative or out of range"),
+        ("rt.s.true", "true"),
+        ("rt.s.false", "false"),
+    ]
+}
+
+# All blocks of the program. The startup code comes first because the
+# executable's entry point is the first byte of the image.
+# `runtime` is the label prefix of the runtime module's functions.
+func program(functions: list<Function>, strings: list<str>, entry: str, runtime: str) list<Block> {
+    return program_for_os(functions, strings, entry, runtime, "linux")
+}
+
+func module_blocks_for_os(functions: list<Function>, runtime: str, os: str) list<Block> {
+    asm := x86::start("")
+    for function in functions { function_blocks(function, &mut asm, runtime.clone(), os.clone()) }
+    blocks := x86::finish(&mut asm)
+    return blocks.slice(1, blocks.len())
+}
+
+func startup_blocks_for_os(entry: str, runtime: str, os: str) list<Block> {
+    asm := x86::start("rt.start")
+    startup(&mut asm, entry, os.clone())
+    if os == "windows" { chkstk_routine(&mut asm) }
+    if os == "windows" || os == "macos" { thread_trampoline(&mut asm, runtime, os) }
+    return x86::finish(&mut asm)
+}
+
+func hash_buf256_routine(asm: &mut Asm) {
+    x86::label(asm, "rt.hash_buf256")
+    x86::load(asm, r8, rdx, 0)
+    x86::load(asm, r9, rdx, 8)
+    x86::load(asm, r10, rdx, 16)
+    x86::load(asm, r11, rdx, 24)
+    x86::set(asm, rax, 1099511628211)
+    x86::label(asm, "rt.hash_buf256.loop16")
+    x86::cmp_imm(asm, rsi, 16)
+    x86::branch(asm, cc_l, "rt.hash_buf256.tail")
+    x86::load(asm, rcx, rdi, 0)
+    x86::xor(asm, r8, rcx)
+    x86::imul(asm, r8, rax)
+    x86::add(asm, r10, rcx)
+    x86::xor(asm, r10, r8)
+    x86::imul(asm, r10, rax)
+    x86::load(asm, rcx, rdi, 8)
+    x86::xor(asm, r9, rcx)
+    x86::imul(asm, r9, rax)
+    x86::add(asm, r11, rcx)
+    x86::xor(asm, r11, r9)
+    x86::imul(asm, r11, rax)
+    x86::add_imm(asm, rdi, 16)
+    x86::sub_imm(asm, rsi, 16)
+    x86::jump(asm, "rt.hash_buf256.loop16")
+    x86::label(asm, "rt.hash_buf256.tail")
+    x86::cmp_imm(asm, rsi, 0)
+    x86::branch(asm, cc_le, "rt.hash_buf256.done")
+    x86::load_byte(asm, rcx, rdi, 0)
+    x86::xor(asm, r8, rcx)
+    x86::imul(asm, r8, rax)
+    x86::xor(asm, r9, r8)
+    x86::imul(asm, r9, rax)
+    x86::add_imm(asm, rdi, 1)
+    x86::sub_imm(asm, rsi, 1)
+    x86::jump(asm, "rt.hash_buf256.tail")
+    x86::label(asm, "rt.hash_buf256.done")
+    x86::store(asm, rdx, 0, r8)
+    x86::store(asm, rdx, 8, r9)
+    x86::store(asm, rdx, 16, r10)
+    x86::store(asm, rdx, 24, r11)
+    x86::ret(asm)
+}
+
+func runtime_tail_blocks_for_os(runtime: str, os: str) list<Block> {
+    asm := x86::start("")
+    hash_buf256_routine(&mut asm)
+    write_routine(&mut asm, os.clone())
+    print_routines(&mut asm, os.clone())
+    alloc_routine(&mut asm, os)
+    refcount_routines(&mut asm, runtime.clone())
+    arithmetic_routines(&mut asm, runtime.clone())
+    comparison_routines(&mut asm, runtime.clone())
+    string_routines(&mut asm, runtime)
+    blocks := x86::finish(&mut asm)
+    out := blocks.slice(1, blocks.len())
+    out.push(("rt.newline", [0x0a], []))
+    for message in runtime_messages() { out.push(string_block(message.0, message.1)) }
+    return out
+}
+
+func program_for_os(functions: list<Function>, strings: list<str>, entry: str, runtime: str, os: str) list<Block> {
+    blocks := startup_blocks_for_os(entry, runtime.clone(), os.clone())
+    for b in module_blocks_for_os(functions, runtime.clone(), os.clone()) { blocks.push(b) }
+    for b in runtime_tail_blocks_for_os(runtime, os) { blocks.push(b) }
+    for text, index in strings { blocks.push(string_block("s" + index.to_str(), text)) }
+    return blocks
+}

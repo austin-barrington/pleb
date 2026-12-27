@@ -1,0 +1,296 @@
+# Buffered byte reader and writer over OS file descriptors or in-memory byte slices.
+
+import std/bytes
+import std/os
+
+# Buffered reader over an OS file descriptor (fd >= 0) or in-memory byte buffer (fd < 0).
+struct Reader {
+    fd:  int,
+    buf: list<byte>,
+    pos: int,
+    cap: int,
+    eof: bool,
+}
+
+# Buffered writer over an OS file descriptor (fd >= 0) or in-memory byte sink (fd < 0).
+struct Writer {
+    fd:  int,
+    buf: list<byte>,
+    cap: int,
+}
+
+# Pure helper: clamps buffer capacity into [64, 1048576].
+func clamp_cap(cap: int) int {
+    if cap < 64 { return 64 }
+    if cap > 1048576 { return 1048576 }
+    return cap
+}
+
+# Pure helper: bytes currently buffered unread between pos and len.
+func unread_count(pos: int, length: int) int {
+    if pos < 0 || pos >= length { return 0 }
+    return length - pos
+}
+
+# Pure helper: remaining space available in a writer buffer before flush.
+func free_space(buffered: int, cap: int) int {
+    if buffered >= cap { return 0 }
+    if buffered < 0 { return cap }
+    return cap - buffered
+}
+
+# Creates a buffered reader for an open OS file with buffer size cap (clamped to 64..1 MiB).
+func new_reader(file: &os::File, cap: int) Reader {
+    return Reader{fd: file.fd.clone(), buf: [], pos: 0, cap: clamp_cap(cap), eof: false}
+}
+
+# Creates an in-memory buffered reader over an existing byte list.
+func new_reader_bytes(data: list<byte>) Reader {
+    return Reader{fd: -1, buf: data, pos: 0, cap: 4096, eof: true}
+}
+
+# Returns the number of unread bytes currently buffered in r.
+func reader_buffered(r: &Reader) int {
+    return unread_count(r.pos.clone(), r.buf.len())
+}
+
+func refill(r: &mut Reader) err {
+    if r.pos > 0 {
+        rem := bytes::slice(&r.buf, r.pos.clone(), r.buf.len())
+        r.buf = rem
+        r.pos = 0
+    }
+    if r.eof || r.fd < 0 { return noerr }
+    f := os::File{fd: r.fd.clone(), path: "", closed: false}
+    chunk, problem := os::read(&f, r.cap.clone())
+    if problem != noerr { return problem }
+    if chunk.len() == 0 {
+        r.eof = true
+        return noerr
+    }
+    for b in chunk { r.buf.push(b) }
+    return noerr
+}
+
+# Reads a single byte, returning (opt.none, noerr) at EOF.
+func read_byte(r: &mut Reader) (opt<byte>, err) {
+    if r.pos >= r.buf.len() {
+        problem := refill(r)
+        if problem != noerr { return opt.none, problem }
+        if r.pos >= r.buf.len() { return opt.none, noerr }
+    }
+    b := r.buf[r.pos.clone()].clone()
+    r.pos = r.pos + 1
+    return opt.some(b), noerr
+}
+
+# Reads bytes up to and including delim (or EOF if delim is not found).
+func read_until(r: &mut Reader, delim: byte) (list<byte>, bool, err) {
+    out: list<byte>
+    for {
+        for r.pos < r.buf.len() {
+            b := r.buf[r.pos.clone()].clone()
+            r.pos = r.pos + 1
+            out.push(b.clone())
+            if b == delim { return out, true, noerr }
+        }
+        if r.eof || r.fd < 0 {
+            has_any := out.len() > 0
+            return out, has_any, noerr
+        }
+        problem := refill(r)
+        if problem != noerr { return [], false, problem }
+        if r.pos >= r.buf.len() {
+            has_any := out.len() > 0
+            return out, has_any, noerr
+        }
+    }
+}
+
+# Reads one UTF-8 line stripped of trailing '\n' and optional '\r'. Returns (line, has_line, err).
+func read_line(r: &mut Reader) (str, bool, err) {
+    raw, ok, problem := read_until(r, 0x0a)
+    if problem != noerr { return "", false, problem }
+    if !ok { return "", false, noerr }
+    end := raw.len()
+    if end > 0 && raw[end.clone() - 1] == 0x0a { end = end - 1 }
+    if end > 0 && raw[end.clone() - 1] == 0x0d { end = end - 1 }
+    line, serr := bytes::to_str(bytes::slice(&raw, 0, end))
+    if serr != noerr { return "", false, serr }
+    return line, true, noerr
+}
+
+# Reads exactly n bytes, returning an error if EOF is reached early.
+func read_exact(r: &mut Reader, n: int) (list<byte>, err) {
+    if n < 0 { return [], error("bufio: negative read length") }
+    out: list<byte>
+    for out.len() < n {
+        if r.pos >= r.buf.len() {
+            problem := refill(r)
+            if problem != noerr { return [], problem }
+            if r.pos >= r.buf.len() { return [], error("bufio: unexpected EOF") }
+        }
+        avail := r.buf.len() - r.pos.clone()
+        need  := n.clone() - out.len()
+        take  := if avail < need { avail } else { need }
+        for i := 0; i < take; i = i + 1 {
+            out.push(r.buf[r.pos.clone() + i.clone()].clone())
+        }
+        r.pos = r.pos + take
+    }
+    return out, noerr
+}
+
+# Creates a buffered writer for an open OS file with buffer size cap.
+func new_writer(file: &os::File, cap: int) Writer {
+    return Writer{fd: file.fd.clone(), buf: [], cap: clamp_cap(cap)}
+}
+
+# Creates an in-memory buffered writer (flush is a no-op; read accumulated bytes via w.buf).
+func new_writer_memory(cap: int) Writer {
+    return Writer{fd: -1, buf: [], cap: clamp_cap(cap)}
+}
+
+# Returns bytes buffered waiting to be flushed.
+func writer_buffered(w: &Writer) int {
+    return w.buf.len()
+}
+
+# Returns remaining buffer capacity before the next automatic flush.
+func writer_available(w: &Writer) int {
+    return free_space(w.buf.len(), w.cap.clone())
+}
+
+# Flushes buffered writer bytes to the underlying file descriptor.
+func flush(w: &mut Writer) err {
+    if w.buf.len() == 0 || w.fd < 0 { return noerr }
+    f       := os::File{fd: w.fd.clone(), path: "", closed: false}
+    problem := os::write_all(&f, w.buf.clone())
+    if problem != noerr { return problem }
+    w.buf = []
+    return noerr
+}
+
+# Writes bytes into the buffered writer, flushing automatically when full.
+func write(w: &mut Writer, data: &list<byte>) err {
+    for i := 0; i < data.len(); i = i + 1 {
+        w.buf.push(data[i.clone()].clone())
+        if w.fd >= 0 && w.buf.len() >= w.cap {
+            problem := flush(w)
+            if problem != noerr { return problem }
+        }
+    }
+    return noerr
+}
+
+# Writes a single byte into the buffered writer.
+func write_byte(w: &mut Writer, b: byte) err {
+    w.buf.push(b)
+    if w.fd >= 0 && w.buf.len() >= w.cap { return flush(w) }
+    return noerr
+}
+
+# Writes a UTF-8 string into the buffered writer.
+func write_str(w: &mut Writer, text: str) err {
+    bs := text.bytes()
+    return write(w, &bs)
+}
+
+law clamp_cap_bounds {
+    for c: int: clamp_cap(c) >= 64 && clamp_cap(c) <= 1048576
+}
+proof {
+    case c < 64 {
+        done
+    }
+    case c >= 64 {
+        case c > 1048576 {
+            done
+        }
+        case c <= 1048576 {
+            done
+        }
+    }
+}
+
+law clamp_cap_idempotent {
+    for c: int: clamp_cap(clamp_cap(c)) == clamp_cap(c)
+}
+proof {
+    case c < 64 {
+        done
+    }
+    case c >= 64 {
+        case c > 1048576 {
+            done
+        }
+        case c <= 1048576 {
+            done
+        }
+    }
+}
+
+law unread_count_exact {
+    for pos: int, length: int: if pos >= 0 {
+        if pos < length { unread_count(pos, length) == length - pos } else {
+            unread_count(pos,
+                    length) == 0
+        }
+    } else { unread_count(pos, length) == 0 }
+}
+proof {
+    case pos < 0 {
+        done
+    }
+    case pos >= 0 {
+        case pos >= length {
+            done
+        }
+        case pos < length {
+            done
+        }
+    }
+}
+
+law unread_count_empty_at_end {
+    for length: int: unread_count(length, length) == 0
+}
+proof {
+    case length < 0 {
+        done
+    }
+    case length >= 0 {
+        done
+    }
+}
+
+law free_space_exact {
+    for used: int, cap: int: if used >= 0 {
+        if used < cap { free_space(used, cap) == cap - used } else { free_space(used, cap) == 0 }
+    } else { true }
+}
+proof {
+    case used < 0 {
+        done
+    }
+    case used >= 0 {
+        case used >= cap {
+            done
+        }
+        case used < cap {
+            done
+        }
+    }
+}
+
+law free_space_zero_when_full {
+    for used: int, cap: int: if used >= cap { free_space(used, cap) == 0 } else { true }
+}
+proof {
+    case used >= cap {
+        done
+    }
+    case used < cap {
+        done
+    }
+}

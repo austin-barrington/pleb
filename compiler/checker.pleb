@@ -1,0 +1,4154 @@
+# The type checker: a port of the seed's src/check.rs.
+#
+# Types are strings in the seed's display form: int, (int, str), list<T>,
+# map<K, V>, &mut T, func(int) str, and void for the empty tuple. Two types
+# are equal exactly when their strings are equal.
+#
+# The seed checks by recursion over the syntax tree. Pleb forbids recursion,
+# so this checker runs an explicit task stack. An expression task leaves its
+# type on the value stack, and continuation tasks combine those types in the
+# order the seed computes them, so the first problem found is the seed's.
+#
+# Spans. The parser records a "located" node for every full expression (the
+# seed's Expr::Located). A problem takes the span of the innermost located
+# expression being checked, or else the span of its declaration's first
+# token, as the seed's does.
+
+import std/str
+
+import control
+import defaults
+import ownership
+import parser
+import proofs
+import standard_source
+
+const primitives   = ["int", "float", "bool", "byte", "str", "err"]
+const fast_bundled = ["std", "std/io", "std/process", "std/list", "std/map", "std/hash", "std/json"]
+
+# ---------------------------------------------------------------------------
+# Small sets of local ids
+
+const function_buckets = 64
+
+# The host modules that only the bundled standard library may import.
+const host_modules = ["host/io", "host/process", "host/time", "host/hash", "host/json", "host/text",
+        "host/bits", "host/os", "host/net", "host/rand", "host/math"]
+
+type Node = (str, str, int, int, list<int>)
+type Unit = (str, str, int, int)
+type Graph = (list<Unit>, list<(str, str)>, map<str, int>)
+# A call edge: caller, target kind, direct target, signature or external
+# name, and the call's span. See control::cycle.
+type Edge = (int, str, int, str, int, int)
+# A module's call graph: function names, signature types and edges.
+type CallGraph = (list<str>, list<str>, list<Edge>)
+# Action, node, type, two integers, text.
+type Task = (str, int, str, int, int, str)
+# Name, type, id.
+type Local = (str, str, int)
+# Nonzero facts when a condition holds and when it fails.
+type Branches = (list<int>, list<int>)
+# A variant name and its resolved payload types.
+type Variant = (str, list<str>)
+# A saved function context: locals, scope marks, present, nonzero, law goal, result.
+type Context = (list<Local>, list<int>, list<int>, list<int>, bool, str)
+# Variants, seen variants, output type, incoming and outgoing nonzero facts.
+type CaseState = (list<Variant>, list<str>, str, list<int>, list<int>)
+# Value type, input type, expansion lines.
+type JoinState = (str, str, list<str>)
+# Code, start, end, message, suggestion.
+type Problem = (str, int, int, str, str)
+
+# Exported type declarations of a checked module, canonicalized under its
+# project key ("project:N::Name") for structs, choices and transitive layouts.
+struct TypeExports {
+    structs: map<str, list<(str, str)>>,
+    choices: map<str, list<Variant>>,
+    aliases: map<str, str>,
+    locals:  list<str>,
+}
+
+struct Checker {
+    nodes: list<Node>,
+    # Indexed by node id: the located span of an expression, if any.
+    # A list, not a map, so a lookup does not copy the table.
+    spans:    list<(int, int, bool)>,
+    declared: map<str, int>,
+    fields:   map<str, list<(str, str)>>,
+    choices:  map<str, list<Variant>>,
+    # Function signatures by name, in buckets chosen by name length, so a
+    # lookup copies one bucket rather than the whole table. Names keeps
+    # their insertion order for suggestions.
+    functions:      list<list<(str, str)>>,
+    function_names: list<str>,
+    constants:      map<str, int>,
+    constant_types: map<str, str>,
+    resolving:      list<str>,
+    locals:         list<Local>,
+    marks:          list<int>,
+    next_local:     int,
+    modules:        map<str, str>,
+    external:       map<str, map<str, str>>,
+    span:           (int, int),
+    result:         str,
+    present:        list<int>,
+    nonzero:        list<int>,
+    law_goal:       bool,
+    tasks:          list<Task>,
+    values:         list<str>,
+    slots:          list<(list<int>, list<int>, bool)>,
+    conditions:     list<Branches>,
+    facts:          list<Branches>,
+    saved:          list<list<int>>,
+    contexts:       list<Context>,
+    cases:          list<CaseState>,
+    joins:          list<JoinState>,
+    # Indexed by node id: the checked type of each expression, or "".
+    expressions: list<str>,
+    # Indexed by node id: the types a binding statement bound, joined by "|".
+    bindings:       list<str>,
+    defaults:       map<str, bool>,
+    defaults_ready: bool,
+    expansions:     list<str>,
+    problem:        Problem,
+    # The call graph, in the seed's id order: constants, then named
+    # functions, then anonymous functions as the checker meets them.
+    graph_names: list<str>,
+    graph_types: list<str>,
+    graph_kinds: list<str>,
+    graph_edges: list<Edge>,
+    # The function whose body is being checked, innermost last.
+    current: list<int>,
+    # Anonymous function nodes and their graph ids.
+    anonymous: list<(int, int)>,
+    # Project modules' graph keys ("project:N"), by import name.
+    keys: map<str, str>,
+    # Exported struct, choice and alias metadata of imported modules, by import path.
+    external_type_defs: map<str, TypeExports>,
+    # Direct imports of this module: "alias::Name" -> "project:N::Name" (or resolved alias target).
+    imported_types:   map<str, str>,
+    imported_aliases: map<str, str>,
+    # Local declarations of this module, exported to importing modules.
+    own_prefix:     str,
+    own_aliases:    map<str, str>,
+    own_type_names: list<str>,
+}
+
+type TypeExportTuple = (map<str, list<(str, str)>>, map<str, list<Variant>>, map<str, str>,
+        list<str>)
+type DepCheckState = (list<map<str, str>>, list<TypeExportTuple>, list<str>, list<str>, list<Edge>,
+        list<int>, list<(int, int)>)
+
+# ---------------------------------------------------------------------------
+# Problems
+
+func fail_at(c: &mut Checker, code: str, start: int, end: int, message: str, suggestion: str) err {
+    c.problem = (code, start, end, message, suggestion)
+    return error("type check failed")
+}
+
+func fail(c: &mut Checker, code: str, message: str, suggestion: str) err {
+    span := c.span.clone()
+    return fail_at(c, code, span.0.clone(), span.1.clone(), message, suggestion)
+}
+
+func problem_error(problem: Problem) err {
+    return error("%s %d..%d %s ⇒ %s", problem.0, problem.1, problem.2, problem.3, problem.4)
+}
+
+func mismatch(c: &mut Checker, expected: str, actual: str) err {
+    return fail(c, "E001", "expected " + expected.clone() + ", found " + actual,
+            "supply a value of type " + expected + " or change the declared type")
+}
+
+func duplicate(c: &mut Checker, name: str) err {
+    return fail(c, "E002", name + " is already defined here",
+            "rename or remove the duplicate declaration")
+}
+
+func unknown(c: &mut Checker, name: str, options: list<str>, code: str, subject: str) err {
+    best     := ""
+    distance := 3
+    for option in options {
+        candidate := edit_distance(name.clone(), option.clone())
+        if candidate <= 2 && (candidate < distance || (candidate == distance && option < best)) {
+            distance = candidate
+            best = option
+        }
+    }
+    suggestion := "declare " + name.clone() + " or use an existing " + subject.clone()
+    if distance <= 2 { suggestion = "replace " + name.clone() + " with " + best }
+    return fail(c, code, subject + " " + name + " is not defined", suggestion)
+}
+
+func octet(bytes: &list<byte>, index: int) byte {
+    return bytes[index].clone()
+}
+
+# Suggestions only use names within two edits, as the seed's do.
+func edit_distance(left: str, right: str) int {
+    a := left.bytes()
+    b := right.bytes()
+    if a.len() > b.len() + 2 || b.len() > a.len() + 2 || a.len() > 64 || b.len() > 64 { return 1000 }
+    row: list<int>
+    for j := 0; j <= b.len(); j = j + 1 { row.push(j.clone()) }
+    for i := 0; i < a.len(); i = i + 1 {
+        diagonal := row[0].clone()
+        row[0] = i + 1
+        for j := 0; j < b.len(); j = j + 1 {
+            old  := row[j + 1].clone()
+            cost := 1
+            if octet(&a, i.clone()) == octet(&b, j.clone()) { cost = 0 }
+            best := old + 1
+            if row[j] + 1 < best { best = row[j] + 1 }
+            if diagonal + cost < best { best = diagonal + cost }
+            row[j + 1] = best
+            diagonal = old
+        }
+    }
+    return row[b.len()].clone()
+}
+
+# ---------------------------------------------------------------------------
+# Type strings
+
+func is_tuple(ty: str) bool {
+    return ty == "void" || ty.starts_with("(")
+}
+
+func is_function(ty: str) bool {
+    return ty.starts_with("func(")
+}
+
+func is_reference(ty: str) bool {
+    return ty.starts_with("&")
+}
+
+func reference_inner(ty: str) str {
+    if ty.starts_with("&mut ") { return ty.slice(5, ty.len()) }
+    return ty.slice(1, ty.len())
+}
+
+func deref(ty: str) str {
+    current := ty
+    for is_reference(current.clone()) { current = reference_inner(current) }
+    return current
+}
+
+func numeric(ty: str) bool {
+    return ty == "int" || ty == "float" || ty == "byte"
+}
+
+func integer(ty: str) bool {
+    return ty == "int" || ty == "byte"
+}
+
+# The index of the bracket that closes the one at open.
+func closing(text: str, open: int) int {
+    bytes := text.bytes()
+    depth := 0
+    for index := open; index < bytes.len(); index = index + 1 {
+        value := octet(&bytes, index.clone())
+        if value == 0x28 || value == 0x3c { depth = depth + 1 }
+        if value == 0x29 || value == 0x3e {
+            depth = depth - 1
+            if depth == 0 { return index }
+        }
+    }
+    return bytes.len()
+}
+
+# Split "a, b<c, d>, (e, f)" into its top-level components.
+func split_types(text: str) list<str> {
+    parts: list<str>
+    if text == "" { return parts }
+    bytes := text.bytes()
+    depth := 0
+    start := 0
+    for index := 0; index < bytes.len(); index = index + 1 {
+        value := octet(&bytes, index.clone())
+        if value == 0x28 || value == 0x3c { depth = depth + 1 }
+        if value == 0x29 || value == 0x3e { depth = depth - 1 }
+        if value == 0x2c && depth == 0 {
+            parts.push(text.slice(start.clone(), index.clone()))
+            start = index + 2
+        }
+    }
+    parts.push(text.slice(start, bytes.len()))
+    return parts
+}
+
+func tuple_items(ty: str) list<str> {
+    if ty == "void" {
+        empty: list<str>
+        return empty
+    }
+    return split_types(ty.slice(1, ty.len() - 1))
+}
+
+# The container name of list<T>, map<K, V>, opt<T>, channel<T> or handle<T>.
+func container(ty: str) str {
+    if is_tuple(ty.clone()) || is_function(ty.clone()) || is_reference(ty.clone()) { return "" }
+    bytes := ty.bytes()
+    for index := 0; index < bytes.len(); index = index + 1 {
+        if octet(&bytes, index.clone()) == 0x3c { return ty.slice(0, index) }
+    }
+    return ""
+}
+
+func container_args(ty: str) list<str> {
+    name := container(ty.clone())
+    return split_types(ty.slice(name.len() + 1, ty.len() - 1))
+}
+
+func function_params(ty: str) list<str> {
+    end := closing(ty.clone(), 4)
+    return split_types(ty.slice(5, end))
+}
+
+# The result of a function type, or "" when it has none.
+func function_result(ty: str) str {
+    end := closing(ty.clone(), 4)
+    if end + 1 >= ty.len() { return "" }
+    return ty.slice(end + 2, ty.len())
+}
+
+func tuple_text(items: list<str>) str {
+    if items.len() == 0 { return "void" }
+    return "(" + str::join(", ", items) + ")"
+}
+
+func function_text(params: list<str>, result: str) str {
+    text := "func(" + str::join(", ", params) + ")"
+    if result != "" { text = text + " " + result }
+    return text
+}
+
+func fallible(ty: str) bool {
+    current := ty
+    for step := 0; step < 4096; step = step + 1 {
+        if current == "err" { return true }
+        if !is_tuple(current.clone()) { return false }
+        items := tuple_items(current.clone())
+        if items.len() == 0 { return false }
+        current = items[items.len() - 1].clone()
+    }
+    return false
+}
+
+# Every name in an interface type is a primitive.
+func interface_type(ty: str) bool {
+    pending := [ty]
+    for pending.len() > 0 {
+        current := pending[pending.len() - 1].clone()
+        pending.pop()
+        if is_reference(current.clone()) {
+            pending.push(reference_inner(current))
+        } else if is_function(current.clone()) {
+            for param in function_params(current.clone()) { pending.push(param) }
+            result := function_result(current)
+            if result != "" { pending.push(result) }
+        } else if is_tuple(current.clone()) {
+            for item in tuple_items(current) { pending.push(item) }
+        } else if container(current.clone()) != "" {
+            for item in container_args(current) { pending.push(item) }
+        } else if !["int", "float", "byte", "str", "bool", "err"].contains(current) {
+            return false
+        }
+    }
+    return true
+}
+
+func function_get(c: &mut Checker, name: str) (str, bool) {
+    bucket := c.functions.get(name.len() % function_buckets)
+    if bucket.is_some {
+        rows := bucket.value
+        for row in rows {
+            if row.0 == name { return row.1, true }
+        }
+    }
+    return "", false
+}
+
+func function_known(c: &mut Checker, name: str) bool {
+    ty, found := function_get(c, name)
+    return found
+}
+
+func function_put(c: &mut Checker, name: str, ty: str) {
+    for c.functions.len() < function_buckets {
+        empty: list<(str, str)>
+        c.functions.push(empty)
+    }
+    index  := name.len() % function_buckets
+    bucket := c.functions.get(index.clone())
+    kept: list<(str, str)>
+    replaced := false
+    if bucket.is_some {
+        rows := bucket.value
+        for row in rows {
+            if row.0 == name {
+                kept.push((name.clone(), ty.clone()))
+                replaced = true
+            } else {
+                kept.push(row)
+            }
+        }
+    }
+    if !replaced {
+        kept.push((name.clone(), ty))
+        c.function_names.push(name)
+    }
+    c.functions[index] = kept
+}
+
+func with(set: list<int>, id: int) list<int> {
+    result := set
+    if !result.contains(id.clone()) { result.push(id) }
+    return result
+}
+
+func without(set: list<int>, id: int) list<int> {
+    kept: list<int>
+    for item in set {
+        if item != id { kept.push(item) }
+    }
+    return kept
+}
+
+func both(left: list<int>, right: &list<int>) list<int> {
+    kept: list<int>
+    for item in left {
+        if right.contains(item.clone()) { kept.push(item) }
+    }
+    return kept
+}
+
+# ---------------------------------------------------------------------------
+# Syntax tree access
+
+func node_at(c: &mut Checker, id: int) Node {
+    row := c.nodes.get(id)
+    if row.is_some { return row.value }
+    empty: list<int>
+    return ("", "", 0, 0, empty)
+}
+
+# Parentheses around one expression form a group, which the seed's parser
+# does not keep.
+func stripped(c: &mut Checker, id: int) int {
+    current := id
+    for step := 0; step < 4096; step = step + 1 {
+        row := node_at(c, current.clone())
+        if row.0 != "tuple" || row.4.len() != 1 { break }
+        current = row.4[0].clone()
+    }
+    return current
+}
+
+func span_of(c: &mut Checker, id: int) (int, int, bool) {
+    current := id
+    for step := 0; step < 4096; step = step + 1 {
+        found := c.spans.get(current.clone())
+        if found.is_some {
+            span := found.value
+            if span.2 { return span.0, span.1, true }
+        }
+        row := node_at(c, current.clone())
+        if row.0 != "tuple" || row.4.len() != 1 { break }
+        current = row.4[0].clone()
+    }
+    return 0, 0, false
+}
+
+func stripped_node(c: &mut Checker, id: int) Node {
+    target := stripped(c, id)
+    return node_at(c, target)
+}
+
+# The spelling of a node's first child.
+func first_name(c: &mut Checker, id: int) str {
+    row := node_at(c, id)
+    return node_at(c, row.4[0].clone()).1
+}
+
+func kind_of(c: &mut Checker, id: int) str {
+    row := stripped_node(c, id)
+    return row.0
+}
+
+# The root name of an assignable place.
+func place_root(c: &mut Checker, id: int) str {
+    current := stripped(c, id)
+    for step := 0; step < 4096; step = step + 1 {
+        row := node_at(c, current.clone())
+        if row.0 == "name" { return row.1 }
+        if row.0 != "projection" && row.0 != "index" { return "" }
+        current = stripped(c, row.4[0].clone())
+    }
+    return ""
+}
+
+func indexed_place(c: &mut Checker, id: int) bool {
+    current := stripped(c, id)
+    for step := 0; step < 4096; step = step + 1 {
+        row := node_at(c, current.clone())
+        if row.0 == "index" { return true }
+        if row.0 != "projection" { return false }
+        current = stripped(c, row.4[0].clone())
+    }
+    return false
+}
+
+# The last statement of each nested block leaves it.
+func block_exits(c: &mut Checker, block: int) bool {
+    pending := [block]
+    for pending.len() > 0 {
+        current := pending[pending.len() - 1].clone()
+        pending.pop()
+        statements := node_at(c, current).4
+        if statements.len() == 0 { return false }
+        last := node_at(c, statements[statements.len() - 1].clone())
+        if last.0 == "return" || last.0 == "break" || last.0 == "continue" { continue }
+        if last.0 != "if" || last.4.len() < 3 { return false }
+        pending.push(last.4[1].clone())
+        pending.push(last.4[2].clone())
+    }
+    return true
+}
+
+# Whether an expression is a literal zero (true), a literal nonzero (false),
+# or not an integer literal (known is false).
+func literal_is_zero(c: &mut Checker, id: int) (bool, bool) {
+    current := stripped(c, id)
+    for step := 0; step < 4096; step = step + 1 {
+        row := node_at(c, current.clone())
+        if row.0 == "unary" && row.1 == "-" {
+            current = stripped(c, row.4[0].clone())
+            continue
+        }
+        if row.0 != "literal" { return false, false }
+        text  := row.1.clone()
+        hex   := text.starts_with("0x")
+        bytes := text.bytes()
+        start := if hex.clone() { 2 } else { 0 }
+        if start >= bytes.len() { return false, false }
+        zero := true
+        for index := start; index < bytes.len(); index = index + 1 {
+            value   := octet(&bytes, index.clone())
+            decimal := value >= 0x30 && value <= 0x39
+            letter  := (value >= 0x61 && value <= 0x66) || (value >= 0x41 && value <= 0x46)
+            if !decimal && !(hex && letter) { return false, false }
+            if value != 0x30 { zero = false }
+        }
+        return zero, true
+    }
+    return false, false
+}
+
+# ---------------------------------------------------------------------------
+# Locals
+
+func lookup(c: &mut Checker, name: str) (str, int, bool) {
+    for index := c.locals.len() - 1; index >= 0; index = index - 1 {
+        found := c.locals.get(index.clone())
+        if found.is_some {
+            local := found.value
+            if local.0 == name { return local.1, local.2, true }
+        }
+    }
+    return "", 0, false
+}
+
+func is_local(c: &mut Checker, name: str) bool {
+    ty, id, found := lookup(c, name)
+    return found
+}
+
+func begin_scope(c: &mut Checker) {
+    c.marks.push(c.locals.len())
+}
+
+func end_scope(c: &mut Checker) {
+    count := c.marks.len()
+    if count == 0 { return }
+    top  := c.marks.pop()
+    mark := if top.is_some { top.value } else { 0 }
+    for index := mark.clone(); index < c.locals.len(); index = index + 1 {
+        found := c.locals.get(index.clone())
+        if found.is_some {
+            local := found.value
+            c.present = without(c.present.clone(), local.2.clone())
+            c.nonzero = without(c.nonzero.clone(), local.2)
+        }
+    }
+    c.locals = c.locals.slice(0, mark)
+}
+
+func bind_local(c: &mut Checker, name: str, ty: str) {
+    id := c.next_local.clone()
+    c.next_local = id + 1
+    count := c.marks.len()
+    top   := c.marks.get(count - 1)
+    mark  := if top.is_some { top.value } else { 0 }
+    for index := mark; index < c.locals.len(); index = index + 1 {
+        found := c.locals.get(index.clone())
+        if found.is_some {
+            local := found.value
+            if local.0 == name {
+                c.present = without(c.present.clone(), local.2.clone())
+                c.nonzero = without(c.nonzero.clone(), local.2)
+            }
+        }
+    }
+    c.locals.push((name, ty, id))
+}
+
+func invalidate_presence(c: &mut Checker, name: str) {
+    ty, id, found := lookup(c, name)
+    if found { c.present = without(c.present.clone(), id) }
+}
+
+func save_context(c: &mut Checker) {
+    c.contexts.push((c.locals.clone(), c.marks.clone(), c.present.clone(), c.nonzero.clone(),
+            c.law_goal.clone(), c.result.clone()))
+}
+
+func restore_context(c: &mut Checker) {
+    top := c.contexts.pop()
+    if !top.is_some { return }
+    empty: list<int>
+    none: list<Local>
+    context := if top.is_some { top.value } else { (none, empty.clone(), empty.clone(), empty, false, "void") }
+    c.locals = context.0
+    c.marks = context.1
+    c.present = context.2
+    c.nonzero = context.3
+    c.law_goal = context.4
+    c.result = context.5
+}
+
+# ---------------------------------------------------------------------------
+# Stacks
+
+func push(c: &mut Checker, action: str, id: int, ty: str, first: int, second: int, text: str) {
+    c.tasks.push((action, id, ty, first, second, text))
+}
+
+func push_expr(c: &mut Checker, id: int, expected: str) {
+    c.tasks.push(("expr", id, expected, 0, 0, ""))
+}
+
+func push_condition(c: &mut Checker, id: int) {
+    c.tasks.push(("condition", id, "", 0, 0, ""))
+}
+
+func peek(c: &mut Checker) str {
+    top := c.values.get(c.values.len() - 1)
+    if top.is_some { return top.value }
+    return ""
+}
+
+func take(c: &mut Checker) str {
+    top := c.values.pop()
+    if top.is_some { return top.value }
+    return ""
+}
+
+func take_condition(c: &mut Checker) Branches {
+    top := c.conditions.pop()
+    if top.is_some { return top.value }
+    empty: list<int>
+    return (empty.clone(), empty)
+}
+
+func take_facts(c: &mut Checker) Branches {
+    top := c.facts.pop()
+    if top.is_some { return top.value }
+    empty: list<int>
+    return (empty.clone(), empty)
+}
+
+# ---------------------------------------------------------------------------
+# Modules and declared types
+
+func has_module(c: &mut Checker, alias: str, first: str, second: str) bool {
+    path := c.modules.get(alias)
+    if path.is_some { return path.value == first || path.value == second }
+    return false
+}
+
+func has_json(c: &mut Checker) bool {
+    return has_module(c, "json", "std/json", "host/json") ||
+            has_module(c, "json", "std/encoding/json", "host/json")
+}
+
+func has_time(c: &mut Checker) bool {
+    return has_module(c, "time", "std/time", "host/time")
+}
+
+func std_type_prefix(name: str) str {
+    return "std:" + str::join("_", name.split("/")) + "::"
+}
+
+func exports(name: str) list<(str, str)> {
+    rows: list<(str, str)>
+    if name == "std/io" || name == "host/io" {
+        rows = [("print", "func(str) err"), ("eprint", "func(str) err"), ("input",
+                "func() (str, err)"),
+                ("read_file", "func(str) (str, err)"),
+                ("read_bytes", "func(str) (list<byte>, err)"),
+                ("write_file", "func(str, str) err"),
+                ("create_bytes", "func(str, list<byte>) err"),
+                ("create_executable", "func(str, list<byte>) err"),
+                ("append_file", "func(str, str) err"), ("remove", "func(str) err"),
+                ("rename", "func(str, str) err"),
+                ("exists", "func(str) bool"), ("canonical_file", "func(str) (opt<str>, err)"),
+                ("create_dir", "func(str) err"), ("remove_dir", "func(str) err"),
+                ("list_dir", "func(str) (list<str>, err)"), ("kind", "func(str, bool) str")]
+    } else if name == "std/process" || name == "host/process" {
+        rows = [("args", "func() (list<str>, err)"), ("paths", "func(str) (list<str>, err)"),
+                ("current_dir", "func() (str, err)"), ("run", "func(str, list<str>) (int, err)"),
+                ("output", "func(str, list<str>) (int, str, str, err)"), ("exit", "func(int) err")]
+    } else if name == "std/json" {
+        rows = [("parse", "func(str) (json, err)"), ("stringify", "func(json) (str, err)")]
+    } else if name == "host/json" {
+        rows = [("tokens", "func(str) (list<JsonToken>, err)"), ("scalar_text",
+                "func(json) (str, err)")]
+    } else if name == "std/hash" || name == "host/hash" {
+        rows = [("hash_str", "func(str) int"), ("hash_int", "func(int) int"),
+                ("hash_bytes", "func(list<byte>) int")]
+    } else if name == "std/time" || name == "host/time" {
+        rows = [("now", "func() (int, err)"), ("now_ns", "func() (int, err)"),
+                ("monotonic_ns", "func() (int, err)"), ("sleep", "func(Duration) err")]
+        if name == "std/time" { rows.push(("dur", "func(int, unit) Duration")) }
+    } else if name == "host/text" {
+        rows = [("newline", "func() str"), ("from_utf8", "func(list<byte>) (str, err)")]
+    } else if name == "std/str" {
+        rows = [("join", "func(str, list<str>) str")]
+    } else if name == "std/list" {
+        rows = [("sum", "func(list<int>) int"), ("sort_ints", "func(list<int>) list<int>")]
+    } else if name == "std/map" {
+        rows = [("contains_key", "func(map<str, int>, str) bool")]
+    } else if name == "std/fmt" {
+        rows = [("pad", "func(str, int, str) str"), ("indent", "func(str, int) str")]
+    } else if name == "std/math/bits" || name == "host/bits" {
+        rows = [("byte_to_int", "func(byte) int"), ("low_byte", "func(int) byte"),
+                ("bit_and", "func(int, int) int"), ("bit_or", "func(int, int) int"),
+                ("bit_xor", "func(int, int) int"), ("shl", "func(int, int) int"),
+                ("shr", "func(int, int) int")]
+    } else if name == "host/os" {
+        rows = [("env_get", "func(str) (opt<str>, err)"),
+                ("env_list", "func() (list<str>, err)"),
+                ("fd_open", "func(str, int, int) (int, err)"),
+                ("fd_read", "func(int, int) (list<byte>, err)"),
+                ("fd_write", "func(int, list<byte>) (int, err)"),
+                ("fd_seek", "func(int, int, int) (int, err)"),
+                ("fd_close", "func(int) err"),
+                ("fd_stat_size", "func(int) (int, err)"),
+                ("file_size", "func(str) (int, err)"),
+                ("chdir", "func(str) err"),
+                ("pid", "func() int"),
+                ("write_bytes", "func(str, list<byte>) err")]
+    } else if name == "host/net" {
+        rows = [("tcp_listen", "func(str, int, int) (int, int, err)"),
+                ("tcp_accept", "func(int) (int, str, int, err)"),
+                ("tcp_connect", "func(str, int) (int, err)"),
+                ("udp_bind", "func(str, int) (int, int, err)"),
+                ("udp_send_to", "func(int, str, int, list<byte>) (int, err)"),
+                ("udp_recv_from", "func(int, int) (list<byte>, str, int, err)"),
+                ("unix_connect", "func(str) (int, err)"),
+                ("sock_read", "func(int, int) (list<byte>, err)"),
+                ("sock_write", "func(int, list<byte>) (int, err)"),
+                ("sock_poll", "func(int, int, int) (int, err)"),
+                ("sock_poll_many", "func(list<int>, list<int>, int) (list<int>, err)"),
+                ("sock_close", "func(int) err"),
+                ("sock_shutdown", "func(int, int) err"),
+                ("sock_set_nonblock", "func(int, bool) err"),
+                ("epoll_create", "func() (int, err)"),
+                ("epoll_ctl", "func(int, int, int, int, int) err"),
+                ("epoll_wait", "func(int, int, int) (list<int>, list<int>, err)"),
+                ("tcp_accept_nb", "func(int) (int, str, int, bool, err)"),
+                ("sock_read_nb", "func(int, int) (list<byte>, bool, err)"),
+                ("sock_write_nb", "func(int, list<byte>) (int, bool, err)")]
+    } else if name == "host/rand" {
+        rows = [("fill_bytes", "func(int) (list<byte>, err)")]
+    } else if name == "host/math" {
+        rows = [("float_to_bits", "func(float) int"),
+                ("bits_to_float", "func(int) float"),
+                ("int_to_float", "func(int) float"),
+                ("float_to_int", "func(float) (int, err)")]
+    } else if name == "std/compress/zlib" {
+        rows = [("adler32", "func(list<byte>) int"),
+                ("decompress", "func(list<byte>) (list<byte>, err)"),
+                ("compress", "func(list<byte>) list<byte>"),
+                ("compress_level", "func(list<byte>, int) (list<byte>, err)")]
+    }
+    return rows
+}
+
+func ident_byte(value: byte) bool {
+    return (value >= 0x41 && value <= 0x5a) || (value >= 0x61 && value <= 0x7a) ||
+            (value >= 0x30 && value <= 0x39) || value == 0x5f || value == 0x3a
+}
+
+func qualify_type(ty: str, prefix: str, local_types: &map<str, int>) str {
+    if prefix == "" || ty == "" { return ty }
+    bytes := ty.bytes()
+    out   := ""
+    index := 0
+    for index < bytes.len() {
+        value := octet(&bytes, index.clone())
+        if ident_byte(value) {
+            start := index.clone()
+            for index < bytes.len() && ident_byte(octet(&bytes, index.clone())) {
+                index = index + 1
+            }
+            word := ty.slice(start, index.clone())
+            next := if index < bytes.len() { octet(&bytes, index.clone()) } else { 0x00 }
+            if !word.contains("::") && next != 0x3c && next != 0x28 &&
+                    local_types.get(word.clone()).is_some {
+                out = out + prefix.clone() + word
+            } else {
+                out = out + word
+            }
+        } else {
+            out = out + ty.slice(index.clone(), index + 1)
+            index = index + 1
+        }
+    }
+    return out
+}
+
+func empty_type_exports() TypeExports {
+    return TypeExports{
+            structs: map<str, list<(str, str)>>{},
+            choices: map<str, list<Variant>>{},
+            aliases: map<str, str>{},
+            locals: [],
+    }
+}
+
+func install_module_exports(
+    c:         &mut Checker,
+    name:      str,
+    prefix:    str,
+    functions: map<str, str>,
+    defs:      TypeExports
+) err {
+    parts := name.split("/")
+    alias := parts[parts.len() - 1].clone()
+    if c.modules.get(alias.clone()).is_some { return duplicate(c, alias) }
+    c.modules.put(alias.clone(), name)
+    for function in functions.keys() {
+        signature := functions.get(function.clone())
+        if signature.is_some { function_put(c, alias.clone() + "::" + function, signature.value) }
+    }
+    for sname in defs.structs.keys() {
+        found := defs.structs.get(sname.clone())
+        if found.is_some { c.fields.put(sname, found.value) }
+    }
+    for cname in defs.choices.keys() {
+        found := defs.choices.get(cname.clone())
+        if found.is_some { c.choices.put(cname, found.value) }
+    }
+    for local_name in defs.locals {
+        c.imported_types.put(alias.clone() + "::" + local_name.clone(),
+                prefix.clone() + local_name)
+    }
+    for aname in defs.aliases.keys() {
+        found := defs.aliases.get(aname.clone())
+        if found.is_some { c.imported_aliases.put(alias.clone() + "::" + aname, found.value) }
+    }
+    return noerr
+}
+
+# Extract exported function signatures and struct/choice/type definitions for a
+# bundled `std/*` module (and any transitive `std/*` modules it imports) without
+# re-checking function bodies (which `check --std` verifies).
+func extract_std_exports(target: str) (map<str, str>, TypeExports, err) {
+    empty_f: map<str, str>
+    empty_t := empty_type_exports()
+    needed: map<str, int>
+    queue: list<str> = [target.clone()]
+    needed.put(target.clone(), 1)
+    parsed_imports: map<str, list<str>>
+    parsed_nodes: list<list<Node>>
+    parsed_roots: list<list<int>>
+    parsed_idx: map<str, int>
+    for qi := 0; qi < queue.len(); qi = qi + 1 {
+        mname := queue[qi.clone()].clone()
+        if fast_bundled.clone().contains(mname.clone()) { continue }
+        mlines, mok := standard_source::module_lines(mname.clone())
+        if !mok { return empty_f, empty_t, error("unknown bundled module %s", mname) }
+        mimps, mnodes, mroots, merr := parser::program_lines(mlines)
+        if merr != noerr { return empty_f, empty_t, merr }
+        parsed_idx.put(mname.clone(), parsed_nodes.len())
+        parsed_imports.put(mname, mimps.clone())
+        parsed_nodes.push(mnodes)
+        parsed_roots.push(mroots)
+        for imp in mimps {
+            if (imp == "std" || imp.starts_with("std/")) && !needed.get(imp.clone()).is_some {
+                needed.put(imp.clone(), 1)
+                queue.push(imp)
+            }
+        }
+    }
+    order: list<str>
+    for cand in standard_source::module_names() {
+        if needed.get(cand.clone()).is_some { order.push(cand) }
+    }
+    mod_funcs: map<str, map<str, str>>
+    mod_types: map<str, TypeExports>
+    for mname in order {
+        if fast_bundled.clone().contains(mname.clone()) {
+            fmap: map<str, str>
+            for row in exports(mname.clone()) { fmap.put(row.0, row.1) }
+            mod_funcs.put(mname.clone(), fmap)
+            mod_types.put(mname, empty_type_exports())
+            continue
+        }
+        pidx_opt := parsed_idx.get(mname.clone())
+        if pidx_opt.is_some {
+            pidx     := pidx_opt.value
+            imps_opt := parsed_imports.get(mname.clone())
+            mimps    := if imps_opt.is_some { imps_opt.value } else { [] }
+            mnodes   := parsed_nodes[pidx.clone()].clone()
+            mroots   := parsed_roots[pidx].clone()
+            sc_ext: map<str, map<str, str>>
+            sc         := new_checker(mnodes, sc_ext)
+            own_prefix := std_type_prefix(mname.clone())
+            sc.own_prefix = own_prefix.clone()
+            for imp in mimps {
+                if host_modules.clone().contains(imp.clone()) {
+                    hfuncs: map<str, str>
+                    for row in exports(imp.clone()) { hfuncs.put(row.0, row.1) }
+                    herr := install_module_exports(&mut sc, imp, "", hfuncs, empty_type_exports())
+                    if herr != noerr { return empty_f, empty_t, problem_error(sc.problem.clone()) }
+                } else {
+                    df_opt := mod_funcs.get(imp.clone())
+                    dt_opt := mod_types.get(imp.clone())
+                    if df_opt.is_some {
+                        dt   := if dt_opt.is_some { dt_opt.value } else { empty_type_exports() }
+                        derr := install_module_exports(&mut sc, imp.clone(),
+                                std_type_prefix(imp), df_opt.value, dt)
+                        if derr != noerr { return empty_f, empty_t, problem_error(sc.problem.clone()) }
+                    }
+                }
+            }
+            for root in mroots.clone() {
+                row := node_at(&mut sc, root.clone())
+                if row.0 == "alias" || row.0 == "struct" || row.0 == "choice" {
+                    sc.declared.put(row.1.clone(), root)
+                    if row.0 == "struct" || row.0 == "choice" { sc.own_type_names.push(row.1) }
+                }
+            }
+            for root in mroots.clone() {
+                row := node_at(&mut sc, root.clone())
+                if row.0 == "alias" {
+                    ty, problem := resolve(&mut sc, row.4[0].clone())
+                    if problem != noerr { return empty_f, empty_t, problem_error(sc.problem.clone()) }
+                    sc.own_aliases.put(row.1, ty)
+                } else if row.0 == "struct" {
+                    fields: list<(str, str)>
+                    types, problem := parameter_types(&mut sc, row.4.clone())
+                    if problem != noerr { return empty_f, empty_t, problem_error(sc.problem.clone()) }
+                    for ty, position in types {
+                        fields.push((node_at(&mut sc, row.4[position].clone()).1, ty))
+                    }
+                    sc.fields.put(row.1, fields)
+                } else if row.0 == "choice" {
+                    variants: list<Variant>
+                    for member in row.4.clone() {
+                        variant := node_at(&mut sc, member)
+                        payload: list<str>
+                        for type_node in variant.4.clone() {
+                            ty, problem := resolve(&mut sc, type_node)
+                            if problem != noerr { return empty_f, empty_t, problem_error(sc.problem.clone()) }
+                            payload.push(ty)
+                        }
+                        variants.push((variant.1, payload))
+                    }
+                    sc.choices.put(row.1, variants)
+                } else if row.0 == "function" {
+                    parameters  := node_at(&mut sc, row.4[0].clone()).4
+                    result_node := row.4[1].clone()
+                    if node_at(&mut sc, result_node.clone()).0 == "no-result" { result_node = -1 }
+                    ty, problem := signature(&mut sc, parameters, result_node)
+                    if problem != noerr { return empty_f, empty_t, problem_error(sc.problem.clone()) }
+                    function_put(&mut sc, row.1, ty)
+                }
+            }
+            local_set: map<str, int>
+            for local_name in sc.own_type_names.clone() { local_set.put(local_name, 1) }
+            m_exported: map<str, str>
+            for root in mroots {
+                row := node_at(&mut sc, root)
+                if row.0 == "function" && row.1 != "main" {
+                    ty, found := function_get(&mut sc, row.1.clone())
+                    if found {
+                        m_exported.put(row.1, qualify_type(ty, own_prefix.clone(), &local_set))
+                    }
+                }
+            }
+            exp_structs: map<str, list<(str, str)>>
+            for sname in sc.fields.keys() {
+                found := sc.fields.get(sname.clone())
+                if found.is_some {
+                    listed := found.value
+                    if sname.contains("::") {
+                        exp_structs.put(sname, listed)
+                    } else {
+                        qfields: list<(str, str)>
+                        for field in listed {
+                            qfields.push((field.0, qualify_type(field.1, own_prefix.clone(),
+                                    &local_set)))
+                        }
+                        exp_structs.put(own_prefix.clone() + sname, qfields)
+                    }
+                }
+            }
+            exp_choices: map<str, list<Variant>>
+            for cname in sc.choices.keys() {
+                found := sc.choices.get(cname.clone())
+                if found.is_some {
+                    listed := found.value
+                    if cname.contains("::") {
+                        exp_choices.put(cname, listed)
+                    } else {
+                        qvars: list<Variant>
+                        for variant in listed {
+                            payload: list<str>
+                            for pty in variant.1 {
+                                payload.push(qualify_type(pty, own_prefix.clone(), &local_set))
+                            }
+                            qvars.push((variant.0, payload))
+                        }
+                        exp_choices.put(own_prefix.clone() + cname, qvars)
+                    }
+                }
+            }
+            exp_aliases: map<str, str>
+            for aname in sc.own_aliases.keys() {
+                found := sc.own_aliases.get(aname.clone())
+                if found.is_some {
+                    exp_aliases.put(aname, qualify_type(found.value, own_prefix.clone(),
+                            &local_set))
+                }
+            }
+            m_defs := TypeExports{
+                    structs: exp_structs,
+                    choices: exp_choices,
+                    aliases: exp_aliases,
+                    locals: sc.own_type_names.clone(),
+            }
+            mod_funcs.put(mname.clone(), m_exported)
+            mod_types.put(mname, m_defs)
+        }
+    }
+    res_f := mod_funcs.get(target.clone())
+    res_t := mod_types.get(target)
+    if res_f.is_some {
+        return res_f.value, if res_t.is_some { res_t.value } else { empty_t }, noerr
+    }
+    return empty_f, empty_t, noerr
+}
+
+func import_module(c: &mut Checker, name: str) err {
+    parts    := name.split("/")
+    alias    := parts[parts.len() - 1].clone()
+    external := c.external.get(name.clone())
+    if external.is_some {
+        ext_defs := c.external_type_defs.get(name.clone())
+        defs     := if ext_defs.is_some { ext_defs.value } else { empty_type_exports() }
+        dep_key  := c.keys.get(name.clone())
+        if !dep_key.is_some { dep_key = c.keys.get(alias.clone()) }
+        prefix := if dep_key.is_some { dep_key.value + "::" } else { alias.clone() + "::" }
+        return install_module_exports(c, name, prefix, external.value, defs)
+    }
+    if fast_bundled.clone().contains(name.clone()) {
+        if c.modules.get(alias.clone()).is_some { return duplicate(c, alias) }
+        c.modules.put(alias.clone(), name.clone())
+        for row in exports(name) { function_put(c, alias.clone() + "::" + row.0, row.1) }
+        return noerr
+    }
+    all_std := standard_source::module_names()
+    if !all_std.clone().contains(name.clone()) { return unknown(c, name, all_std, "E007", "module") }
+    if c.modules.get(alias.clone()).is_some { return duplicate(c, alias) }
+    pf_list, ps_list, pc_list, pa_list, pl_list, pre_ok :=
+            standard_source::std_exports(name.clone())
+    if pre_ok {
+        pf: map<str, str>
+        for row in pf_list { pf.put(row.0, row.1) }
+        ps: map<str, list<(str, str)>>
+        for srow in ps_list { ps.put(srow.0, srow.1) }
+        pc: map<str, list<Variant>>
+        for crow in pc_list { pc.put(crow.0, crow.1) }
+        pa: map<str, str>
+        for arow in pa_list { pa.put(arow.0, arow.1) }
+        return install_module_exports(c, name.clone(), std_type_prefix(name), pf,
+                TypeExports{structs: ps, choices: pc, aliases: pa, locals: pl_list})
+    }
+    sfuncs, sdefs, serr := extract_std_exports(name.clone())
+    if serr != noerr {
+        return fail(c, "E007", "bundled module " + name + " failed export resolution: " +
+                serr.to_str(), "check the standard library with `pleb check --std`")
+    }
+    return install_module_exports(c, name.clone(), std_type_prefix(name), sfuncs, sdefs)
+}
+
+func variants_of(c: &mut Checker, name: str) (list<Variant>, bool) {
+    rows: list<Variant>
+    none: list<str>
+    if name == "unit" && has_time(c) {
+        for tag in ["ns", "us", "ms", "s", "min", "hr"] { rows.push((tag, none.clone())) }
+        return rows, true
+    }
+    if name == "json" && has_json(c) {
+        rows.push(("jnull", none.clone()))
+        rows.push(("jbool", ["bool"]))
+        rows.push(("jnum", ["float"]))
+        rows.push(("jstr", ["str"]))
+        rows.push(("jarr", ["list<json>"]))
+        rows.push(("jobj", ["map<str, json>"]))
+        return rows, true
+    }
+    found := c.choices.get(name)
+    if found.is_some { return found.value, true }
+    return rows, false
+}
+
+func variant_names(variants: &list<Variant>) list<str> {
+    names: list<str>
+    for variant in variants.clone() { names.push(variant.0) }
+    return names
+}
+
+# The type of a choice variant used as a value: the choice itself, or a
+# constructor function for a variant with a payload.
+func variant_type(c: &mut Checker, owner: str, name: str) (str, err) {
+    variants, known := variants_of(c, owner.clone())
+    for variant in variants.clone() {
+        if variant.0 == name {
+            if variant.1.len() == 0 { return owner, noerr }
+            return function_text(variant.1, owner), noerr
+        }
+    }
+    return "", unknown(c, name, variant_names(&variants), "E013", "variant")
+}
+
+# Resolve a type node: expand aliases and check names and map keys.
+func resolve(c: &mut Checker, root: int) (str, err) {
+    tasks: list<(str, int, str)> = [("type", root, "")]
+    values: list<str>
+    aliases: list<str>
+    budget := 4096
+    for tasks.len() > 0 {
+        task := tasks[tasks.len() - 1].clone()
+        tasks.pop()
+        if task.0 == "alias-end" {
+            aliases.pop()
+            continue
+        }
+        if task.0 == "reference" {
+            inner := values[values.len() - 1].clone()
+            values.pop()
+            values.push(task.2.clone() + inner)
+            continue
+        }
+        row := node_at(c, task.1.clone())
+        if task.0 == "compose" {
+            count := row.4.len()
+            items := values.slice(values.len() - count, values.len())
+            values = values.slice(0, values.len() - count)
+            opener := row.1.clone()
+            if row.0 == "function-result" {
+                result := items[items.len() - 1].clone()
+                values.push(function_text(items.slice(0, items.len() - 1), result))
+            } else if opener == "func" {
+                values.push(function_text(items, ""))
+            } else if opener == "(" {
+                values.push(tuple_text(items))
+            } else {
+                if opener == "map" && !["int", "byte", "bool", "str"].contains(items[0].clone()) {
+                    return "", fail(c, "E001", items[0].clone() + " is not a hashable map key",
+                            "use an int, byte, bool, or str key")
+                }
+                values.push(opener + "<" + str::join(", ", items) + ">")
+            }
+            continue
+        }
+        if budget == 0 || aliases.len() > 64 {
+            return "", fail(c, "E001", "expanded type exceeds the size or nesting limit",
+                    "introduce a named struct or choice for recursive data")
+        }
+        budget = budget - 1
+        if row.0 == "reference" {
+            prefix := if row.1 == "&mut" { "&mut " } else { "&" }
+            tasks.push(("reference", 0, prefix))
+            tasks.push(("type", row.4[0].clone(), ""))
+            continue
+        }
+        if row.0 == "type-arguments" || row.0 == "function-result" {
+            tasks.push(("compose", task.1.clone(), ""))
+            for index := row.4.len() - 1; index >= 0; index = index - 1 {
+                tasks.push(("type", row.4[index].clone(), ""))
+            }
+            continue
+        }
+        name := row.1.clone()
+        if primitives.clone().contains(name.clone()) || (name == "json" && has_json(c)) ||
+                ((name == "unit" || name == "Duration") && has_time(c)) {
+            values.push(name)
+            continue
+        }
+        if name == "dur" && has_time(c) {
+            values.push("Duration")
+            continue
+        }
+        if name.contains("::") {
+            ext_alias := c.imported_aliases.get(name.clone())
+            if ext_alias.is_some {
+                values.push(ext_alias.value)
+                continue
+            }
+            ext_type := c.imported_types.get(name.clone())
+            if ext_type.is_some {
+                values.push(ext_type.value)
+                continue
+            }
+            options := c.declared.keys() + c.imported_types.keys() + c.imported_aliases.keys() +
+                    primitives.clone()
+            return "", unknown(c, name, options, "E002", "type")
+        }
+        declaration := c.declared.get(name.clone())
+        if declaration.is_some {
+            definition := node_at(c, declaration.value)
+            if definition.0 == "alias" {
+                if aliases.contains(name.clone()) {
+                    return "", fail(c, "E001", "circular alias " + name,
+                            "use a named struct or choice to represent recursive data")
+                }
+                aliases.push(name)
+                tasks.push(("alias-end", 0, ""))
+                tasks.push(("type", definition.4[0].clone(), ""))
+                continue
+            }
+            values.push(name)
+            continue
+        }
+        options := c.declared.keys() + primitives.clone()
+        return "", unknown(c, name, options, "E002", "type")
+    }
+    if values.len() == 0 { return "", fail(c, "E001", "missing type", "write a type") }
+    return values[0].clone(), noerr
+}
+
+func disallow_reference(c: &mut Checker, ty: str, code: str) err {
+    pending := [ty]
+    for pending.len() > 0 {
+        current := pending[pending.len() - 1].clone()
+        pending.pop()
+        if is_reference(current.clone()) {
+            context := if code == "E034" { "returned" } else { "stored" }
+            return fail(c, code, "a reference cannot be " + context + " (" + current + ")",
+                    "move the owned value or clone it before it leaves its scope")
+        }
+        items: list<str>
+        if is_tuple(current.clone()) {
+            items = tuple_items(current)
+        } else if container(current.clone()) != "" {
+            items = container_args(current)
+        }
+        for index := items.len() - 1; index >= 0; index = index - 1 { pending.push(items[index].clone()) }
+    }
+    return noerr
+}
+
+func parameter_types(c: &mut Checker, ids: list<int>) (list<str>, err) {
+    seen: list<str>
+    types: list<str>
+    for id in ids {
+        parameter := node_at(c, id)
+        if seen.contains(parameter.1.clone()) { return [], duplicate(c, parameter.1) }
+        seen.push(parameter.1.clone())
+        ty, problem := resolve(c, parameter.4[0].clone())
+        if problem != noerr { return [], problem }
+        types.push(ty)
+    }
+    return types, noerr
+}
+
+func parameter_names(c: &mut Checker, ids: list<int>) list<str> {
+    names: list<str>
+    for id in ids { names.push(node_at(c, id).1) }
+    return names
+}
+
+# A function type from its parameter nodes and result type node (-1 for none).
+func signature(c: &mut Checker, parameters: list<int>, result_node: int) (str, err) {
+    types, problem := parameter_types(c, parameters)
+    if problem != noerr { return "", problem }
+    for ty in types.clone() {
+        inner           := if is_reference(ty.clone()) { reference_inner(ty) } else { ty }
+        reference_error := disallow_reference(c, inner, "E033")
+        if reference_error != noerr { return "", reference_error }
+    }
+    result := ""
+    if result_node >= 0 {
+        resolved, result_error := resolve(c, result_node)
+        if result_error != noerr { return "", result_error }
+        result = resolved
+    }
+    if result.starts_with("(") {
+        items := tuple_items(result.clone())
+        count := items.len()
+        for item, index in items {
+            if item == "err" && index + 1 != count {
+                return "", fail(c, "E006", "err must be the final return element",
+                        "move err to the last position in the return type")
+            }
+        }
+    }
+    if result != "" {
+        reference_error := disallow_reference(c, result.clone(), "E034")
+        if reference_error != noerr { return "", reference_error }
+    }
+    return function_text(types, result), noerr
+}
+
+# Whether a type has a finite default. Declared structs and choices are in
+# the table; the seed's planner gives the same answers by search.
+func default_of(table: &map<str, bool>, ty: str) bool {
+    pending := [ty]
+    for pending.len() > 0 {
+        current := pending[pending.len() - 1].clone()
+        pending.pop()
+        if is_reference(current.clone()) || is_function(current.clone()) { return false }
+        if is_tuple(current.clone()) {
+            for item in tuple_items(current) { pending.push(item) }
+            continue
+        }
+        kind := container(current.clone())
+        if kind != "" {
+            if kind == "list" || kind == "map" || kind == "opt" { continue }
+            return false
+        }
+        known := table.get(current.clone())
+        if known.is_some {
+            if !known.value { return false }
+            continue
+        }
+        if !["int", "float", "byte", "bool", "str", "err", "json", "unit",
+                "Duration"].contains(current) {
+            return false
+        }
+    }
+    return true
+}
+
+func compute_defaults(c: &mut Checker) {
+    table: map<str, bool>
+    # Each declared type with the alternatives that give it a default:
+    # one for a struct (all its fields), one per variant for a choice.
+    rows: list<(str, list<list<str>>)>
+    for name in c.fields.keys() {
+        fields := c.fields.get(name.clone())
+        types: list<str>
+        if fields.is_some {
+            declared := fields.value
+            for field in declared { types.push(field.1) }
+        }
+        table.put(name.clone(), false)
+        rows.push((name, [types]))
+    }
+    for name in c.choices.keys() {
+        variants := c.choices.get(name.clone())
+        alternatives: list<list<str>>
+        if variants.is_some {
+            declared := variants.value
+            for variant in declared { alternatives.push(variant.1) }
+        }
+        table.put(name.clone(), false)
+        rows.push((name, alternatives))
+    }
+    rounds := rows.len() + 1
+    for round := 0; round < rounds; round = round + 1 {
+        changed := false
+        for row in rows.clone() {
+            settled := table.get(row.0.clone())
+            if settled.is_some {
+                if settled.value { continue }
+            }
+            any := false
+            for alternative in row.1 {
+                complete := true
+                for ty in alternative {
+                    if !default_of(&table, ty) {
+                        complete = false
+                        break
+                    }
+                }
+                if complete {
+                    any = true
+                    break
+                }
+            }
+            if any {
+                table.put(row.0, true)
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    c.defaults = table
+    c.defaults_ready = true
+}
+
+func require_default(c: &mut Checker, ty: str) err {
+    tree, root, ok := defaults::plan(ty.clone(), &c.imported_aliases, &c.fields, &c.choices)
+    if ok { return noerr }
+    return fail(c, "E001", "cannot construct a finite default for " + ty,
+            "initialize the value explicitly or use a type with a finite default")
+}
+
+func arity(c: &mut Checker, count: int, wanted: int) err {
+    if count == wanted { return noerr }
+    return fail(c, "E004", "expected " + wanted.to_str() + " arguments, found " + count.to_str(),
+            "supply " + wanted.to_str() + " arguments")
+}
+
+func require_sync(c: &mut Checker) err {
+    if c.own_prefix == "std:std_sync::" { return noerr }
+    if has_module(c, "sync", "std/sync", "std/sync") { return noerr }
+    return fail(c, "E007", "std/sync is required here", "add import std/sync")
+}
+
+# ---------------------------------------------------------------------------
+# Facts about nonzero integers and present options
+
+func is_nonzero(c: &mut Checker, id: int) bool {
+    current := stripped(c, id)
+    for step := 0; step < 4096; step = step + 1 {
+        row := node_at(c, current.clone())
+        if row.0 == "unary" && row.1 == "-" {
+            current = stripped(c, row.4[0].clone())
+            continue
+        }
+        if row.0 == "name" {
+            ty, local, found := lookup(c, row.1.clone())
+            if found { return c.nonzero.contains(local) }
+            constant := c.constants.get(row.1.clone())
+            if constant.is_some {
+                zero, known := literal_is_zero(c, constant.value)
+                return known && !zero
+            }
+            return false
+        }
+        zero, known := literal_is_zero(c, current.clone())
+        return known && !zero
+    }
+    return false
+}
+
+func comparison_branches(c: &mut Checker, id: int) Branches {
+    when_true  := c.nonzero.clone()
+    when_false := c.nonzero.clone()
+    row        := stripped_node(c, id)
+    if row.0 != "binary" { return (when_true, when_false) }
+    left  := row.4[0].clone()
+    right := row.4[1].clone()
+    right_zero, right_known := literal_is_zero(c, right.clone())
+    left_zero, left_known := literal_is_zero(c, left.clone())
+    subject := 0
+    if right_known && right_zero {
+        subject = left
+    } else if left_known && left_zero {
+        subject = right
+    } else {
+        return (when_true, when_false)
+    }
+    target := stripped_node(c, subject)
+    if target.0 != "name" { return (when_true, when_false) }
+    ty, local, found := lookup(c, target.1.clone())
+    if !found || !integer(ty) { return (when_true, when_false) }
+    if row.1 == "!=" || row.1 == "<" || row.1 == ">" { when_true = with(when_true, local) }
+    else if row.1 == "==" || row.1 == "<=" || row.1 == ">=" { when_false = with(when_false, local) }
+    return (when_true, when_false)
+}
+
+func assume_presence(c: &mut Checker, condition: int, success: bool) {
+    current := stripped(c, condition)
+    holds   := success
+    for step := 0; step < 4096; step = step + 1 {
+        row     := node_at(c, current.clone())
+        subject := -1
+        if row.0 == "projection" && row.1 == ".is_some" && holds {
+            subject = stripped(c, row.4[0].clone())
+        } else if row.0 == "unary" && row.1 == "!" {
+            current = stripped(c, row.4[0].clone())
+            holds = !holds
+            continue
+        } else if row.0 == "binary" && ((row.1 == "!=" && holds) || (row.1 == "==" && !holds)) {
+            right := stripped_node(c, row.4[1].clone())
+            if right.0 == "projection" && (right.1 == ".none" || right.1 == "::none") {
+                base := stripped_node(c, right.4[0].clone())
+                if base.0 == "name" && base.1 == "opt" && !is_local(c, "opt") {
+                    subject = stripped(c, row.4[0].clone())
+                }
+            }
+        }
+        if subject < 0 { return }
+        target := node_at(c, subject)
+        if target.0 != "name" { return }
+        ty, local, found := lookup(c, target.1)
+        if found && container(ty) == "opt" { c.present = with(c.present.clone(), local) }
+        return
+    }
+}
+
+# ---------------------------------------------------------------------------
+# The task machine
+
+func run(c: &mut Checker) err {
+    for c.tasks.len() > 0 {
+        top := c.tasks.pop()
+        if !top.is_some { break }
+        task    := if top.is_some { top.value } else { ("", 0, "", 0, 0, "") }
+        problem := step(c, task)
+        if problem != noerr { return remap(c) }
+    }
+    return noerr
+}
+
+# A problem leaves through every return that encloses it. A return turns
+# some type mismatches into the seed's missing-err diagnostics.
+func remap(c: &mut Checker) err {
+    problem := c.problem.clone()
+    for index := c.tasks.len() - 1; index >= 0; index = index - 1 {
+        found := c.tasks.get(index.clone())
+        if !found.is_some { continue }
+        task := if found.is_some { found.value } else { ("", 0, "", 0, 0, "") }
+        if task.0 != "remap" || problem.0 != "E001" { continue }
+        if task.5 == "missing-err" && problem.3.starts_with("expected " + task.2 + ", found ") {
+            problem = ("E006", problem.1.clone(), problem.2.clone(),
+                    "return is missing an err value",
+                    "supply the declared return values ending in noerr or error")
+        } else if task.5 == "final-err" && problem.3.starts_with("expected err, found ") {
+            problem = ("E006", problem.1.clone(), problem.2.clone(),
+                    "final return value must be err",
+                    "return noerr on success or error on failure")
+        }
+    }
+    c.problem = problem.clone()
+    return problem_error(problem)
+}
+
+func step(c: &mut Checker, task: Task) err {
+    action := task.0.clone()
+    if action == "expr" { return begin_expression(c, task) }
+    if action == "expression" { return expression(c, task) }
+    if action == "expr-end" { return end_expression(c, task) }
+    if action == "pop" {
+        c.values.pop()
+        return noerr
+    }
+    if action == "stmt" { return statement(c, task.1.clone()) }
+    if action == "stmts" {
+        children := node_at(c, task.1.clone()).4
+        if task.3 < children.len() {
+            push(c, "stmts", task.1.clone(), "", task.3 + 1, 0, "")
+            push(c, "stmt", children[task.3.clone()].clone(), "", 0, 0, "")
+        }
+        return noerr
+    }
+    if action == "push-type" {
+        c.values.push(task.2.clone())
+        return noerr
+    }
+    if action == "remap" { return noerr }
+    if action == "condition" {
+        empty: list<int>
+        c.slots.push((empty.clone(), empty, false))
+        push(c, "condition-end", task.1.clone(), "", 0, 0, "")
+        c.tasks.push(("expr", task.1.clone(), "bool", 0, 0, "branches"))
+        return noerr
+    }
+    if action == "condition-end" {
+        c.values.pop()
+        top := c.slots.pop()
+        empty: list<int>
+        slot := if top.is_some { top.value } else { (empty.clone(), empty, false) }
+        if slot.2 {
+            c.conditions.push((slot.0, slot.1))
+        } else {
+            branches := comparison_branches(c, task.1.clone())
+            c.conditions.push(branches)
+        }
+        return noerr
+    }
+    if action == "block" {
+        begin_scope(c)
+        push(c, "end-scope", 0, "", 0, 0, "")
+        push(c, "stmts", task.1.clone(), "", 0, 0, "")
+        return noerr
+    }
+    if action == "end-scope" {
+        end_scope(c)
+        return noerr
+    }
+    return continuation(c, task)
+}
+
+func begin_expression(c: &mut Checker, task: Task) err {
+    span := c.span.clone()
+    start, end, located := span_of(c, task.1.clone())
+    target := stripped(c, task.1.clone())
+    push(c, "expr-end", target.clone(), task.2.clone(), span.0.clone(), span.1.clone(), "")
+    if located { c.span = (start, end) }
+    push(c, "expression", target, task.2.clone(), 0, 0, task.5.clone())
+    return noerr
+}
+
+func end_expression(c: &mut Checker, task: Task) err {
+    ty := peek(c)
+    if is_tuple(ty.clone()) || container(ty.clone()) != "" {
+        problem := disallow_reference(c, ty.clone(), "E033")
+        if problem != noerr { return problem }
+    }
+    if task.2 != "" && task.2 != ty { return mismatch(c, task.2.clone(), ty) }
+    if task.1 < c.expressions.len() { c.expressions[task.1.clone()] = ty }
+    c.span = (task.3.clone(), task.4.clone())
+    return noerr
+}
+
+func expression(c: &mut Checker, task: Task) err {
+    id       := task.1.clone()
+    expected := task.2.clone()
+    branches := task.5 == "branches"
+    row      := node_at(c, id.clone())
+    kind     := row.0.clone()
+    if kind == "literal" { return literal(c, row.1.clone(), expected) }
+    if kind == "name" { return name_type(c, row.1.clone()) }
+    if kind == "projection" { return field(c, id, expected) }
+    if kind == "call" { return call(c, id, expected) }
+    if kind == "binary" { return binary(c, id, expected, branches) }
+    if kind == "unary" { return unary(c, id, expected, branches) }
+    if kind == "index" {
+        push(c, "index-mid", id, "", 0, 0, "")
+        push_expr(c, row.4[0].clone(), "")
+        return noerr
+    }
+    if kind == "tuple" || kind == "binding-values" { return tuple(c, id, expected) }
+    if kind == "list" {
+        element := ""
+        if container(expected.clone()) == "list" { element = container_args(expected)[0].clone() }
+        push(c, "list-next", id, element, 0, 0, "")
+        return noerr
+    }
+    if kind == "struct" { return structure(c, id) }
+    if kind == "map" { return map_literal(c, id) }
+    if kind == "if-expression" {
+        push(c, "if-mid", id, expected, 0, 0, "")
+        push_condition(c, row.4[0].clone())
+        return noerr
+    }
+    if kind == "case" {
+        push(c, "case-mid", id, expected, 0, 0, "")
+        push_expr(c, row.4[0].clone(), "")
+        return noerr
+    }
+    if kind == "anonymous-function" { return anonymous_function(c, id) }
+    if kind == "type-apply" {
+        return fail(c, "E001", "a channel constructor requires a capacity argument",
+                "call sync::channel<T>(capacity)")
+    }
+    return fail(c, "E001", "cannot check a " + kind + " expression", "rewrite the expression")
+}
+
+func literal(c: &mut Checker, value: str, expected: str) err {
+    if value == "true" || value == "false" {
+        c.values.push("bool")
+    } else if value == "noerr" {
+        c.values.push("err")
+    } else if value.starts_with("\"") {
+        c.values.push("str")
+    } else if value.starts_with("0x") {
+        if expected == "byte" {
+            bytes := value.bytes()
+            index := 2
+            for index < bytes.len() && octet(&bytes, index.clone()) == 0x30 { index = index + 1 }
+            fits := bytes.len() - index <= 2
+            for digit := index; digit < bytes.len(); digit = digit + 1 {
+                octal := octet(&bytes, digit.clone())
+                hex   := (octal >= 0x30 && octal <= 0x39) || (octal >= 0x61 && octal <= 0x66) ||
+                        (octal >= 0x41 && octal <= 0x46)
+                if !hex { fits = false }
+            }
+            if !fits {
+                return fail(c, "E001", "hex literal exceeds byte range",
+                        "use an int or a hexadecimal value from 0x00 to 0xff")
+            }
+            c.values.push("byte")
+        } else {
+            c.values.push("int")
+        }
+    } else if value.contains(".") || value.contains("e") || value.contains("E") {
+        c.values.push("float")
+    } else {
+        c.values.push("int")
+    }
+    return noerr
+}
+
+func name_type(c: &mut Checker, name: str) err {
+    ty, id, found := lookup(c, name.clone())
+    if found {
+        c.values.push(ty)
+        return noerr
+    }
+    function, found := function_get(c, name.clone())
+    if found {
+        c.values.push(function)
+        return noerr
+    }
+    constant := c.constants.get(name.clone())
+    if constant.is_some {
+        constant_id    := graph_find(c, name.clone(), "constant")
+        reference_span := c.span.clone()
+        graph_edge(c, "direct", constant_id.clone(), "", reference_span)
+        known := c.constant_types.get(name.clone())
+        if known.is_some {
+            c.values.push(known.value)
+            return noerr
+        }
+        if c.resolving.len() >= 64 || c.resolving.contains(name.clone()) {
+            return fail(c, "E002", "constant dependency cycle or depth limit at " + name,
+                    "rewrite the constant to depend on a literal or a shallower chain")
+        }
+        save_context(c)
+        c.locals = []
+        c.marks = []
+        c.nonzero = []
+        c.law_goal = false
+        c.resolving.push(name.clone())
+        c.current.push(constant_id)
+        push(c, "constant-end", 0, "", 0, 0, name)
+        push_expr(c, constant.value, "")
+        return noerr
+    }
+    options: list<str>
+    for local in c.locals.clone() { options.push(local.0) }
+    for key in c.constants.keys() { options.push(key) }
+    for key in c.function_names.clone() { options.push(key) }
+    return unknown(c, name, options, "E002", "name")
+}
+
+func tuple(c: &mut Checker, id: int, expected: str) err {
+    children := node_at(c, id.clone()).4
+    components: list<str>
+    if is_tuple(expected.clone()) { components = tuple_items(expected) }
+    contextual := components.len() == children.len()
+    push(c, "tuple-end", id, "", children.len(), 0, "")
+    for index := children.len() - 1; index >= 0; index = index - 1 {
+        component := if contextual { components[index].clone() } else { "" }
+        push_expr(c, children[index].clone(), component)
+    }
+    return noerr
+}
+
+func structure(c: &mut Checker, id: int) err {
+    row  := node_at(c, id.clone())
+    name := row.1.clone()
+    if name == "Duration" && has_time(c) {
+        if row.4.len() == 1 {
+            entry := node_at(c, row.4[0].clone())
+            if node_at(c, entry.4[0].clone()).1 == "nanoseconds" {
+                push(c, "push-type", 0, "Duration", 0, 0, "")
+                push(c, "pop", 0, "", 0, 0, "")
+                push_expr(c, entry.4[1].clone(), "int")
+                return noerr
+            }
+        }
+        return fail(c, "E008", "Duration requires its nanoseconds field",
+                "initialize the nanoseconds field with an integer")
+    }
+    if name.contains("::") {
+        mapped := c.imported_types.get(name.clone())
+        if mapped.is_some {
+            name = mapped.value
+        } else {
+            options := c.declared.keys() + c.imported_types.keys()
+            return unknown(c, name, options, "E002", "struct")
+        }
+    }
+    if !c.fields.get(name.clone()).is_some {
+        options := c.declared.keys() + c.imported_types.keys()
+        return unknown(c, name, options, "E002", "struct")
+    }
+    push(c, "struct-next", id, name, 0, 0, "")
+    return noerr
+}
+
+func struct_field(c: &mut Checker, structure: str, name: str) (str, err) {
+    fields := c.fields.get(structure)
+    names: list<str>
+    if fields.is_some {
+        declared := fields.value
+        for field in declared {
+            if field.0 == name { return field.1, noerr }
+            names.push(field.0)
+        }
+    }
+    return "", unknown(c, name, names, "E008", "field")
+}
+
+func map_literal(c: &mut Checker, id: int) err {
+    row := node_at(c, id.clone())
+    ty, problem := resolve(c, row.4[0].clone())
+    if problem != noerr { return problem }
+    args := container_args(ty.clone())
+    push(c, "push-type", 0, ty, 0, 0, "")
+    for index := row.4.len() - 1; index >= 1; index = index - 1 {
+        entry := node_at(c, row.4[index].clone())
+        push(c, "pop", 0, "", 0, 0, "")
+        push_expr(c, entry.4[1].clone(), args[1].clone())
+        push(c, "pop", 0, "", 0, 0, "")
+        push_expr(c, entry.4[0].clone(), args[0].clone())
+    }
+    return noerr
+}
+
+func unary(c: &mut Checker, id: int, expected: str, branches: bool) err {
+    row     := node_at(c, id.clone())
+    operand := row.4[0].clone()
+    op      := row.1.clone()
+    if op == "!" {
+        if branches {
+            push(c, "not-branches", id, "", 0, 0, "")
+            push_condition(c, operand)
+        } else {
+            push_expr(c, operand, "bool")
+        }
+        return noerr
+    }
+    if op == "-" {
+        push(c, "neg-end", id, "", 0, 0, "")
+        context := if numeric(expected.clone()) { expected } else { "" }
+        push_expr(c, operand, context)
+        return noerr
+    }
+    inner := ""
+    if is_reference(expected.clone()) { inner = reference_inner(expected) }
+    if op == "&mut" {
+        root := place_root(c, operand.clone())
+        if root != "" {
+            invalidate_presence(c, root.clone())
+            ty, local, found := lookup(c, root)
+            if found { c.nonzero = without(c.nonzero.clone(), local) }
+        }
+    }
+    push(c, "ref-end", id, "", 0, 0, op)
+    push_expr(c, operand, inner)
+    return noerr
+}
+
+func binary(c: &mut Checker, id: int, expected: str, branches: bool) err {
+    row   := node_at(c, id.clone())
+    op    := row.1.clone()
+    left  := row.4[0].clone()
+    right := row.4[1].clone()
+    if op == "&&" || op == "||" {
+        flag := if branches { 1 } else { 0 }
+        push(c, "short-end", id.clone(), "", flag, 0, op.clone())
+        push(c, "short-mid", id, "", 0, 0, op)
+        push_condition(c, left)
+        return noerr
+    }
+    comparison := ["<", "<=", ">", ">=", "==", "!="].contains(op)
+    if comparison && kind_of(c, left.clone()) == "literal" && kind_of(c, right.clone()) !=
+            "literal" {
+        push(c, "binary-end", id.clone(), "", 0, 0, "")
+        push(c, "binary-flip", id, "", 0, 0, "")
+        push_expr(c, right, "")
+        return noerr
+    }
+    push(c, "binary-end", id.clone(), "", 0, 0, "")
+    push(c, "binary-right", id, "", 0, 0, "")
+    context := if comparison { "" } else { expected }
+    push_expr(c, left, context)
+    return noerr
+}
+
+func binary_end(c: &mut Checker, id: int) err {
+    row := node_at(c, id.clone())
+    op  := row.1.clone()
+    ty  := take(c)
+    c.values.pop()
+    comparison := ["<", "<=", ">", ">=", "==", "!="].contains(op.clone())
+    if (op == "/" || op == "%") && integer(ty.clone()) && !c.law_goal.clone() && !is_nonzero(c,
+            row.4[1].clone()) {
+        start, end, located := span_of(c, row.4[1].clone())
+        if !located {
+            span := c.span.clone()
+            start = span.0.clone()
+            end = span.1.clone()
+        }
+        return fail_at(c, "E014", start, end, "divisor may be zero",
+                "check the divisor against zero before using / or %")
+    }
+    if op == "==" || op == "!=" {
+        if is_function(ty.clone()) || is_reference(ty.clone()) || ty == "void" {
+            return fail(c, "E001", ty + " does not support equality",
+                    "compare the values or fields instead")
+        }
+        c.values.push("bool")
+        return noerr
+    }
+    if numeric(ty.clone()) || (ty == "str" && ["+", "<", "<=", ">", ">="].contains(op.clone())) ||
+            (container(ty.clone()) == "list" && op == "+") {
+        if comparison { c.values.push("bool") } else { c.values.push(ty) }
+        return noerr
+    }
+    return fail(c, "E001", "operator " + op + " cannot be applied to " + ty,
+            "choose an operator supported by the operand type")
+}
+
+func short_end(c: &mut Checker, task: Task) err {
+    right      := take_condition(c)
+    left       := take_condition(c)
+    when_true  := right.0.clone()
+    when_false := both(left.1.clone(), &right.1)
+    if task.5 == "||" {
+        when_true = both(left.0.clone(), &right.0)
+        when_false = right.1.clone()
+    }
+    c.nonzero = both(when_true.clone(), &when_false)
+    if task.3 == 1 {
+        c.slots.pop()
+        c.slots.push((when_true, when_false, true))
+    }
+    c.values.push("bool")
+    return noerr
+}
+
+# ---------------------------------------------------------------------------
+# Calls, fields and methods
+
+func choice_target(c: &mut Checker, base_id: int) (str, bool) {
+    base := stripped_node(c, base_id)
+    if base.0 == "name" && !is_local(c, base.1.clone()) {
+        variants, is_choice := variants_of(c, base.1.clone())
+        if is_choice { return base.1, true }
+    }
+    if base.0 == "projection" && base.1.starts_with("::") {
+        mod_node := stripped_node(c, base.4[0].clone())
+        if mod_node.0 == "name" && !is_local(c, mod_node.1.clone()) &&
+                c.modules.get(mod_node.1.clone()).is_some {
+            qualified := mod_node.1 + "::" + trim_selector(base.1.clone())
+            mapped    := c.imported_types.get(qualified)
+            if mapped.is_some {
+                variants, is_choice := variants_of(c, mapped.value.clone())
+                if is_choice { return mapped.value, true }
+            }
+        }
+    }
+    return "", false
+}
+
+func call(c: &mut Checker, id: int, expected: str) err {
+    row    := node_at(c, id.clone())
+    callee := stripped(c, row.4[0].clone())
+    head   := node_at(c, callee.clone())
+    args   := row.4.slice(1, row.4.len())
+    push(c, "call-end", id.clone(), "", 0, 0, "")
+    if head.0 == "projection" && (head.1 == "::sprintf" || head.1 == ".sprintf") {
+        base := stripped_node(c, head.4[0].clone())
+        if base.0 == "name" && base.1 == "fmt" && has_module(c, "fmt", "std/fmt", "std/fmt") {
+            if args.len() == 0 {
+                return fail(c, "E004", "sprintf requires a format string",
+                        "pass the format string first")
+            }
+            push(c, "push-type", 0, "(str, err)", 0, 0, "")
+            for index := args.len() - 1; index >= 0; index = index - 1 {
+                push(c, "pop", 0, "", 0, 0, "")
+                context := if index == 0 { "str" } else { "" }
+                push_expr(c, args[index].clone(), context)
+            }
+            return noerr
+        }
+    }
+    if head.0 == "type-apply" {
+        base := stripped_node(c, head.4[0].clone())
+        if base.0 == "projection" && (base.1 == ".channel" || base.1 == "::channel") {
+            receiver := stripped_node(c, base.4[0].clone())
+            if receiver.0 == "name" && receiver.1 == "sync" {
+                problem := require_sync(c)
+                if problem != noerr { return problem }
+                problem = arity(c, args.len(), 1)
+                if problem != noerr { return problem }
+                element, elem_err := resolve(c, head.4[1].clone())
+                if elem_err != noerr { return elem_err }
+                problem = disallow_reference(c, element.clone(), "E033")
+                if problem != noerr { return problem }
+                problem = require_default(c, element.clone())
+                if problem != noerr { return problem }
+                push(c, "push-type", 0, "channel<" + element + ">", 0, 0, "")
+                push(c, "pop", 0, "", 0, 0, "")
+                push_expr(c, args[0].clone(), "int")
+                return noerr
+            }
+        }
+    }
+    spawn := false
+    if head.0 == "name" && head.1 == "spawn" && !is_local(c, "spawn") && !function_known(c,
+            "spawn") {
+        spawn = true
+    }
+    if head.0 == "projection" && (head.1 == ".spawn" || head.1 == "::spawn") {
+        base := stripped_node(c, head.4[0].clone())
+        if base.0 == "name" && base.1 == "sync" && !is_local(c, "sync") { spawn = true }
+    }
+    if spawn {
+        problem := require_sync(c)
+        if problem != noerr { return problem }
+        if args.len() == 0 {
+            return fail(c, "E004", "spawn requires a function", "pass a function and its arguments")
+        }
+        push(c, "spawn-mid", id, "", 0, 0, "")
+        push_expr(c, args[0].clone(), "")
+        return noerr
+    }
+    if head.0 == "call" {
+        inner := stripped_node(c, head.4[0].clone())
+        if inner.0 == "name" && inner.1 == "join" && !is_local(c, "join") && !function_known(c,
+                "join") {
+            return join(c, id, callee, args)
+        }
+    }
+    if head.0 == "name" && head.1 == "error" {
+        if args.len() == 0 {
+            return fail(c, "E004", "error requires a message", "pass a string message to error")
+        }
+        push(c, "push-type", 0, "err", 0, 0, "")
+        for index := args.len() - 1; index >= 0; index = index - 1 {
+            push(c, "pop", 0, "", 0, 0, "")
+            context := if index == 0 { "str" } else { "" }
+            push_expr(c, args[index].clone(), context)
+        }
+        return noerr
+    }
+    if head.0 == "projection" {
+        selector := head.1.clone()
+        member := if selector.starts_with(".") { selector.slice(1, selector.len()) } else { selector.clone() }
+        base := stripped(c, head.4[0].clone())
+        base_row := node_at(c, base.clone())
+        if base_row.0 == "name" && member == "some" && base_row.1 == "opt" && !is_local(c, "opt") {
+            problem := arity(c, args.len(), 1)
+            if problem != noerr { return problem }
+            context := ""
+            if container(expected.clone()) == "opt" { context = container_args(expected)[0].clone() }
+            push(c, "opt-some", id, "", 0, 0, "")
+            push_expr(c, args[0].clone(), context)
+            return noerr
+        }
+        if base_row.0 == "name" && !is_local(c, base_row.1.clone()) {
+            variants, is_choice := variants_of(c, base_row.1.clone())
+            if c.modules.get(base_row.1.clone()).is_some || is_choice {
+                problem := static_field(c, base_row.1.clone(), selector)
+                if problem != noerr { return problem }
+                push(c, "call-typed", id, "", 0, 0, "")
+                return noerr
+            }
+        }
+        qname, qchoice := choice_target(c, base)
+        if qchoice {
+            problem := static_field(c, qname, selector)
+            if problem != noerr { return problem }
+            push(c, "call-typed", id, "", 0, 0, "")
+            return noerr
+        }
+        push(c, "method", id, "", 0, 0, member)
+        push_expr(c, head.4[0].clone(), "")
+        return noerr
+    }
+    push(c, "call-typed", id, "", 0, 0, "")
+    push_expr(c, row.4[0].clone(), "")
+    return noerr
+}
+
+func call_typed(c: &mut Checker, id: int) err {
+    row  := node_at(c, id)
+    args := row.4.slice(1, row.4.len())
+    ty   := take(c)
+    record_call(c, row.4[0].clone(), ty.clone())
+    if !is_function(ty.clone()) {
+        return fail(c, "E001", "a value of type " + ty + " cannot be called",
+                "call a function or a choice constructor")
+    }
+    params  := function_params(ty.clone())
+    problem := arity(c, args.len(), params.len())
+    if problem != noerr { return problem }
+    result := function_result(ty)
+    if result == "" { result = "void" }
+    push(c, "push-type", 0, result, 0, 0, "")
+    for index := args.len() - 1; index >= 0; index = index - 1 {
+        push(c, "pop", 0, "", 0, 0, "")
+        push_expr(c, args[index].clone(), params[index].clone())
+    }
+    return noerr
+}
+
+# After a call, a mutable borrow among its arguments may change any local.
+func call_end(c: &mut Checker, id: int) err {
+    row      := node_at(c, id)
+    operands := row.4.slice(1, row.4.len())
+    callee   := stripped_node(c, row.4[0].clone())
+    if callee.0 == "projection" { operands.push(callee.4[0].clone()) }
+    for operand in operands {
+        target   := stripped(c, operand)
+        recorded := c.expressions.get(target)
+        ty       := if recorded.is_some { recorded.value } else { "" }
+        if ty.starts_with("&mut ") {
+            c.nonzero = []
+            return noerr
+        }
+    }
+    return noerr
+}
+
+# A field of a module or a choice named without a receiver value.
+func static_field(c: &mut Checker, base: str, selector: str) err {
+    name := trim_selector(selector.clone())
+    if c.modules.get(base.clone()).is_some && !(base == "json" && selector.starts_with(".") &&
+            name.starts_with("j")) {
+        return name_type(c, base + "::" + name)
+    }
+    ty, problem := variant_type(c, base, name)
+    if problem != noerr { return problem }
+    c.values.push(ty)
+    return noerr
+}
+
+func trim_selector(selector: str) str {
+    bytes := selector.bytes()
+    index := 0
+    for index < bytes.len() && (octet(&bytes, index.clone()) == 0x2e || octet(&bytes,
+            index.clone()) == 0x3a) {
+        index = index + 1
+    }
+    return selector.slice(index, selector.len())
+}
+
+func field(c: &mut Checker, id: int, expected: str) err {
+    row      := node_at(c, id.clone())
+    selector := row.1.clone()
+    name     := trim_selector(selector.clone())
+    base     := stripped_node(c, row.4[0].clone())
+    if base.0 == "name" && !is_local(c, base.1.clone()) {
+        if base.1 == "opt" {
+            if name == "none" {
+                if container(expected.clone()) == "opt" {
+                    c.values.push(expected)
+                    return noerr
+                }
+                return fail(c, "E001", "cannot infer the type of opt.none",
+                        "add an opt<T> annotation")
+            }
+            if name == "some" {
+                if is_function(expected.clone()) {
+                    ps  := function_params(expected.clone())
+                    res := function_result(expected)
+                    if ps.len() == 1 && res == "opt<" + ps[0].clone() + ">" {
+                        c.values.push(function_text(ps, res))
+                        return noerr
+                    }
+                }
+                return fail(c, "E001", "cannot infer the type of opt.some",
+                        "call opt.some(value) or add a function type annotation")
+            }
+        }
+        variants, is_choice := variants_of(c, base.1.clone())
+        module := c.modules.get(base.1.clone()).is_some
+        if (module && !(base.1 == "json" && selector.starts_with(".") && name.starts_with("j"))) ||
+                is_choice {
+            return static_field(c, base.1.clone(), selector)
+        }
+    }
+    qname, qchoice := choice_target(c, row.4[0].clone())
+    if qchoice {
+        return static_field(c, qname, selector)
+    }
+    push(c, "field-mid", id, "", 0, 0, name)
+    push_expr(c, row.4[0].clone(), "")
+    return noerr
+}
+
+func field_mid(c: &mut Checker, id: int, name: str) err {
+    receiver := take(c)
+    target   := deref(receiver.clone())
+    if c.fields.get(target.clone()).is_some {
+        ty, problem := struct_field(c, target, name)
+        if problem != noerr { return problem }
+        c.values.push(ty)
+        return noerr
+    }
+    if is_tuple(target.clone()) {
+        items    := tuple_items(target)
+        position := tuple_index(name.clone())
+        if position >= 0 && position < items.len() {
+            c.values.push(items[position].clone())
+            return noerr
+        }
+        return fail(c, "E012", "tuple of arity " + items.len().to_str() + " has no field " + name,
+                "use a zero-based tuple index within the tuple's arity")
+    }
+    if container(target.clone()) == "opt" {
+        if name == "is_some" {
+            c.values.push("bool")
+            return noerr
+        }
+        if name == "value" {
+            row  := node_at(c, id)
+            base := stripped_node(c, row.4[0].clone())
+            if base.0 == "name" {
+                ty, local, found := lookup(c, base.1)
+                if found && c.present.contains(local) {
+                    c.values.push(container_args(target)[0].clone())
+                    return noerr
+                }
+            }
+            return fail(c, "E001", "option value may be absent",
+                    "check is_some before accessing value, or match on the option")
+        }
+    }
+    return fail(c, "E008", receiver + " has no field " + name,
+            "use a declared field of the receiver's type")
+}
+
+# A decimal tuple index, or -1.
+func tuple_index(text: str) int {
+    bytes := text.bytes()
+    if bytes.len() == 0 || bytes.len() > 18 { return -1 }
+    for index := 0; index < bytes.len(); index = index + 1 {
+        digit := octet(&bytes, index.clone())
+        if digit < 0x30 || digit > 0x39 { return -1 }
+    }
+    value := text.to_int()
+    if value.is_some { return value.value }
+    return -1
+}
+
+func method(c: &mut Checker, id: int, name: str) err {
+    row      := node_at(c, id.clone())
+    args     := row.4.slice(1, row.4.len())
+    receiver := deref(take(c))
+    params: list<str>
+    result  := ""
+    kind    := container(receiver.clone())
+    element := ""
+    if kind == "list" || kind == "channel" || kind == "handle" || kind == "opt" {
+        element = container_args(receiver.clone())[0].clone()
+    }
+    if name == "to_str" {
+        result = "str"
+    } else if name == "to_byte" && receiver == "int" {
+        result = "opt<byte>"
+    } else if name == "clone" {
+        if !is_reference(receiver.clone()) && !is_function(receiver.clone()) { result = receiver.clone() }
+    } else if kind == "channel" {
+        if name == "send" {
+            params = [element.clone()]
+            result = "err"
+        } else if name == "recv" {
+            result = "(" + element.clone() + ", err)"
+        } else if name == "close" {
+            result = "err"
+        } else if name == "open" {
+            result = "bool"
+        } else if name == "len" {
+            result = "int"
+        }
+    } else if kind == "handle" && name == "join" {
+        if element == "void" {
+            result = "err"
+        } else if fallible(element.clone()) {
+            result = element.clone()
+        } else {
+            result = "(" + element.clone() + ", err)"
+        }
+    } else if kind == "list" {
+        if name == "len" {
+            result = "int"
+        } else if name == "push" {
+            params = [element.clone()]
+            result = "void"
+        } else if name == "pop" || name == "head" {
+            result = "opt<" + element.clone() + ">"
+        } else if name == "get" {
+            params = ["int"]
+            result = "opt<" + element.clone() + ">"
+        } else if name == "contains" {
+            params = [element.clone()]
+            result = "bool"
+        } else if name == "slice" {
+            params = ["int", "int"]
+            result = receiver.clone()
+        } else if name == "reverse" {
+            result = "void"
+        } else if name == "sort" {
+            params = [function_text([element.clone(), element.clone()], "int")]
+            result = "err"
+        } else if name == "sorted_ints" && element == "int" {
+            result = receiver.clone()
+        } else if name == "filter" {
+            params = [function_text([element.clone()], "bool")]
+            result = receiver.clone()
+        } else if name == "sum" && element == "int" {
+            result = "int"
+        } else if name == "map" {
+            problem := arity(c, args.len(), 1)
+            if problem != noerr { return problem }
+            push(c, "list-map", id, element, 0, 0, "")
+            push_expr(c, args[0].clone(), "")
+            return noerr
+        } else if name == "reduce" {
+            problem := arity(c, args.len(), 2)
+            if problem != noerr { return problem }
+            push(c, "list-reduce", id, element, 0, 0, "")
+            push_expr(c, args[0].clone(), "")
+            return noerr
+        }
+    } else if kind == "map" {
+        items := container_args(receiver.clone())
+        key   := items[0].clone()
+        value := items[1].clone()
+        if name == "get" || name == "delete" {
+            params = [key]
+            result = "opt<" + value + ">"
+        } else if name == "put" {
+            params = [key, value]
+            result = "void"
+        } else if name == "keys" {
+            result = "list<" + key + ">"
+        } else if name == "values" {
+            result = "list<" + value + ">"
+        } else if name == "len" {
+            result = "int"
+        }
+    } else if receiver == "str" {
+        if name == "bytes" {
+            result = "list<byte>"
+        } else if name == "len" {
+            result = "int"
+        } else if name == "chars" || name == "split" {
+            if name == "split" { params = ["str"] }
+            result = "list<str>"
+        } else if name == "slice" {
+            params = ["int", "int"]
+            result = "str"
+        } else if name == "contains" || name == "starts_with" || name == "ends_with" {
+            params = ["str"]
+            result = "bool"
+        } else if name == "to_int" {
+            result = "opt<int>"
+        } else if name == "to_float" {
+            result = "opt<float>"
+        } else if name == "to_upper" || name == "to_lower" || name == "trim" {
+            result = "str"
+        } else if name == "repeat" {
+            params = ["int"]
+            result = "str"
+        }
+    }
+    if result == "" {
+        declared := c.fields.get(receiver.clone())
+        if declared.is_some {
+            fields := declared.value
+            for item in fields {
+                if item.0 == name && is_function(item.1.clone()) {
+                    params = function_params(item.1.clone())
+                    res := function_result(item.1.clone())
+                    result = if res == "" { "void" } else { res }
+                    break
+                }
+            }
+        }
+    }
+    if result == "" {
+        return fail(c, "E010", receiver + " has no method " + name,
+                "use a documented method for the receiver's type")
+    }
+    problem := arity(c, args.len(), params.len())
+    if problem != noerr { return problem }
+    push(c, "push-type", 0, result, 0, 0, "")
+    callback := name == "sort" || name == "filter"
+    for index := args.len() - 1; index >= 0; index = index - 1 {
+        if callback && is_function(params[index].clone()) {
+            push(c, "record-call", args[index].clone(), params[index].clone(), 0, 0, "")
+        }
+        push(c, "pop", 0, "", 0, 0, "")
+        push_expr(c, args[index].clone(), params[index].clone())
+    }
+    return noerr
+}
+
+func list_map(c: &mut Checker, element: str) err {
+    ty := take(c)
+    if is_function(ty.clone()) {
+        params := function_params(ty.clone())
+        result := function_result(ty)
+        if params.len() == 1 && params[0] == element && result != "" {
+            c.values.push("list<" + result + ">")
+            return noerr
+        }
+    }
+    return fail(c, "E001", "map requires a function taking one " + element,
+            "pass a function with the list element as its parameter")
+}
+
+func index_mid(c: &mut Checker, id: int) err {
+    row      := node_at(c, id.clone())
+    receiver := take(c)
+    target   := deref(receiver.clone())
+    kind     := container(target.clone())
+    if kind == "list" {
+        push(c, "index-end", id, container_args(target)[0].clone(), 0, 0, "")
+        push_expr(c, row.4[1].clone(), "int")
+        return noerr
+    }
+    if kind == "map" {
+        items := container_args(target)
+        push(c, "push-type", 0, items[1].clone(), 0, 0, "")
+        push(c, "pop", 0, "", 0, 0, "")
+        push_expr(c, row.4[1].clone(), items[0].clone())
+        return noerr
+    }
+    return fail(c, "E001", "cannot index " + receiver, "index a list or map")
+}
+
+func index_end(c: &mut Checker, id: int, element: str) err {
+    c.values.pop()
+    row   := node_at(c, id)
+    index := stripped_node(c, row.4[1].clone())
+    base  := stripped_node(c, row.4[0].clone())
+    if index.0 == "literal" && base.0 == "list" {
+        position := tuple_index(index.1.clone())
+        if position >= 0 && position >= base.4.len() {
+            return fail(c, "E009", "index " + index.1 + " is outside a list of length " +
+                    base.4.len().to_str(),
+                    "use an in-bounds index or use get")
+        }
+    }
+    c.values.push(element)
+    return noerr
+}
+
+func join(c: &mut Checker, id: int, callee: int, input: list<int>) err {
+    problem := arity(c, input.len(), 1)
+    if problem != noerr { return problem }
+    steps := node_at(c, callee.clone()).4
+    if steps.len() <= 1 {
+        return fail(c, "E004", "join requires at least one step",
+                "supply one or more fallible functions")
+    }
+    c.joins.push(("", "", ["join expansion (input evaluated once):"]))
+    push(c, "join-step", id, "", 0, callee, "")
+    return noerr
+}
+
+func join_step(c: &mut Checker, task: Task) err {
+    callee := node_at(c, task.4.clone()).4
+    steps  := callee.slice(1, callee.len())
+    index  := task.3.clone()
+    top    := c.joins.pop()
+    if !top.is_some { return fail(c, "E001", "internal join state", "report this checker bug") }
+    lines: list<str>
+    state := if top.is_some { top.value } else { ("", "", lines) }
+    if index > 0 {
+        ty     := take(c)
+        number := index.to_str()
+        if !is_function(ty.clone()) || function_result(ty.clone()) == "" {
+            return fail(c, "E001", "join step " + number + " is not a fallible function",
+                    "supply a function taking one value and returning (value, err)")
+        }
+        params := function_params(ty.clone())
+        result := function_result(ty.clone())
+        if !is_tuple(result.clone()) {
+            return fail(c, "E001", "join step " + number + " does not return a pair",
+                    "return a value followed by err")
+        }
+        items := tuple_items(result)
+        if params.len() != 1 || items.len() != 2 || items[1] != "err" {
+            return fail(c, "E001", "join step " + number + " has incompatible type " + ty,
+                    "supply a function taking one value and returning (value, err)")
+        }
+        if state.0 != "" {
+            if state.0 != params[0] { return mismatch(c, params[0].clone(), state.0.clone()) }
+        } else {
+            state.1 = params[0].clone()
+        }
+        if state.0 != "" && state.0 != items[0] { return mismatch(c, state.0.clone(), items[0].clone()) }
+        record_call(c, steps[index - 1].clone(), ty.clone())
+        step_node := stripped_node(c, steps[index - 1].clone())
+        name := if step_node.0 == "name" { step_node.1.clone() } else { "step " + number.clone() }
+        source := if index == 1 { "input" } else { "value" + (index - 1).to_str() }
+        state.2.push("    value" + number.clone() + ", err" + number.clone() + " := " + name + "(" +
+                source + ")")
+        state.2.push("    if err" + number.clone() + " != noerr { return value" + number.clone() +
+                ", err" + number + " }")
+        state.0 = items[0].clone()
+    }
+    c.joins.push(state.clone())
+    if index < steps.len() {
+        push(c, "join-step", task.1.clone(), "", index + 1, task.4.clone(), "")
+        push_expr(c, steps[index].clone(), "")
+        return noerr
+    }
+    state.2.push("    return value" + steps.len().to_str() + ", noerr")
+    c.joins.pop()
+    c.joins.push(state.clone())
+    row := node_at(c, task.1.clone())
+    push(c, "join-end", 0, "", 0, 0, "")
+    push_expr(c, row.4[1].clone(), state.1)
+    return noerr
+}
+
+func join_end(c: &mut Checker) err {
+    c.values.pop()
+    top := c.joins.pop()
+    if !top.is_some { return fail(c, "E001", "internal join state", "report this checker bug") }
+    lines: list<str>
+    state := if top.is_some { top.value } else { ("", "", lines) }
+    for line in state.2 { c.expansions.push(line) }
+    c.values.push("(" + state.0 + ", err)")
+    return noerr
+}
+
+func spawn_mid(c: &mut Checker, id: int) err {
+    row  := node_at(c, id.clone())
+    args := row.4.slice(2, row.4.len())
+    ty   := take(c)
+    if !is_function(ty.clone()) {
+        return fail(c, "E001", "spawn requires a callable function",
+                "pass a function name or an anonymous function without captures")
+    }
+    params  := function_params(ty.clone())
+    problem := arity(c, args.len(), params.len())
+    if problem != noerr { return problem }
+    push(c, "spawn-end", id, ty, 0, 0, "")
+    for index := args.len() - 1; index >= 0; index = index - 1 {
+        push(c, "pop", 0, "", 0, 0, "")
+        push_expr(c, args[index].clone(), params[index].clone())
+        push(c, "no-reference", 0, params[index].clone(), 0, 0, "")
+    }
+    return noerr
+}
+
+func spawn_end(c: &mut Checker, ty: str) err {
+    result := function_result(ty)
+    if result != "" {
+        if is_tuple(result.clone()) && fallible(result.clone()) {
+            items := tuple_items(result.clone())
+            if items.len() == 2 {
+                problem := require_default(c, items[0].clone())
+                if problem != noerr { return problem }
+            } else {
+                return fail(c, "E004",
+                        "a spawned fallible function must return err or (value, err)",
+                        "group multiple result values in a tuple")
+            }
+        } else if result != "err" {
+            problem := require_default(c, result.clone())
+            if problem != noerr { return problem }
+        }
+    }
+    if result == "" { result = "void" }
+    c.values.push("handle<" + result + ">")
+    return noerr
+}
+
+# ---------------------------------------------------------------------------
+# Conditional and case expressions
+
+func case_mid(c: &mut Checker, id: int, expected: str) err {
+    ty := take(c)
+    if is_reference(ty.clone()) {
+        return fail(c, "E039", "cannot move a choice payload out of a borrow",
+                "match on a clone or pass in an owned choice")
+    }
+    target := deref(ty.clone())
+    variants: list<Variant>
+    known := false
+    none: list<str>
+    if target == "bool" {
+        variants = [("true", none.clone()), ("false", none.clone())]
+        known = true
+    } else if container(target.clone()) == "opt" {
+        variants = [("none", none.clone()), ("some", container_args(target.clone()))]
+        known = true
+    } else if !is_tuple(target.clone()) && !is_function(target.clone()) &&
+            container(target.clone()) == "" {
+        found, is_choice := variants_of(c, target.clone())
+        variants = found
+        known = is_choice
+    }
+    if !known {
+        return fail(c, "E001", "cannot case-analyze " + ty, "match a bool, opt, or choice value")
+    }
+    seen: list<str>
+    c.cases.push((variants, seen, expected, c.nonzero.clone(), c.nonzero.clone()))
+    push(c, "case-arm", id, "", 0, 0, "")
+    return noerr
+}
+
+func case_arm(c: &mut Checker, id: int, index: int) err {
+    row := node_at(c, id.clone())
+    top := c.cases.pop()
+    if !top.is_some { return fail(c, "E001", "internal case state", "report this checker bug") }
+    variants: list<Variant>
+    names: list<str>
+    empty: list<int>
+    state := if top.is_some { top.value } else { (variants, names, "", empty.clone(), empty) }
+    if index > 0 {
+        arm := take(c)
+        end_scope(c)
+        current := c.nonzero.clone()
+        state.4 = both(state.4.clone(), &current)
+        state.2 = arm
+    }
+    if index + 1 >= row.4.len() {
+        c.nonzero = state.4.clone()
+        for variant in state.0.clone() {
+            if !state.1.contains(variant.0.clone()) {
+                return fail(c, "E013", "match is missing variant " + variant.0.clone(),
+                        "add an arm for " + variant.0)
+            }
+        }
+        c.values.push(state.2)
+        return noerr
+    }
+    entry   := node_at(c, row.4[index + 1].clone())
+    pattern := stripped_node(c, entry.4[0].clone())
+    head    := pattern.clone()
+    arguments: list<int>
+    if pattern.0 == "call" {
+        head = stripped_node(c, pattern.4[0].clone())
+        arguments = pattern.4.slice(1, pattern.4.len())
+    }
+    if head.0 != "name" && head.0 != "literal" {
+        return fail(c, "E013", "invalid case pattern", "write a variant with names for its payload")
+    }
+    variant := head.1.clone()
+    payload: list<str>
+    found := false
+    for candidate in state.0.clone() {
+        if candidate.0 == variant {
+            payload = candidate.1
+            found = true
+            break
+        }
+    }
+    if !found { return unknown(c, variant, variant_names(&state.0), "E013", "variant") }
+    if state.1.contains(variant.clone()) { return duplicate(c, variant) }
+    if arguments.len() != payload.len() {
+        return fail(c, "E013", "variant " + variant + " takes " + payload.len().to_str() +
+                " fields",
+                "bind one name per variant field")
+    }
+    names: list<str>
+    for argument in arguments {
+        bound := stripped_node(c, argument)
+        if bound.0 != "name" {
+            return fail(c, "E013", "variant payload must bind a name",
+                    "replace the payload pattern with a name")
+        }
+        if names.contains(bound.1.clone()) { return duplicate(c, bound.1) }
+        names.push(bound.1)
+    }
+    c.nonzero = state.3.clone()
+    begin_scope(c)
+    for name, position in names { bind_local(c, name, payload[position].clone()) }
+    state.1.push(variant)
+    output := state.2.clone()
+    c.cases.push(state)
+    push(c, "case-arm", id, "", index + 1, 0, "")
+    push_expr(c, entry.4[1].clone(), output)
+    return noerr
+}
+
+func anonymous_function(c: &mut Checker, id: int) err {
+    row         := node_at(c, id.clone())
+    parameters  := node_at(c, row.4[0].clone()).4
+    result_node := row.4[1].clone()
+    if node_at(c, result_node.clone()).0 == "no-result" { result_node = -1 }
+    ty, problem := signature(c, parameters.clone(), result_node)
+    if problem != noerr { return problem }
+    label := "anonymous function at byte " + c.span.0.to_str()
+    graph := graph_add(c, label, ty.clone(), "anonymous")
+    c.anonymous.push((row.2.clone(), graph.clone()))
+    c.current.push(graph)
+    begin_function(c, parameters, ty.clone())
+    push(c, "push-type", 0, ty.clone(), 0, 0, "")
+    push(c, "function-end", 0, "", 0, 0, "")
+    push(c, "control", id.clone(), ty.clone(), 2, id.clone(), "body")
+    push(c, "stmts", id, "", 2, 0, "")
+    return noerr
+}
+
+func begin_function(c: &mut Checker, parameters: list<int>, ty: str) {
+    save_context(c)
+    c.locals = []
+    c.marks = []
+    c.present = []
+    c.nonzero = []
+    c.law_goal = false
+    begin_scope(c)
+    params := function_params(ty.clone())
+    names  := parameter_names(c, parameters)
+    for name, index in names { bind_local(c, name, params[index].clone()) }
+    result := function_result(ty)
+    if result == "" { result = "void" }
+    c.result = result
+}
+
+# ---------------------------------------------------------------------------
+# Statements
+
+# A binding's names, annotation node (-1 for none) and value node (-1 for none).
+func binding_parts(c: &mut Checker, id: int) (list<str>, int, int) {
+    row := node_at(c, id)
+    names: list<str>
+    if row.0 == "bind" {
+        names.push(row.1.clone())
+        return names, -1, row.4[0].clone()
+    }
+    if row.0 == "typed-binding" {
+        names.push(row.1.clone())
+        value := if row.4.len() > 1 { row.4[1].clone() } else { -1 }
+        return names, row.4[0].clone(), value
+    }
+    last := row.4.len() - 1
+    for index := 0; index < last; index = index + 1 { names.push(node_at(c, row.4[index].clone()).1) }
+    values_id := row.4[last].clone()
+    values    := node_at(c, values_id.clone()).4
+    value     := if values.len() == 1 { values[0].clone() } else { values_id }
+    return names, -1, value
+}
+
+func statement(c: &mut Checker, id: int) err {
+    row  := node_at(c, id.clone())
+    kind := row.0.clone()
+    if kind == "bind" || kind == "binding-group" || kind == "typed-binding" {
+        names, annotation, value := binding_parts(c, id.clone())
+        expected := ""
+        if annotation >= 0 {
+            resolved, problem := resolve(c, annotation)
+            if problem != noerr { return problem }
+            expected = resolved
+        }
+        push(c, "bind-end", id, "", 0, 0, "")
+        if value >= 0 { push_expr(c, value, expected) } else { c.values.push(expected) }
+        return noerr
+    }
+    if kind == "expression-statement" {
+        push(c, "pop", 0, "", 0, 0, "")
+        push_expr(c, row.4[0].clone(), "")
+        return noerr
+    }
+    if kind == "assign" { return assign(c, id) }
+    if kind == "if" {
+        push(c, "if-statement-mid", id, "", 0, 0, "")
+        push_condition(c, row.4[0].clone())
+        return noerr
+    }
+    if kind == "for" { return loop_statement(c, id) }
+    if kind == "return" { return returns(c, row.4) }
+    return noerr
+}
+
+func bind_end(c: &mut Checker, id: int) err {
+    names, annotation, value := binding_parts(c, id.clone())
+    ty := take(c)
+    if ty == "void" {
+        return fail(c, "E001", "cannot bind a result of type void",
+                "call the function as a statement")
+    }
+    types: list<str>
+    if names.len() == 1 {
+        types.push(ty)
+    } else if is_tuple(ty.clone()) && tuple_items(ty.clone()).len() == names.len() {
+        types = tuple_items(ty)
+    } else {
+        return fail(c, "E004", names.len().to_str() + " binding names do not match " + ty,
+                "bind the value to one name or use one name per tuple element")
+    }
+    for item in types.clone() {
+        if is_reference(item.clone()) {
+            if value < 0 {
+                return fail(c, "E033", "a reference requires an owner",
+                        "initialize the binding with a borrow of a local value")
+            }
+            problem := disallow_reference(c, reference_inner(item), "E033")
+            if problem != noerr { return problem }
+        } else {
+            problem := disallow_reference(c, item, "E033")
+            if problem != noerr { return problem }
+        }
+    }
+    if value < 0 {
+        problem := require_default(c, types[0].clone())
+        if problem != noerr { return problem }
+    }
+    nonzero := false
+    if names.len() == 1 && integer(types[0].clone()) && value >= 0 { nonzero = is_nonzero(c, value.clone()) }
+    seen: list<str>
+    for name, index in names {
+        if seen.contains(name.clone()) { return duplicate(c, name) }
+        seen.push(name.clone())
+        bind_local(c, name, types[index].clone())
+    }
+    if nonzero { c.nonzero = with(c.nonzero.clone(), c.next_local.clone() - 1) }
+    joined := ""
+    for item, position in types {
+        joined = if position == 0 { item } else { joined + "|" + item }
+    }
+    if id < c.bindings.len() { c.bindings[id.clone()] = joined }
+    return noerr
+}
+
+# ---------------------------------------------------------------------------
+# The call graph
+
+func graph_add(c: &mut Checker, name: str, ty: str, kind: str) int {
+    id := c.graph_names.len()
+    c.graph_names.push(name)
+    c.graph_types.push(ty)
+    c.graph_kinds.push(kind)
+    return id
+}
+
+# The graph id of a named function or constant, or -1.
+func graph_find(c: &mut Checker, name: str, kind: str) int {
+    for index := 0; index < c.graph_names.len(); index = index + 1 {
+        found := c.graph_names.get(index.clone())
+        if found.is_some {
+            if found.value == name {
+                recorded := c.graph_kinds.get(index.clone())
+                if recorded.is_some { if recorded.value == kind { return index } }
+            }
+        }
+    }
+    return -1
+}
+
+func current_function(c: &mut Checker) int {
+    top := c.current.get(c.current.len() - 1)
+    if top.is_some { return top.value }
+    return -1
+}
+
+func graph_edge(c: &mut Checker, kind: str, target: int, text: str, span: (int, int)) {
+    caller := current_function(c)
+    if caller < 0 { return }
+    c.graph_edges.push((caller, kind, target, text, span.0, span.1))
+}
+
+# Record a call of callee, whose type is ty, from the current function.
+func record_call(c: &mut Checker, callee: int, ty: str) {
+    if current_function(c) < 0 { return }
+    start, end, located := span_of(c, callee.clone())
+    span := if located { (start, end) } else { c.span.clone() }
+    node := stripped_node(c, callee)
+    if node.0 == "name" && !is_local(c, node.1.clone()) {
+        id := graph_find(c, node.1.clone(), "function")
+        if id >= 0 {
+            graph_edge(c, "direct", id, "", span)
+            return
+        }
+        if function_known(c, node.1.clone()) { return }
+        graph_edge(c, "signature", 0, ty, span)
+        return
+    }
+    if node.0 == "anonymous-function" {
+        target := -1
+        for row in c.anonymous.clone() {
+            if row.0 == node.2 { target = row.1 }
+        }
+        graph_edge(c, "direct", target, "", span)
+        return
+    }
+    if node.0 == "projection" {
+        base := stripped_node(c, node.4[0].clone())
+        if base.0 != "name" {
+            fallback := c.span.clone()
+            graph_edge(c, "signature", 0, ty, fallback)
+            return
+        }
+        if is_local(c, base.1.clone()) {
+            graph_edge(c, "signature", 0, ty, span)
+            return
+        }
+        path := c.modules.get(base.1.clone())
+        if path.is_some {
+            key := c.keys.get(path.value)
+            if key.is_some {
+                prefix := key.value + "::"
+                member := node.1.clone()
+                for member.starts_with(".") || member.starts_with(":") { member = member.slice(1, member.len()) }
+                graph_edge(c, "external", 0, prefix + member, span)
+                return
+            }
+            return
+        }
+        variants, is_choice := variants_of(c, base.1.clone())
+        if is_choice { return }
+    }
+    graph_edge(c, "signature", 0, ty, span)
+}
+
+# Run the ownership checks on a function body after its control flow.
+func ownership_check(
+    c:        &mut Checker,
+    mode:     str,
+    owner:    int,
+    first:    int,
+    function: int,
+    ty:       str
+) err {
+    parameter_list := node_at(c, function).4[0].clone()
+    parameters     := node_at(c, parameter_list).4
+    names          := parameter_names(c, parameters)
+    outcome        := ownership::check(&c.nodes, &c.spans, &c.expressions, &c.bindings, names,
+            function_params(ty),
+            mode, owner, first, c.span.clone())
+    if outcome.0 == "" { return noerr }
+    c.problem = outcome
+    return error("ownership")
+}
+
+# Run the control-flow checks on a body the checker has just checked.
+func control_check(c: &mut Checker, mode: str, owner: int, first: int) err {
+    outcome := control::check(&c.nodes, &c.spans, &c.expressions, &c.bindings, mode, owner, first,
+            c.result.clone(), c.span.clone())
+    if outcome.0 == "" { return noerr }
+    c.problem = outcome
+    return error("control")
+}
+
+func assign(c: &mut Checker, id: int) err {
+    row    := node_at(c, id.clone())
+    target := row.4[0].clone()
+    base   := place_root(c, target.clone())
+    if base != "" && !is_local(c, base.clone()) && c.constants.get(base.clone()).is_some {
+        return fail(c, "E001", "cannot assign to constant " + base,
+                "copy the value into a local variable and assign to that variable")
+    }
+    indexed := indexed_place(c, target.clone())
+    flag    := 0
+    if indexed {
+        c.saved.push(c.nonzero.clone())
+        c.nonzero = []
+        flag = 1
+    }
+    push(c, "assign-end", id.clone(), "", flag.clone(), 0, "")
+    push(c, "assign-mid", id, "", flag, 0, "")
+    push_expr(c, target, "")
+    return noerr
+}
+
+func assign_mid(c: &mut Checker, id: int, indexed: bool) err {
+    ty := peek(c)
+    if indexed {
+        top := c.saved.pop()
+        if top.is_some { c.nonzero = top.value }
+    }
+    value := node_at(c, id).4[1].clone()
+    push_expr(c, value, ty)
+    return noerr
+}
+
+func assign_end(c: &mut Checker, id: int, indexed: bool) err {
+    c.values.pop()
+    ty  := take(c)
+    row := node_at(c, id)
+    if indexed { c.nonzero = [] }
+    base := place_root(c, row.4[0].clone())
+    invalidate_presence(c, base.clone())
+    local_type, local, found := lookup(c, base)
+    if found {
+        if is_reference(local_type) {
+            c.nonzero = []
+        } else if integer(ty) && kind_of(c, row.4[0].clone()) == "name" && is_nonzero(c,
+                row.4[1].clone()) {
+            c.nonzero = with(c.nonzero.clone(), local)
+        } else {
+            c.nonzero = without(c.nonzero.clone(), local)
+        }
+    }
+    return noerr
+}
+
+func loop_statement(c: &mut Checker, id: int) err {
+    row   := node_at(c, id.clone())
+    count := row.4.len()
+    body  := row.4[count - 1].clone()
+    c.present = []
+    c.nonzero = []
+    begin_scope(c)
+    push(c, "for-end", 0, "", 0, 0, "")
+    push(c, "block", body, "", 0, 0, "")
+    if count == 1 { return noerr }
+    first := node_at(c, row.4[0].clone())
+    if first.0 == "range-name" {
+        push(c, "range-end", id, "", 0, 0, "")
+        push_expr(c, row.4[count - 2].clone(), "")
+        return noerr
+    }
+    if count == 2 {
+        push(c, "loop-condition", 0, "", 0, 0, "")
+        push_condition(c, row.4[0].clone())
+        return noerr
+    }
+    init      := row.4[0].clone()
+    condition := row.4[1].clone()
+    post      := row.4[2].clone()
+    push(c, "loop-counted", 0, "", 0, 0, "")
+    if node_at(c, post.clone()).0 != "omitted" {
+        push(c, "stmt", post, "", 0, 0, "")
+        push(c, "clear-nonzero", 0, "", 0, 0, "")
+    }
+    if node_at(c, condition.clone()).0 != "omitted" {
+        push_condition(c, condition)
+    } else {
+        push(c, "no-condition", 0, "", 0, 0, "")
+    }
+    push(c, "clear-nonzero", 0, "", 0, 0, "")
+    if node_at(c, init.clone()).0 != "omitted" { push(c, "stmt", init, "", 0, 0, "") }
+    return noerr
+}
+
+func range_end(c: &mut Checker, id: int) err {
+    range := take(c)
+    if is_reference(range.clone()) {
+        return fail(c, "E039", "cannot move range elements out of a borrow",
+                "clone the collection or pass in an owned collection")
+    }
+    row := node_at(c, id)
+    names: list<str>
+    for index := 0; index < row.4.len() - 2; index = index + 1 { names.push(node_at(c, row.4[index].clone()).1) }
+    target := deref(range.clone())
+    kind   := container(target.clone())
+    types: list<str>
+    if kind == "list" {
+        types = [container_args(target)[0].clone(), "int"]
+    } else if kind == "map" {
+        types = container_args(target)
+    } else if kind == "channel" && names.len() == 1 {
+        types = container_args(target)
+    } else {
+        return fail(c, "E001", "cannot range over " + range,
+                "range over a list, map, or channel (with one binding for a channel)")
+    }
+    if names.len() == 2 && names[0] == names[1] { return duplicate(c, names[0].clone()) }
+    for name, index in names {
+        if index < types.len() { bind_local(c, name, types[index].clone()) }
+    }
+    return noerr
+}
+
+func returns(c: &mut Checker, values: list<int>) err {
+    result  := c.result.clone()
+    failing := fallible(result.clone())
+    if failing && values.len() == 0 {
+        return fail(c, "E006", "return is missing an err value",
+                "return noerr on success or error on failure")
+    }
+    if values.len() == 0 && result == "void" { return noerr }
+    if values.len() == 1 {
+        push(c, "pop", 0, "", 0, 0, "")
+        remapping := if failing { "missing-err" } else { "" }
+        push(c, "remap", 0, result.clone(), 0, 0, remapping)
+        push_expr(c, values[0].clone(), result)
+        return noerr
+    }
+    items: list<str>
+    if is_tuple(result.clone()) { items = tuple_items(result.clone()) }
+    if is_tuple(result.clone()) && items.len() == values.len() {
+        for index := values.len() - 1; index >= 0; index = index - 1 {
+            item := items[index].clone()
+            push(c, "pop", 0, "", 0, 0, "")
+            remapping := if item == "err" { "final-err" } else { "" }
+            push(c, "remap", 0, item.clone(), 0, 0, remapping)
+            push_expr(c, values[index].clone(), item)
+        }
+        return noerr
+    }
+    if failing && is_tuple(result.clone()) && items.len() == values.len() + 1 {
+        return fail(c, "E006", "return is missing its final err value",
+                "append noerr on success or error on failure")
+    }
+    return fail(c, "E004", "cannot return " + values.len().to_str() + " values as " +
+            result.clone(),
+            "return values matching " + result)
+}
+
+# ---------------------------------------------------------------------------
+# Continuations
+
+func continuation(c: &mut Checker, task: Task) err {
+    action := task.0.clone()
+    id     := task.1.clone()
+    if action == "binary-right" {
+        right    := node_at(c, id).4[1].clone()
+        expected := peek(c)
+        push_expr(c, right, expected)
+        return noerr
+    }
+    if action == "binary-flip" {
+        left     := node_at(c, id).4[0].clone()
+        expected := peek(c)
+        push_expr(c, left, expected)
+        return noerr
+    }
+    if action == "binary-end" { return binary_end(c, id) }
+    if action == "call-end" { return call_end(c, id) }
+    if action == "call-typed" { return call_typed(c, id) }
+    if action == "method" { return method(c, id, task.5.clone()) }
+    if action == "field-mid" { return field_mid(c, id, task.5.clone()) }
+    if action == "index-mid" { return index_mid(c, id) }
+    if action == "index-end" { return index_end(c, id, task.2.clone()) }
+    if action == "tuple-end" {
+        count := c.values.len()
+        items := c.values.slice(count - task.3.clone(), count.clone())
+        c.values = c.values.slice(0, count - task.3.clone())
+        c.values.push(tuple_text(items))
+        return noerr
+    }
+    if action == "list-next" {
+        children := node_at(c, id.clone()).4
+        element  := task.2.clone()
+        if task.3 > 0 { element = take(c) }
+        if task.3 == children.len() {
+            if element == "" {
+                return fail(c, "E001", "cannot infer the element type of an empty list",
+                        "add a list<T> annotation or a first element")
+            }
+            c.values.push("list<" + element + ">")
+            return noerr
+        }
+        push(c, "list-next", id, "", task.3 + 1, 0, "")
+        push_expr(c, children[task.3.clone()].clone(), element)
+        return noerr
+    }
+    if action == "struct-next" {
+        row   := node_at(c, id.clone())
+        sname := if task.2 != "" { task.2.clone() } else { row.1.clone() }
+        index := task.3.clone()
+        if index > 0 { c.values.pop() }
+        if index == row.4.len() {
+            fields := c.fields.get(sname.clone())
+            if fields.is_some {
+                listed := fields.value
+                for declared in listed {
+                    initialized := false
+                    for entry in row.4.clone() {
+                        if first_name(c, entry) == declared.0 { initialized = true }
+                    }
+                    if !initialized {
+                        return fail(c, "E008", "missing field " + declared.0.clone() + " of " +
+                                row.1.clone(),
+                                "initialize " + declared.0)
+                    }
+                }
+            }
+            c.values.push(sname)
+            return noerr
+        }
+        entry := node_at(c, row.4[index.clone()].clone())
+        name  := node_at(c, entry.4[0].clone()).1
+        for earlier := 0; earlier < index; earlier = earlier + 1 {
+            if first_name(c, row.4[earlier.clone()].clone()) == name {
+                return duplicate(c, name)
+            }
+        }
+        ty, problem := struct_field(c, sname.clone(), name)
+        if problem != noerr { return problem }
+        push(c, "struct-next", id, sname, index + 1, 0, "")
+        push_expr(c, entry.4[1].clone(), ty)
+        return noerr
+    }
+    if action == "not-branches" {
+        inner := take_condition(c)
+        c.slots.pop()
+        c.slots.push((inner.1, inner.0, true))
+        c.values.push("bool")
+        return noerr
+    }
+    if action == "neg-end" {
+        ty := peek(c)
+        if !numeric(ty.clone()) { return mismatch(c, "int", ty) }
+        return noerr
+    }
+    if action == "ref-end" {
+        inner  := take(c)
+        prefix := if task.5 == "&mut" { "&mut " } else { "&" }
+        c.values.push(prefix + inner)
+        return noerr
+    }
+    if action == "short-mid" {
+        top := c.conditions.get(c.conditions.len() - 1)
+        empty: list<int>
+        left := if top.is_some { top.value } else { (empty.clone(), empty) }
+        c.nonzero = if task.5 == "&&" { left.0 } else { left.1 }
+        right := node_at(c, id).4[1].clone()
+        push_condition(c, right)
+        return noerr
+    }
+    if action == "short-end" { return short_end(c, task) }
+    if action == "opt-some" {
+        inner := take(c)
+        c.values.push("opt<" + inner + ">")
+        return noerr
+    }
+    if action == "list-map" {
+        problem := list_map(c, task.2.clone())
+        if problem != noerr { return problem }
+        mapped := container_args(peek(c))[0].clone()
+        mapper := node_at(c, id.clone()).4[1].clone()
+        record_call(c, mapper, function_text([task.2.clone()], mapped))
+        return noerr
+    }
+    if action == "record-call" {
+        record_call(c, id.clone(), task.2.clone())
+        return noerr
+    }
+    if action == "list-reduce" {
+        initial  := peek(c)
+        callback := function_text([initial.clone(), task.2.clone()], initial)
+        reducer  := node_at(c, id).4[2].clone()
+        push(c, "record-call", reducer.clone(), callback.clone(), 0, 0, "")
+        push(c, "pop", 0, "", 0, 0, "")
+        push_expr(c, reducer, callback)
+        return noerr
+    }
+    if action == "if-mid" || action == "if-statement-mid" {
+        condition := take_condition(c)
+        row       := node_at(c, id.clone())
+        incoming  := c.present.clone()
+        c.nonzero = condition.0
+        assume_presence(c, row.4[0].clone(), true)
+        c.facts.push((incoming, condition.1))
+        if action == "if-mid" {
+            push(c, "if-else", id, task.2.clone(), 0, 0, "")
+            push_expr(c, row.4[1].clone(), task.2.clone())
+        } else {
+            push(c, "if-statement-else", id, "", 0, 0, "")
+            push(c, "block", row.4[1].clone(), "", 0, 0, "")
+        }
+        return noerr
+    }
+    if action == "if-else" || action == "if-statement-else" {
+        row := node_at(c, id.clone())
+        yes := ""
+        if action == "if-else" { yes = take(c) }
+        facts     := take_facts(c)
+        yes_facts := c.present.clone()
+        c.present = facts.0
+        yes_nonzero := c.nonzero.clone()
+        c.nonzero = facts.1
+        assume_presence(c, row.4[0].clone(), false)
+        c.facts.push((yes_facts, yes_nonzero))
+        if action == "if-else" {
+            push(c, "if-end", id, "", 0, 0, "")
+            push_expr(c, row.4[2].clone(), yes)
+        } else {
+            push(c, "if-statement-end", id, "", 0, 0, "")
+            if row.4.len() > 2 { push(c, "block", row.4[2].clone(), "", 0, 0, "") }
+        }
+        return noerr
+    }
+    if action == "if-end" {
+        facts := take_facts(c)
+        c.present = both(c.present.clone(), &facts.0)
+        c.nonzero = both(c.nonzero.clone(), &facts.1)
+        return noerr
+    }
+    if action == "if-statement-end" {
+        facts := take_facts(c)
+        row   := node_at(c, id)
+        c.present = both(c.present.clone(), &facts.0)
+        if row.4.len() > 2 && block_exits(c, row.4[2].clone()) {
+            c.nonzero = facts.1
+        } else if !block_exits(c, row.4[1].clone()) {
+            c.nonzero = both(c.nonzero.clone(), &facts.1)
+        }
+        return noerr
+    }
+    if action == "case-mid" { return case_mid(c, id, task.2.clone()) }
+    if action == "case-arm" { return case_arm(c, id, task.3.clone()) }
+    if action == "bind-end" { return bind_end(c, id) }
+    if action == "assign-mid" { return assign_mid(c, id, task.3 == 1) }
+    if action == "assign-end" { return assign_end(c, id, task.3 == 1) }
+    if action == "for-end" {
+        end_scope(c)
+        c.present = []
+        c.nonzero = []
+        return noerr
+    }
+    if action == "range-end" { return range_end(c, id) }
+    if action == "loop-condition" {
+        c.nonzero = take_condition(c).0
+        return noerr
+    }
+    if action == "clear-nonzero" {
+        c.nonzero = []
+        return noerr
+    }
+    if action == "no-condition" {
+        empty: list<int>
+        c.conditions.push((empty.clone(), empty))
+        return noerr
+    }
+    if action == "loop-counted" {
+        c.nonzero = take_condition(c).0
+        return noerr
+    }
+    if action == "control" {
+        flow := control_check(c, task.5.clone(), id.clone(), task.3.clone())
+        if flow != noerr { return flow }
+        return ownership_check(c, task.5.clone(), id.clone(), task.3.clone(), task.4.clone(),
+                task.2.clone())
+    }
+    if action == "function-end" {
+        c.current.pop()
+        restore_context(c)
+        return noerr
+    }
+    if action == "constant-end" {
+        c.current.pop()
+        ty := peek(c)
+        restore_context(c)
+        kept: list<str>
+        for name in c.resolving.clone() {
+            if name != task.5 { kept.push(name) }
+        }
+        c.resolving = kept
+        c.constant_types.put(task.5.clone(), ty)
+        return noerr
+    }
+    if action == "law-end" {
+        c.law_goal = false
+        end_scope(c)
+        return noerr
+    }
+    if action == "join-step" { return join_step(c, task) }
+    if action == "join-end" { return join_end(c) }
+    if action == "spawn-mid" { return spawn_mid(c, id) }
+    if action == "spawn-end" {
+        problem := spawn_end(c, task.2.clone())
+        if problem != noerr { return problem }
+        spawned := node_at(c, id.clone()).4[1].clone()
+        record_call(c, spawned, task.2.clone())
+        return noerr
+    }
+    if action == "no-reference" { return disallow_reference(c, task.2.clone(), "E033") }
+    return fail(c, "E001", "internal checker task " + action, "report this checker bug")
+}
+
+# ---------------------------------------------------------------------------
+# Modules
+
+# The span of each import's keyword: the first imports that start a line.
+func import_spans(source: str, count: int) list<(int, int)> {
+    spans: list<(int, int)>
+    bytes := source.bytes()
+    start := 0
+    for index := 0; index <= bytes.len(); index = index + 1 {
+        if spans.len() >= count { break }
+        if index < bytes.len() && octet(&bytes, index.clone()) != 0x0a { continue }
+        cursor := start.clone()
+        for cursor < index && octet(&bytes, cursor.clone()) == 0x20 { cursor = cursor + 1 }
+        if cursor + 6 <= index && spells(&bytes, cursor.clone(), "import") {
+            spans.push((cursor.clone(), cursor + 6))
+        }
+        start = index + 1
+    }
+    for spans.len() < count { spans.push((0, 0)) }
+    return spans
+}
+
+# Whether the bytes at start spell word.
+func spells(bytes: &list<byte>, start: int, word: str) bool {
+    letters := word.bytes()
+    if start + letters.len() > bytes.len() { return false }
+    for index := 0; index < letters.len(); index = index + 1 {
+        if octet(bytes, start + index) != octet(&letters, index.clone()) { return false }
+    }
+    return true
+}
+
+# The span of the keyword before a declaration's name.
+func keyword_span(source: &list<byte>, name_start: int) (int, int) {
+    end := name_start
+    for end > 0 && octet(source, end - 1) == 0x20 { end = end - 1 }
+    start := end.clone()
+    for start > 0 {
+        value  := octet(source, start - 1)
+        letter := (value >= 0x61 && value <= 0x7a) || (value >= 0x41 && value <= 0x5a)
+        if !letter { break }
+        start = start - 1
+    }
+    return start, end
+}
+
+func new_checker(nodes: list<Node>, external: map<str, map<str, str>>) Checker {
+    return Checker{
+            nodes: nodes,
+            spans: [],
+            declared: map<str, int>{},
+            fields: map<str, list<(str, str)>>{},
+            choices: map<str, list<Variant>>{},
+            functions: [],
+            function_names: [],
+            constants: map<str, int>{},
+            constant_types: map<str, str>{},
+            resolving: [],
+            locals: [],
+            marks: [],
+            next_local: 0,
+            modules: map<str, str>{},
+            external: external,
+            span: (0, 0),
+            result: "void",
+            present: [],
+            nonzero: [],
+            law_goal: false,
+            tasks: [],
+            values: [],
+            slots: [],
+            conditions: [],
+            facts: [],
+            saved: [],
+            contexts: [],
+            cases: [],
+            joins: [],
+            expressions: [],
+            bindings: [],
+            defaults: map<str, bool>{},
+            defaults_ready: false,
+            expansions: [],
+            problem: ("", 0, 0, "", ""),
+            graph_names: [],
+            graph_types: [],
+            graph_kinds: [],
+            graph_edges: [],
+            current: [],
+            anonymous: [],
+            keys: map<str, str>{},
+            external_type_defs: map<str, TypeExports>{},
+            imported_types: map<str, str>{},
+            imported_aliases: map<str, str>{},
+            own_prefix: "",
+            own_aliases: map<str, str>{},
+            own_type_names: [],
+    }
+}
+
+# Check one parsed module. Return the signatures it exports to the modules
+# that import it, and the join expansions that `check -v` lists.
+func check_module(
+    source:    str,
+    import_at: list<(int, int)>,
+    imports:   list<str>,
+    nodes:     list<Node>,
+    roots:     list<int>,
+    external:  map<str, map<str, str>>,
+    keys:      map<str, str>
+) (map<str, str>, list<str>, CallGraph, err) {
+    empty_defs: map<str, TypeExports>
+    exported, type_exports, lines, graph, problem := check_module_full(source, import_at, imports,
+            nodes, roots, external, empty_defs, keys, "")
+    return exported, lines, graph, problem
+}
+
+func check_module_full(
+    source:             str,
+    import_at:          list<(int, int)>,
+    imports:            list<str>,
+    nodes:              list<Node>,
+    roots:              list<int>,
+    external:           map<str, map<str, str>>,
+    external_type_defs: map<str, TypeExports>,
+    keys:               map<str, str>,
+    own_prefix:         str
+) (map<str, str>, TypeExports, list<str>, CallGraph, err) {
+    exported: map<str, str>
+    empty_exports := empty_type_exports()
+    c             := new_checker(nodes, external)
+    c.keys = keys
+    c.external_type_defs = external_type_defs
+    c.own_prefix = own_prefix.clone()
+    located: list<(int, int, bool)>
+    for row in c.nodes.clone() { located.push((0, 0, false)) }
+    for row in c.nodes.clone() {
+        if row.0 == "located" { located[row.4[0].clone()] = (row.2, row.3, true) }
+    }
+    c.spans = located
+    types: list<str>
+    for row in c.nodes.clone() { types.push("") }
+    c.expressions = types.clone()
+    c.bindings = types
+    bytes := source.bytes()
+    spans := import_at
+    for path, index in imports {
+        c.span = spans[index].clone()
+        problem := import_module(&mut c, path)
+        if problem != noerr { return exported, empty_exports, [], no_graph(), problem_error(c.problem.clone()) }
+    }
+    sections: list<(int, int)>
+    for root in roots.clone() {
+        start, end := keyword_span(&bytes, node_at(&mut c, root).2)
+        sections.push((start, end))
+    }
+    # Register declarations.
+    globals: list<str>
+    for root, index in roots.clone() {
+        c.span = sections[index].clone()
+        row  := node_at(&mut c, root.clone())
+        name := row.1.clone()
+        if row.0 == "alias" || row.0 == "struct" || row.0 == "choice" {
+            reserved := primitives.clone().contains(name.clone()) || (name == "json" &&
+                    has_json(&mut c)) ||
+                    ((name == "unit" || name == "Duration" || name == "dur") && has_time(&mut c))
+            if reserved { return exported, empty_exports, [], no_graph(), duplicate_error(&mut c, name) }
+            c.declared.put(name.clone(), root)
+            if row.0 == "struct" || row.0 == "choice" { c.own_type_names.push(name.clone()) }
+        } else if row.0 == "constant" {
+            c.constants.put(name.clone(), row.4[0].clone())
+            graph_add(&mut c, name.clone(), "void", "constant")
+        }
+        if globals.contains(name.clone()) { return exported, empty_exports, [], no_graph(), duplicate_error(&mut c, name) }
+        globals.push(name)
+    }
+    # Resolve declared types and signatures.
+    for root, index in roots.clone() {
+        c.span = sections[index].clone()
+        row := node_at(&mut c, root.clone())
+        if row.0 == "alias" {
+            ty, problem := resolve(&mut c, row.4[0].clone())
+            if problem != noerr { return exported, empty_exports, [], no_graph(), problem_error(c.problem.clone()) }
+            c.own_aliases.put(row.1.clone(), ty)
+        } else if row.0 == "struct" {
+            fields: list<(str, str)>
+            types, problem := parameter_types(&mut c, row.4.clone())
+            if problem != noerr { return exported, empty_exports, [], no_graph(), problem_error(c.problem.clone()) }
+            for ty, position in types {
+                reference_error := disallow_reference(&mut c, ty.clone(), "E033")
+                if reference_error != noerr { return exported, empty_exports, [], no_graph(), problem_error(c.problem.clone()) }
+                fields.push((node_at(&mut c, row.4[position].clone()).1, ty))
+            }
+            c.fields.put(row.1.clone(), fields)
+        } else if row.0 == "choice" {
+            variants: list<Variant>
+            for member in row.4.clone() {
+                variant := node_at(&mut c, member)
+                payload: list<str>
+                for type_node in variant.4.clone() {
+                    ty, problem := resolve(&mut c, type_node)
+                    if problem != noerr { return exported, empty_exports, [], no_graph(), problem_error(c.problem.clone()) }
+                    reference_error := disallow_reference(&mut c, ty.clone(), "E033")
+                    if reference_error != noerr { return exported, empty_exports, [], no_graph(), problem_error(c.problem.clone()) }
+                    payload.push(ty)
+                }
+                variants.push((variant.1, payload))
+            }
+            c.choices.put(row.1.clone(), variants)
+        } else if row.0 == "function" {
+            parameters  := node_at(&mut c, row.4[0].clone()).4
+            result_node := row.4[1].clone()
+            if node_at(&mut c, result_node.clone()).0 == "no-result" { result_node = -1 }
+            ty, problem := signature(&mut c, parameters, result_node)
+            if problem != noerr { return exported, empty_exports, [], no_graph(), problem_error(c.problem.clone()) }
+            if row.1 == "main" && ty != "func() err" {
+                main_error := fail(&mut c, "E006", "main must have the signature func main() err",
+                        "remove parameters and return noerr or an error")
+                if main_error != noerr { return exported, empty_exports, [], no_graph(), problem_error(c.problem.clone()) }
+            }
+            graph_add(&mut c, row.1.clone(), ty.clone(), "function")
+            function_put(&mut c, row.1.clone(), ty)
+        }
+    }
+    # Check constants, function bodies and law goals.
+    for root, index in roots.clone() {
+        c.span = sections[index].clone()
+        row := node_at(&mut c, root.clone())
+        if row.0 == "constant" {
+            problem := name_type(&mut c, row.1.clone())
+            if problem != noerr { return exported, empty_exports, [], no_graph(), problem_error(c.problem.clone()) }
+            constant_error := run(&mut c)
+            if constant_error != noerr { return exported, empty_exports, [], no_graph(), problem_error(c.problem.clone()) }
+            flow_error := control_check(&mut c, "expression", row.4[0].clone(), 0)
+            if flow_error != noerr { return exported, empty_exports, [], no_graph(), problem_error(c.problem.clone()) }
+            ty              := take(&mut c)
+            reference_error := disallow_reference(&mut c, ty, "E033")
+            if reference_error != noerr { return exported, empty_exports, [], no_graph(), problem_error(c.problem.clone()) }
+        } else if row.0 == "function" {
+            ty, found := function_get(&mut c, row.1.clone())
+            signature_text := if found { ty } else { "func()" }
+            parameters     := node_at(&mut c, row.4[0].clone()).4
+            begin_function(&mut c, parameters, signature_text.clone())
+            graph_id := graph_find(&mut c, row.1.clone(), "function")
+            c.current.push(graph_id)
+            push(&mut c, "function-end", 0, "", 0, 0, "")
+            push(&mut c, "control", root.clone(), signature_text.clone(), 2, root.clone(), "body")
+            push(&mut c, "stmts", root.clone(), "", 2, 0, "")
+            problem := run(&mut c)
+            if problem != noerr { return exported, empty_exports, [], no_graph(), problem_error(c.problem.clone()) }
+        } else if row.0 == "law" {
+            binders: list<int>
+            goal := -1
+            for child in row.4.clone() {
+                kind := node_at(&mut c, child.clone()).0
+                if kind == "parameter" {
+                    binders.push(child)
+                } else if goal < 0 {
+                    goal = child
+                }
+            }
+            types, problem := parameter_types(&mut c, binders.clone())
+            if problem != noerr { return exported, empty_exports, [], no_graph(), problem_error(c.problem.clone()) }
+            begin_scope(&mut c)
+            names := parameter_names(&mut c, binders)
+            for name, position in names { bind_local(&mut c, name, types[position].clone()) }
+            c.law_goal = true
+            push(&mut c, "law-end", 0, "", 0, 0, "")
+            push(&mut c, "pop", 0, "", 0, 0, "")
+            push_expr(&mut c, goal.clone(), "bool")
+            law_error := run(&mut c)
+            if law_error != noerr { return exported, empty_exports, [], no_graph(), problem_error(c.problem.clone()) }
+            goal_error := control_check(&mut c, "expression", goal, 0)
+            if goal_error != noerr { return exported, empty_exports, [], no_graph(), problem_error(c.problem.clone()) }
+        }
+    }
+    # The recursion rule over this module's call graph.
+    source_function, cycle_problem := control::cycle(&c.graph_names, &c.graph_types, &c.graph_edges)
+    if cycle_problem.0 != "" {
+        c.problem = cycle_problem
+        return exported, empty_exports, [], no_graph(), problem_error(c.problem.clone())
+    }
+    # Prove the module's laws.
+    law_problem := prove_laws(&mut c, roots.clone(), sections)
+    if law_problem != noerr { return exported, empty_exports, [], no_graph(), problem_error(c.problem.clone()) }
+    local_set: map<str, int>
+    for local_name in c.own_type_names.clone() { local_set.put(local_name, 1) }
+    for root in roots {
+        row := node_at(&mut c, root)
+        if row.0 == "function" && row.1 != "main" {
+            ty, found := function_get(&mut c, row.1.clone())
+            if found {
+                exported.put(row.1, qualify_type(ty, own_prefix.clone(), &local_set))
+            }
+        }
+    }
+    exp_structs: map<str, list<(str, str)>>
+    for sname in c.fields.keys() {
+        found := c.fields.get(sname.clone())
+        if found.is_some {
+            listed := found.value
+            if sname.contains("::") {
+                exp_structs.put(sname, listed)
+            } else {
+                qualified_fields: list<(str, str)>
+                for field in listed {
+                    qualified_fields.push((field.0, qualify_type(field.1, own_prefix.clone(),
+                            &local_set)))
+                }
+                exp_structs.put(own_prefix.clone() + sname, qualified_fields)
+            }
+        }
+    }
+    exp_choices: map<str, list<Variant>>
+    for cname in c.choices.keys() {
+        found := c.choices.get(cname.clone())
+        if found.is_some {
+            listed := found.value
+            if cname.contains("::") {
+                exp_choices.put(cname, listed)
+            } else {
+                qualified_vars: list<Variant>
+                for variant in listed {
+                    payload: list<str>
+                    for pty in variant.1 {
+                        payload.push(qualify_type(pty, own_prefix.clone(), &local_set))
+                    }
+                    qualified_vars.push((variant.0, payload))
+                }
+                exp_choices.put(own_prefix.clone() + cname, qualified_vars)
+            }
+        }
+    }
+    exp_aliases: map<str, str>
+    for aname in c.own_aliases.keys() {
+        found := c.own_aliases.get(aname.clone())
+        if found.is_some {
+            exp_aliases.put(aname, qualify_type(found.value, own_prefix.clone(), &local_set))
+        }
+    }
+    type_exports := TypeExports{
+            structs: exp_structs,
+            choices: exp_choices,
+            aliases: exp_aliases,
+            locals: c.own_type_names.clone(),
+    }
+    graph := (c.graph_names.clone(), c.graph_types.clone(), c.graph_edges.clone())
+    return exported, type_exports, c.expansions.clone(), graph, noerr
+}
+
+# The graph id of an external call target "project:N::member" among unit
+# N's linked functions, or -1.
+func external_target(names: &list<str>, ranges: &list<(int, int)>, name: str) int {
+    rest      := name.slice(8, name.len())
+    unit_text := rest.clone()
+    for index := 0; index < rest.len(); index = index + 1 {
+        if rest.slice(index.clone(), index + 1) == ":" {
+            unit_text = rest.slice(0, index)
+            break
+        }
+    }
+    unit    := unit_text.to_int()
+    unit_id := if unit.is_some { unit.value } else { -1 }
+    range   := ranges.get(unit_id)
+    bounds  := if range.is_some { range.value } else { (0, 0) }
+    for id := bounds.0.clone(); id < bounds.1; id = id + 1 {
+        found := names.get(id.clone())
+        if found.is_some { if found.value == name { return id } }
+    }
+    return -1
+}
+
+# Run the proof kernel over the module's laws, if it declares any.
+func prove_laws(c: &mut Checker, roots: list<int>, sections: list<(int, int)>) err {
+    functions: list<(str, list<str>, str, int)>
+    constants: list<(str, int)>
+    choices: list<(str, list<Variant>)>
+    laws: list<(str, list<str>, list<str>, int, int, (int, int))>
+    for root, index in roots {
+        row := node_at(c, root.clone())
+        if row.0 == "function" {
+            parameter_list  := row.4[0].clone()
+            parameter_nodes := node_at(c, parameter_list).4
+            names           := parameter_names(c, parameter_nodes)
+            ty, found := function_get(c, row.1.clone())
+            functions.push((row.1, names, if found { ty } else { "func()" }, root))
+        } else if row.0 == "constant" {
+            constants.push((row.1, row.4[0].clone()))
+        } else if row.0 == "choice" {
+            variants, found := variants_of(c, row.1.clone())
+            choices.push((row.1, variants))
+        } else if row.0 == "law" {
+            binders: list<int>
+            goal  := -1
+            block := -1
+            for item in row.4.clone() {
+                kind := node_at(c, item.clone()).0
+                if kind == "parameter" {
+                    binders.push(item)
+                } else if kind == "proof" {
+                    block = item
+                } else if goal < 0 {
+                    goal = item
+                }
+            }
+            types, problem := parameter_types(c, binders.clone())
+            if problem != noerr { return problem }
+            names := parameter_names(c, binders)
+            laws.push((row.1, names, types, goal, block, sections[index].clone()))
+        }
+    }
+    if laws.len() == 0 { return noerr }
+    type_map: list<(str, str)>
+    for cname in c.choices.keys() {
+        if cname.contains("::") {
+            variants, found := variants_of(c, cname.clone())
+            if found { choices.push((cname, variants)) }
+        }
+    }
+    for alias_name in c.imported_types.keys() {
+        mapped := c.imported_types.get(alias_name.clone())
+        if mapped.is_some {
+            target := mapped.value
+            if c.choices.get(target.clone()).is_some {
+                type_map.push((alias_name, target))
+            }
+        }
+    }
+    # Resolve omitted proofs and explicit `proof { auto }` via bounded synthesis
+    # into elementary proof AST nodes BEFORE calling the unchanged kernel & Lean
+    # certificate emitter (zero expansion of the trusted kernel).
+    proved_so_far: list<(str, list<str>, list<str>, int, int, (int, int))>
+    for li := 0; li < laws.len(); li = li + 1 {
+        entry   := laws[li.clone()].clone()
+        is_auto := proofs::has_auto_step(&c.nodes, entry.4.clone())
+        if entry.4 < 0 || is_auto {
+            synth_pid, ok := proofs::synthesize_law_proof(&mut c.nodes, &mut c.expressions,
+                    &mut c.bindings, &functions, &constants, &choices, &type_map,
+                    &proved_so_far, entry.clone())
+            if !ok {
+                if is_auto {
+                    c.problem = ("E205", entry.5.0, entry.5.1,
+                            "auto could not establish law " + entry.0,
+                            "add an explicit case split, induction, or lemma")
+                } else {
+                    c.problem = ("E204", entry.5.0, entry.5.1,
+                            "law " + entry.0 +
+                            " has no proof (and could not be closed automatically)",
+                            "add a proof block following this law")
+                }
+                return error("proof")
+            }
+            entry = (entry.0, entry.1, entry.2, entry.3, synth_pid, entry.5)
+            laws[li] = entry.clone()
+        }
+        proved_so_far.push(entry)
+    }
+    outcome := proofs::check_with_types(c.nodes.clone(), c.expressions.clone(), c.bindings.clone(),
+            functions.clone(), constants.clone(), choices.clone(), type_map.clone(), laws.clone())
+    if outcome.0 == "" {
+        # The accepted laws' certificate, which `check --certificates` prints.
+        for line in proofs::certificate_with_types(&c.nodes, &c.expressions, &c.bindings,
+                &functions, &constants, &choices, &type_map, &laws) {
+            c.expansions.push(line)
+        }
+        return noerr
+    }
+    c.problem = outcome
+    return error("proof")
+}
+
+# Check one bundled standard-library module, given as its source lines and
+# its parsed declarations, as the seed checks its embedded library: with the
+# host modules available and every law proved.
+func check_bundled(lines: list<str>, imports: list<str>, nodes: list<Node>, roots: list<int>) err {
+    expansions, problem := check_bundled_full("", lines, imports, nodes, roots)
+    return problem
+}
+
+func check_bundled_full(
+    mod_name: str,
+    lines:    list<str>,
+    imports:  list<str>,
+    nodes:    list<Node>,
+    roots:    list<int>
+) (list<str>, err) {
+    external: map<str, map<str, str>>
+    for name in host_modules {
+        functions: map<str, str>
+        for row in exports(name.clone()) { functions.put(row.0, row.1) }
+        external.put(name, functions)
+    }
+    # The lines joined by spaces keep every byte offset, as program_lines
+    # counts one byte per line break.
+    source := ""
+    import_at: list<(int, int)>
+    offset := 0
+    for line, index in lines {
+        if index > 0 { source = source + " " }
+        source = source + line.clone()
+        trimmed := line.trim()
+        if trimmed.starts_with("import ") && import_at.len() < imports.len() {
+            bytes  := line.bytes()
+            indent := 0
+            for indent < bytes.len() && octet(&bytes, indent.clone()) == 0x20 { indent = indent + 1 }
+            import_at.push((offset + indent, offset + indent + 6))
+        }
+        offset = offset + line.len() + 1
+    }
+    for import_at.len() < imports.len() { import_at.push((0, 0)) }
+    keys: map<str, str>
+    empty_defs: map<str, TypeExports>
+    own_prefix := if mod_name != "" { std_type_prefix(mod_name) } else { "" }
+    exported, type_exports, expansions, graph, problem := check_module_full(source, import_at,
+            imports, nodes, roots, external, empty_defs, keys, own_prefix)
+    return expansions, problem
+}
+
+func no_graph() CallGraph {
+    names: list<str>
+    types: list<str>
+    edges: list<Edge>
+    return (names.clone(), types, edges)
+}
+
+func duplicate_error(c: &mut Checker, name: str) err {
+    problem := duplicate(c, name)
+    if problem != noerr { return problem_error(c.problem.clone()) }
+    return problem
+}
+
+func empty_dep_state() DepCheckState {
+    ex: list<map<str, str>>
+    te: list<TypeExportTuple>
+    ln: list<str>
+    lt: list<str>
+    le: list<Edge>
+    or: list<int>
+    ra: list<(int, int)>
+    return (ex, te, ln, lt, le, or, ra)
+}
+
+func check_deps_prefix(graph: &Graph) (DepCheckState, err) {
+    count := graph.0.len()
+    if count <= 1 { return empty_dep_state(), noerr }
+    dep_count := count - 1
+    parsed: list<(list<str>, list<Node>, list<int>)>
+    for id := 0; id < dep_count; id = id + 1 {
+        unit := graph.0[id.clone()].clone()
+        imports, nodes, roots, parse_error := parser::program(unit.1)
+        if parse_error != noerr { return empty_dep_state(), error("%s: %s", unit.0, parse_error) }
+        parsed.push((imports, nodes, roots))
+    }
+    exports: list<map<str, str>>
+    type_exports_list: list<TypeExports>
+    type_export_tuples: list<TypeExportTuple>
+    linked_names: list<str>
+    linked_types: list<str>
+    linked_edges: list<Edge>
+    origins: list<int>
+    ranges: list<(int, int)>
+    for id := 0; id < dep_count; id = id + 1 {
+        unit    := graph.0[id.clone()].clone()
+        module  := parsed[id.clone()].clone()
+        imports := module.0
+        nodes   := module.1
+        roots   := module.2
+        external: map<str, map<str, str>>
+        external_type_defs: map<str, TypeExports>
+        keys: map<str, str>
+        for row := unit.2.clone(); row < unit.3; row = row + 1 {
+            entry := graph.1[row.clone()].clone()
+            if entry.1 != "" {
+                dependency := graph.2.get(entry.1)
+                if dependency.is_some {
+                    import_name := imports[row - unit.2].clone()
+                    external.put(import_name.clone(), exports[dependency.value.clone()].clone())
+                    external_type_defs.put(import_name.clone(),
+                            type_exports_list[dependency.value.clone()].clone())
+                    keys.put(import_name, "project:" + dependency.value.to_str())
+                }
+            }
+        }
+        import_at  := import_spans(unit.1.clone(), imports.len())
+        own_prefix := "project:" + id.to_str() + "::"
+        exported, type_exports, lines, module_graph, problem := check_module_full(unit.1.clone(),
+                import_at, imports, nodes, roots, external, external_type_defs, keys, own_prefix)
+        if problem != noerr { return empty_dep_state(), error("%s: %s", unit.0, problem) }
+        offset := linked_names.len()
+        for name in module_graph.0 {
+            linked_names.push("project:" + id.to_str() + "::" + name)
+            origins.push(id.clone())
+        }
+        for ty in module_graph.1 { linked_types.push(ty) }
+        for edge in module_graph.2 {
+            kind   := edge.1.clone()
+            target := if kind == "direct" { edge.2 + offset } else { edge.2.clone() }
+            if kind == "external" {
+                kind = "none"
+                found := external_target(&linked_names, &ranges, edge.3.clone())
+                if found >= 0 {
+                    kind = "direct"
+                    target = found
+                }
+            }
+            linked_edges.push((edge.0 + offset, kind, target, edge.3.clone(), edge.4.clone(),
+                    edge.5.clone()))
+        }
+        ranges.push((offset, linked_names.len()))
+        exports.push(exported)
+        type_export_tuples.push((type_exports.structs.clone(), type_exports.choices.clone(),
+                type_exports.aliases.clone(), type_exports.locals.clone()))
+        type_exports_list.push(type_exports)
+    }
+    return (exports, type_export_tuples, linked_names, linked_types, linked_edges, origins,
+            ranges), noerr
+}
+
+func check_entry_with_deps(graph: &Graph, state: DepCheckState) (list<str>, err) {
+    exports, type_export_tuples, linked_names, linked_types, linked_edges, origins, ranges := state
+    id   := graph.0.len() - 1
+    unit := graph.0[id.clone()].clone()
+    imports, nodes, roots, parse_error := parser::program(unit.1.clone())
+    if parse_error != noerr { return [], error("%s: %s", unit.0, parse_error) }
+    external: map<str, map<str, str>>
+    external_type_defs: map<str, TypeExports>
+    keys: map<str, str>
+    for row := unit.2.clone(); row < unit.3; row = row + 1 {
+        entry := graph.1[row.clone()].clone()
+        if entry.1 != "" {
+            dependency := graph.2.get(entry.1)
+            if dependency.is_some {
+                d           := dependency.value
+                import_name := imports[row - unit.2].clone()
+                external.put(import_name.clone(), exports[d.clone()].clone())
+                tet := type_export_tuples[d.clone()].clone()
+                external_type_defs.put(import_name.clone(),
+                        TypeExports{structs: tet.0, choices: tet.1, aliases: tet.2, locals: tet.3})
+                keys.put(import_name, "project:" + d.to_str())
+            }
+        }
+    }
+    import_at  := import_spans(unit.1.clone(), imports.len())
+    own_prefix := "project:" + id.to_str() + "::"
+    exported, type_exports, lines, module_graph, problem := check_module_full(unit.1.clone(),
+            import_at, imports, nodes, roots, external, external_type_defs, keys, own_prefix)
+    if problem != noerr { return [], error("%s: %s", unit.0, problem) }
+    offset := linked_names.len()
+    for name in module_graph.0 {
+        linked_names.push("project:" + id.to_str() + "::" + name)
+        origins.push(id.clone())
+    }
+    for ty in module_graph.1 { linked_types.push(ty) }
+    for edge in module_graph.2 {
+        kind   := edge.1.clone()
+        target := if kind == "direct" { edge.2 + offset } else { edge.2.clone() }
+        if kind == "external" {
+            kind = "none"
+            found := external_target(&linked_names, &ranges, edge.3.clone())
+            if found >= 0 {
+                kind = "direct"
+                target = found
+            }
+        }
+        linked_edges.push((edge.0 + offset, kind, target, edge.3.clone(), edge.4.clone(),
+                edge.5.clone()))
+    }
+    source, cycle_problem := control::cycle(&linked_names, &linked_types, &linked_edges)
+    if cycle_problem.0 != "" {
+        origin     := origins.get(source)
+        unit_index := if origin.is_some { origin.value } else { 0 }
+        path       := graph.0[unit_index].0.clone()
+        return [], error("%s: %s %d..%d %s ⇒ %s", path, cycle_problem.0, cycle_problem.1,
+                cycle_problem.2, cycle_problem.3, cycle_problem.4)
+    }
+    return lines, noerr
+}
+
+# Check every module of a project, dependencies first. Return the join
+# expansions and, for each module, whether it declares laws.
+func check_graph(graph: &Graph) (list<str>, list<bool>, err) {
+    expansions: list<str>
+    laws: list<bool>
+    count := graph.0.len()
+    # Parse every module first. The seed parses a module before loading its
+    # imports, so the first syntax error in that pre-order comes first.
+    parsed: list<(list<str>, list<Node>, list<int>)>
+    problems: list<err>
+    for unit in graph.0.clone() {
+        imports, nodes, roots, parse_error := parser::program(unit.1.clone())
+        parsed.push((imports, nodes, roots))
+        if parse_error != noerr { problems.push(parse_error) } else { problems.push(noerr) }
+    }
+    visited: list<bool>
+    for index := 0; index < count; index = index + 1 { visited.push(false) }
+    pending: list<int> = [count - 1]
+    for step := 0; step < count * count + 1; step = step + 1 {
+        top := pending.pop()
+        if !top.is_some { break }
+        current     := if top.is_some { top.value } else { 0 }
+        seen        := visited.get(current.clone())
+        done_before := if seen.is_some { seen.value } else { true }
+        if done_before { continue }
+        visited[current.clone()] = true
+        unit    := graph.0[current.clone()].clone()
+        problem := problems[current.clone()].clone()
+        if problem != noerr { return [], [], error("%s: %s", unit.0, problem) }
+        for row := unit.3 - 1; row >= unit.2; row = row - 1 {
+            entry := graph.1[row.clone()].clone()
+            if entry.1 != "" {
+                dependency := graph.2.get(entry.1)
+                if dependency.is_some { pending.push(dependency.value) }
+            }
+        }
+    }
+    # Then check each module after its dependencies.
+    exports: list<map<str, str>>
+    type_exports_list: list<TypeExports>
+    linked_names: list<str>
+    linked_types: list<str>
+    linked_edges: list<Edge>
+    origins: list<int>
+    # Each linked unit's range of graph ids, by unit id.
+    ranges: list<(int, int)>
+    for id := 0; id < count; id = id + 1 {
+        unit    := graph.0[id.clone()].clone()
+        module  := parsed[id.clone()].clone()
+        imports := module.0
+        nodes   := module.1
+        roots   := module.2
+        external: map<str, map<str, str>>
+        external_type_defs: map<str, TypeExports>
+        keys: map<str, str>
+        for row := unit.2.clone(); row < unit.3; row = row + 1 {
+            entry := graph.1[row.clone()].clone()
+            if entry.1 != "" {
+                dependency := graph.2.get(entry.1)
+                if dependency.is_some {
+                    import_name := imports[row - unit.2].clone()
+                    external.put(import_name.clone(), exports[dependency.value.clone()].clone())
+                    external_type_defs.put(import_name.clone(),
+                            type_exports_list[dependency.value.clone()].clone())
+                    keys.put(import_name, "project:" + dependency.value.to_str())
+                }
+            }
+        }
+        has_law := false
+        for root in roots.clone() {
+            declaration := nodes.get(root)
+            if declaration.is_some { if declaration.value.0 == "law" { has_law = true } }
+        }
+        import_at  := import_spans(unit.1.clone(), imports.len())
+        own_prefix := "project:" + id.to_str() + "::"
+        exported, type_exports, lines, module_graph, problem := check_module_full(unit.1.clone(),
+                import_at, imports, nodes, roots, external, external_type_defs, keys, own_prefix)
+        if problem != noerr { return [], [], error("%s: %s", unit.0, problem) }
+        # Link this module's call graph under its project key.
+        offset := linked_names.len()
+        for name in module_graph.0 {
+            linked_names.push("project:" + id.to_str() + "::" + name)
+            origins.push(id.clone())
+        }
+        for ty in module_graph.1 { linked_types.push(ty) }
+        for edge in module_graph.2 {
+            kind   := edge.1.clone()
+            target := if kind == "direct" { edge.2 + offset } else { edge.2.clone() }
+            if kind == "external" {
+                # Resolve within the imported module, which is linked already.
+                kind = "none"
+                found := external_target(&linked_names, &ranges, edge.3.clone())
+                if found >= 0 {
+                    kind = "direct"
+                    target = found
+                }
+            }
+            linked_edges.push((edge.0 + offset, kind, target, edge.3.clone(), edge.4.clone(),
+                    edge.5.clone()))
+        }
+        ranges.push((offset, linked_names.len()))
+        exports.push(exported)
+        type_exports_list.push(type_exports)
+        laws.push(has_law)
+        for line in lines { expansions.push(line) }
+    }
+    # The recursion rule across modules, through function values.
+    source, cycle_problem := control::cycle(&linked_names, &linked_types, &linked_edges)
+    if cycle_problem.0 != "" {
+        origin     := origins.get(source)
+        unit_index := if origin.is_some { origin.value } else { 0 }
+        path       := graph.0[unit_index].0.clone()
+        return [], [], error("%s: %s %d..%d %s ⇒ %s", path, cycle_problem.0, cycle_problem.1,
+                cycle_problem.2,
+                cycle_problem.3, cycle_problem.4)
+    }
+    return expansions, laws, noerr
+}

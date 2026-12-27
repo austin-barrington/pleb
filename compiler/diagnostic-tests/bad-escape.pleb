@@ -1,0 +1,4 @@
+func main() err {
+    x := "a\qb"
+    return noerr
+}

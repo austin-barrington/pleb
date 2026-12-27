@@ -1,0 +1,173 @@
+# Helper operations for string-keyed maps with deterministic sorted iteration.
+
+import std/sort
+
+# Pure helper: count bound after inserting a key into a map of size n.
+func insert_size_bound(n: int, existed: bool) int {
+    if existed { return n }
+    return n + 1
+}
+
+# Pure helper: count bound after deleting a key from a map of size n.
+func delete_size_bound(n: int, existed: bool) int {
+    if existed {
+        if n > 0 { return n - 1 }
+        return 0
+    }
+    return n
+}
+
+# Returns the keys of a map<str, int> sorted lexicographically.
+func keys_sorted_si(m: &map<str, int>) list<str> {
+    return sort::strs(m.keys())
+}
+
+# Returns the keys of a map<str, str> sorted lexicographically.
+func keys_sorted_ss(m: &map<str, str>) list<str> {
+    return sort::strs(m.keys())
+}
+
+# Returns the values of a map<str, int> ordered by sorted key.
+func values_si(m: &map<str, int>) list<int> {
+    out: list<int>
+    for k in keys_sorted_si(m) {
+        v := m.get(k)
+        if v.is_some { out.push(v.value) }
+    }
+    return out
+}
+
+# Returns the values of a map<str, str> ordered by sorted key.
+func values_ss(m: &map<str, str>) list<str> {
+    out: list<str>
+    for k in keys_sorted_ss(m) {
+        v := m.get(k)
+        if v.is_some { out.push(v.value) }
+    }
+    return out
+}
+
+# Returns true when key exists in map<str, int>.
+func contains_si(m: &map<str, int>, key: str) bool {
+    return m.get(key).is_some
+}
+
+# Returns true when key exists in map<str, str>.
+func contains_ss(m: &map<str, str>, key: str) bool {
+    return m.get(key).is_some
+}
+
+# Looks up key in map<str, int>, returning fallback when absent.
+func get_or_si(m: &map<str, int>, key: str, fallback: int) int {
+    found := m.get(key)
+    if found.is_some { return found.value }
+    return fallback
+}
+
+# Looks up key in map<str, str>, returning fallback when absent.
+func get_or_ss(m: &map<str, str>, key: str, fallback: str) str {
+    found := m.get(key)
+    if found.is_some { return found.value }
+    return fallback
+}
+
+# Returns a merged map<str, int> where entries in overrides take precedence over base.
+func merge_si(base: map<str, int>, overrides: &map<str, int>) map<str, int> {
+    out := base
+    for k in overrides.keys() {
+        v := overrides.get(k.clone())
+        if v.is_some { out.put(k, v.value) }
+    }
+    return out
+}
+
+# Returns a merged map<str, str> where entries in overrides take precedence over base.
+func merge_ss(base: map<str, str>, overrides: &map<str, str>) map<str, str> {
+    out := base
+    for k in overrides.keys() {
+        v := overrides.get(k.clone())
+        if v.is_some { out.put(k, v.value) }
+    }
+    return out
+}
+
+# Returns true when two map<str, int> values have identical keys and values.
+func equal_si(a: &map<str, int>, b: &map<str, int>) bool {
+    ka := a.keys()
+    kb := b.keys()
+    if ka.len() != kb.len() { return false }
+    for k in ka {
+        va := a.get(k.clone())
+        vb := b.get(k)
+        if va.is_some {
+            if vb.is_some {
+                if va.value != vb.value { return false }
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+# Returns true when two map<str, str> values have identical keys and values.
+func equal_ss(a: &map<str, str>, b: &map<str, str>) bool {
+    ka := a.keys()
+    kb := b.keys()
+    if ka.len() != kb.len() { return false }
+    for k in ka {
+        va := a.get(k.clone())
+        vb := b.get(k)
+        if va.is_some {
+            if vb.is_some {
+                if va.value != vb.value { return false }
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+law insert_size_cases {
+    for n: int: insert_size_bound(n, true) == n && insert_size_bound(n, false) == n + 1
+}
+proof {
+    done
+}
+
+law insert_then_delete_samples {
+    delete_size_bound(insert_size_bound(0, false), true) == 0 &&
+            delete_size_bound(insert_size_bound(1, false), true) == 1 &&
+            delete_size_bound(insert_size_bound(99, false), true) == 99 &&
+            delete_size_bound(insert_size_bound(5, true), false) == 5
+}
+proof {
+    done
+}
+
+law delete_size_cases {
+    for n: int: if n > 0 { delete_size_bound(n, true) == n - 1 } else {
+        delete_size_bound(n,
+                true) == 0
+    }
+}
+proof {
+    case n > 0 {
+        done
+    }
+    case n <= 0 {
+        done
+    }
+}
+
+law delete_absent_preserves_size {
+    for n: int: delete_size_bound(n, false) == n
+}
+proof {
+    done
+}

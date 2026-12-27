@@ -1,0 +1,580 @@
+# Flagship Pleb Example 2: Real-Time 60+ FPS 2D Arena Action Game (`pleb-arena`).
+# Features:
+#   - Native Linux X11 core protocol windowing (`std/window`) + deterministic `--headless` mode
+#   - Pre-baked RGBA tilemap arena + sprite/bullet/particle rendering (`std/image`, `std/image/png`)
+#   - Fixed-timestep float physics (`std/math` sin/cos/atan2/sqrt) & seeded RNG (`std/math/rand`)
+#   - Lean-replayed AABB collision, clamping, wave/score monotonicity & spatial-grid laws
+#   - 3x5 pixel-font bitmap HUD, JSON high-score persistence (`std/encoding/json`), PNG screenshot
+#
+# Usage:
+#   pleb build -O2 examples/2d-game/main.pleb -o pleb-arena
+#   ./pleb-arena --headless --frames 10000 --screenshot /tmp/arena.png
+
+import std/encoding/json
+import std/flag
+import std/image
+import std/image/png
+import std/io
+import std/math
+import std/math/bits
+import std/math/rand
+import std/os
+import std/sort
+import std/time
+import std/window
+
+import grid_laws
+import physics_laws
+
+const win_w   = 160
+const win_h   = 120
+const tile_px = 10
+const grid_w  = 16
+const grid_h  = 12
+
+struct Rect {
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+}
+
+struct Enemy {
+    x:     float,
+    y:     float,
+    vx:    float,
+    vy:    float,
+    hp:    int,
+    alive: bool,
+}
+
+struct Bullet {
+    x:     float,
+    y:     float,
+    vx:    float,
+    vy:    float,
+    ttl:   int,
+    alive: bool,
+}
+
+struct Particle {
+    x:     float,
+    y:     float,
+    vx:    float,
+    vy:    float,
+    ttl:   int,
+    r:     int,
+    g:     int,
+    b:     int,
+    alive: bool,
+}
+
+struct GameState {
+    px:         float,
+    py:         float,
+    aim_angle:  float,
+    hp:         int,
+    score:      int,
+    wave:       int,
+    wave_kills: int,
+    cooldown:   int,
+    rng:        rand::Rng,
+    enemies:    list<Enemy>,
+    bullets:    list<Bullet>,
+    particles:  list<Particle>,
+}
+
+# Draws a crisp 3x5 bitmap digit (0..9) at (ox, oy) onto the RGBA framebuffer.
+func draw_digit(img: &mut image::Rgba, ox: int, oy: int, d: int, col: image::Color) {
+    # Each digit encoded as 15 bits (row-major 3 cols x 5 rows).
+    masks := [31599, 9362, 29671, 29391, 23497, 31183, 31215, 29257, 31727, 31695]
+    idx   := physics_laws::clamp_coord(d, 0, 9)
+    mask  := masks[idx].clone()
+    for row := 0; row < 5; row = row + 1 {
+        for col_i := 0; col_i < 3; col_i = col_i + 1 {
+            shift := (4 - row.clone()) * 3 + (2 - col_i.clone())
+            if bits::bit_and(bits::shr(mask.clone(), shift), 1) == 1 {
+                image::set_pixel(img, ox.clone() + col_i.clone(), oy.clone() + row.clone(),
+                        col.clone())
+            }
+        }
+    }
+}
+
+func draw_number(img: &mut image::Rgba, x: int, y: int, n: int, col: image::Color) {
+    v := if n < 0 { 0 } else { n }
+    digits: list<int>
+    if v == 0 {
+        digits.push(0)
+    } else {
+        for v > 0 {
+            digits.push(v.clone() % 10)
+            v = v / 10
+        }
+    }
+    cx := x
+    for i := digits.len() - 1; i >= 0; i = i - 1 {
+        draw_digit(img, cx.clone(), y.clone(), digits[i.clone()].clone(), col.clone())
+        cx = cx + 4
+    }
+}
+
+# Pre-bakes the static 16x12 arena tilemap (solid walls + subtle floor grid) once at startup.
+func build_arena_bg() (image::Rgba, err) {
+    bg, err_i := image::new_rgba(win_w, win_h)
+    if err_i != noerr { return bg, err_i }
+    floor_a := image::rgba(16, 20, 30, 255)
+    floor_b := image::rgba(20, 25, 37, 255)
+    wall_c  := image::rgba(46, 58, 84, 255)
+    wall_hi := image::rgba(72, 92, 132, 255)
+    for gy := 0; gy < grid_h; gy = gy + 1 {
+        for gx := 0; gx < grid_w; gx = gx + 1 {
+            px := gx.clone() * tile_px
+            py := gy.clone() * tile_px
+            if grid_laws::is_wall_tile(grid_w, grid_h, gx.clone(), gy.clone()) {
+                image::fill_rect(&mut bg, px.clone(), py.clone(), tile_px, tile_px, wall_c.clone())
+                image::fill_rect(&mut bg, px + 1, py + 1, tile_px - 2, 2, wall_hi.clone())
+            } else {
+                fc := if (gx.clone() + gy.clone()) % 2 == 0 { floor_a.clone() } else { floor_b.clone() }
+                image::fill_rect(&mut bg, px, py, tile_px, tile_px, fc)
+            }
+        }
+    }
+    return bg, noerr
+}
+
+func spawn_wave_enemies(gs: &mut GameState) {
+    count := 4 + gs.wave.clone()
+    if count > 10 { count = 10 }
+    for i := 0; i < count; i = i + 1 {
+        side, se := rand::intn(&mut gs.rng, 4)
+        ok_s := se == noerr
+        rx, re1 := rand::intn(&mut gs.rng, win_w - 48)
+        ok_1 := re1 == noerr
+        ry, re2 := rand::intn(&mut gs.rng, win_h - 48)
+        ok_2 := re2 == noerr
+        ok_r := ok_s && ok_1 && ok_2
+        ex   := 24.0 + math::from_int(if ok_r { rx } else { 20 })
+        ey   := 24.0 + math::from_int(if ok_r { ry } else { 20 })
+        if ok_r {
+            if side == 0 {
+                ey = 14.0
+            } else if side == 1 {
+                ey = math::from_int(win_h - 20)
+            } else if side == 2 {
+                ex = 14.0
+            } else {
+                ex = math::from_int(win_w - 20)
+            }
+        }
+        gs.enemies.push(Enemy{x: ex, y: ey, vx: 0.0, vy: 0.0, hp: 1 + gs.wave.clone() / 3,
+                alive: true})
+    }
+}
+
+func spawn_burst(gs: &mut GameState, cx: float, cy: float, r: int, g: int, b: int) {
+    if gs.particles.len() > 32 { return }
+    for k := 0; k < 6; k = k + 1 {
+        ang := math::from_int(k.clone()) * 1.0471975
+        spd := 1.2 + math::from_int(k % 3) * 0.6
+        gs.particles.push(Particle{
+                x: cx.clone(),
+                y: cy.clone(),
+                vx: math::cos(ang.clone()) * spd.clone(),
+                vy: math::sin(ang) * spd,
+                ttl: 12,
+                r: r.clone(),
+                g: g.clone(),
+                b: b.clone(),
+                alive: true,
+                })
+    }
+}
+
+func to_px(v: float) int {
+    iv, err_t := math::trunc_int(v)
+    if err_t != noerr { return 0 }
+    return iv
+}
+
+func step_game(gs: &mut GameState, frame_idx: int, move_dx: float, move_dy: float) {
+    # Autonomous orbit / dodge steering when no manual input is active.
+    dx := move_dx
+    dy := move_dy
+    if dx == 0.0 && dy == 0.0 {
+        t := math::from_int(frame_idx.clone()) * 0.045
+        dx = math::cos(t.clone()) * 1.6
+        dy = math::sin(t * 1.3) * 1.4
+    }
+    nx := physics_laws::clamp_coord(to_px(gs.px.clone() + dx), tile_px + 2, win_w - tile_px - 10)
+    ny := physics_laws::clamp_coord(to_px(gs.py.clone() + dy), tile_px + 2, win_h - tile_px - 10)
+    gx := nx.clone() / tile_px
+    gy := ny.clone() / tile_px
+    if grid_laws::cell_walkable(grid_w, grid_h, gx, gy) {
+        gs.px = math::from_int(nx)
+        gs.py = math::from_int(ny)
+    }
+
+    # Find nearest alive enemy for aim angle & auto-fire.
+    best_d2 := 1000000.0
+    found_e := false
+    tx      := gs.px.clone() + 10.0
+    ty      := gs.py.clone()
+    alive_e := 0
+    for i := 0; i < gs.enemies.len(); i = i + 1 {
+        if !gs.enemies[i.clone()].alive { continue }
+        alive_e = alive_e + 1
+        ex  := gs.enemies[i.clone()].x.clone()
+        ey  := gs.enemies[i.clone()].y.clone()
+        exd := ex.clone() - gs.px.clone()
+        eyd := ey.clone() - gs.py.clone()
+        d2  := exd.clone() * exd + eyd.clone() * eyd
+        if d2 < best_d2 {
+            best_d2 = d2
+            tx = ex
+            ty = ey
+            found_e = true
+        }
+    }
+    if alive_e == 0 {
+        gs.enemies = []
+        spawn_wave_enemies(gs)
+    }
+    if found_e {
+        gs.aim_angle = math::atan2(ty - gs.py.clone(), tx - gs.px.clone())
+    }
+
+    if gs.cooldown > 0 {
+        gs.cooldown = gs.cooldown - 1
+    } else if found_e && gs.bullets.len() < 32 {
+        spd := 4.2
+        gs.bullets.push(Bullet{
+                x: gs.px.clone() + 4.0,
+                y: gs.py.clone() + 4.0,
+                vx: math::cos(gs.aim_angle.clone()) * spd.clone(),
+                vy: math::sin(gs.aim_angle.clone()) * spd,
+                ttl: 60,
+                alive: true,
+                })
+        gs.cooldown = 7
+    }
+
+    # Advance bullets and test AABB hits against enemies using physics_laws::aabb_overlaps.
+    next_bullets: list<Bullet>
+    for bi := 0; bi < gs.bullets.len(); bi = bi + 1 {
+        b := gs.bullets[bi.clone()].clone()
+        if !b.alive || b.ttl <= 0 { continue }
+        b.x = b.x + b.vx.clone()
+        b.y = b.y + b.vy.clone()
+        b.ttl = b.ttl - 1
+        bx := to_px(b.x.clone())
+        by := to_px(b.y.clone())
+        if !grid_laws::cell_walkable(grid_w, grid_h, bx.clone() / tile_px, by.clone() / tile_px) {
+            continue
+        }
+        hit := false
+        for ei := 0; ei < gs.enemies.len(); ei = ei + 1 {
+            if !gs.enemies[ei.clone()].alive { continue }
+            ex := to_px(gs.enemies[ei.clone()].x.clone())
+            ey := to_px(gs.enemies[ei.clone()].y.clone())
+            if physics_laws::aabb_overlaps(bx.clone(), by.clone(), 4, 4, ex, ey, 8, 8) {
+                hit = true
+                gs.enemies[ei.clone()].hp = gs.enemies[ei.clone()].hp.clone() - 1
+                if gs.enemies[ei.clone()].hp <= 0 {
+                    gs.enemies[ei.clone()].alive = false
+                    gs.score = physics_laws::add_score(gs.score.clone(), 100)
+                    gs.wave_kills = gs.wave_kills + 1
+                    nw := physics_laws::next_wave(gs.wave.clone(), gs.wave_kills.clone(), 5)
+                    if nw > gs.wave {
+                        gs.wave = nw
+                        gs.wave_kills = 0
+                    }
+                    bx_e := gs.enemies[ei.clone()].x.clone()
+                    by_e := gs.enemies[ei.clone()].y.clone()
+                    spawn_burst(gs, bx_e, by_e, 255, 180, 64)
+                }
+                break
+            }
+        }
+        if !hit && b.ttl > 0 { next_bullets.push(b) }
+    }
+    gs.bullets = next_bullets
+
+    # Advance enemies toward player.
+    p_ix := to_px(gs.px.clone())
+    p_iy := to_px(gs.py.clone())
+    next_enemies: list<Enemy>
+    for ei := 0; ei < gs.enemies.len(); ei = ei + 1 {
+        e := gs.enemies[ei.clone()].clone()
+        if !e.alive { continue }
+        edx  := gs.px.clone() - e.x.clone()
+        edy  := gs.py.clone() - e.y.clone()
+        dist := math::sqrt(edx.clone() * edx.clone() + edy.clone() * edy.clone())
+        spd  := 0.85 + math::from_int(gs.wave.clone() % 5) * 0.12
+        ux   := if dist > 0.001 { edx / dist.clone() } else { 0.0 }
+        uy   := if dist > 0.001 { edy / dist } else { 0.0 }
+        e.x = math::from_int(physics_laws::clamp_coord(to_px(e.x + ux * spd.clone()), tile_px + 2,
+                win_w - tile_px - 10))
+        e.y = math::from_int(physics_laws::clamp_coord(to_px(e.y + uy * spd), tile_px + 2, win_h -
+                tile_px - 10))
+        if physics_laws::aabb_overlaps(p_ix.clone(), p_iy.clone(), 8, 8, to_px(e.x.clone()),
+                to_px(e.y.clone()), 8, 8) {
+            if gs.hp > 1 { gs.hp = gs.hp - 1 } else { gs.hp = 100 }
+            spawn_burst(gs, e.x.clone(), e.y.clone(), 255, 64, 64)
+            continue
+        }
+        next_enemies.push(e)
+    }
+    gs.enemies = next_enemies
+
+    # Advance particles.
+    next_parts: list<Particle>
+    for pi := 0; pi < gs.particles.len(); pi = pi + 1 {
+        p := gs.particles[pi.clone()].clone()
+        if !p.alive || p.ttl <= 0 { continue }
+        p.x = p.x + p.vx.clone()
+        p.y = p.y + p.vy.clone()
+        p.ttl = p.ttl - 1
+        if p.ttl > 0 { next_parts.push(p) }
+    }
+    gs.particles = next_parts
+}
+
+func restore_rect(frame: &mut image::Rgba, bg: &image::Rgba, rx: int, ry: int, rw: int, rh: int) {
+    x0 := physics_laws::clamp_coord(rx, 0, win_w)
+    y0 := physics_laws::clamp_coord(ry, 0, win_h)
+    x1 := physics_laws::clamp_coord(x0.clone() + rw, 0, win_w)
+    y1 := physics_laws::clamp_coord(y0.clone() + rh, 0, win_h)
+    for y := y0; y < y1; y = y + 1 {
+        row_off := y.clone() * win_w * 4
+        for x := x0.clone(); x < x1; x = x + 1 {
+            off := row_off.clone() + x.clone() * 4
+            frame.pixels[off.clone()] = bg.pixels[off.clone()].clone()
+            frame.pixels[off.clone() + 1] = bg.pixels[off.clone() + 1].clone()
+            frame.pixels[off.clone() + 2] = bg.pixels[off.clone() + 2].clone()
+            frame.pixels[off.clone() + 3] = bg.pixels[off + 3].clone()
+        }
+    }
+}
+
+func render_frame_in_place(
+    frame:      &mut image::Rgba,
+    bg:         &image::Rgba,
+    gs:         &GameState,
+    prev_dirty: &list<Rect>,
+    redraw_hud: bool
+) list<Rect> {
+    # Restore only previously dirtied sprite regions instead of cloning the full framebuffer.
+    for di := 0; di < prev_dirty.len(); di = di + 1 {
+        r := prev_dirty[di.clone()].clone()
+        restore_rect(frame, bg, r.x, r.y, r.w, r.h)
+    }
+    next_dirty: list<Rect>
+
+    # Draw enemies (red/orange squares).
+    e_col := image::rgba(235, 72, 72, 255)
+    for i := 0; i < gs.enemies.len(); i = i + 1 {
+        if !gs.enemies[i.clone()].alive { continue }
+        ex := to_px(gs.enemies[i.clone()].x.clone())
+        ey := to_px(gs.enemies[i.clone()].y.clone())
+        image::fill_rect(frame, ex.clone(), ey.clone(), 8, 8, e_col.clone())
+        next_dirty.push(Rect{x: ex, y: ey, w: 8, h: 8})
+    }
+    # Draw player (cyan square + aim turret line).
+    px := to_px(gs.px.clone())
+    py := to_px(gs.py.clone())
+    image::fill_rect(frame, px.clone(), py.clone(), 8, 8, image::rgba(64, 224, 255, 255))
+    ax := px.clone() + 4 + to_px(math::cos(gs.aim_angle.clone()) * 7.0)
+    ay := py.clone() + 4 + to_px(math::sin(gs.aim_angle.clone()) * 7.0)
+    image::draw_line(frame, px.clone() + 4, py.clone() + 4, ax, ay, image::rgba(255, 255, 255, 255))
+    next_dirty.push(Rect{x: px - 4, y: py - 4, w: 16, h: 16})
+    # Draw bullets (bright yellow).
+    b_col := image::rgba(255, 232, 80, 255)
+    for i := 0; i < gs.bullets.len(); i = i + 1 {
+        bx := to_px(gs.bullets[i.clone()].x.clone())
+        by := to_px(gs.bullets[i.clone()].y.clone())
+        image::fill_rect(frame, bx.clone(), by.clone(), 3, 3, b_col.clone())
+        next_dirty.push(Rect{x: bx, y: by, w: 3, h: 3})
+    }
+    # Draw particles.
+    for i := 0; i < gs.particles.len(); i = i + 1 {
+        p  := gs.particles[i.clone()].clone()
+        ix := to_px(p.x)
+        iy := to_px(p.y)
+        image::fill_rect(frame, ix.clone(), iy.clone(), 2, 2, image::rgba(p.r, p.g, p.b, 255))
+        next_dirty.push(Rect{x: ix, y: iy, w: 2, h: 2})
+    }
+    # Top-bar HUD (re-drawn only when score, wave, or HP changes).
+    if redraw_hud {
+        restore_rect(frame, bg, 4, 2, 46, 7)
+        restore_rect(frame, bg, 68, 2, 24, 7)
+        restore_rect(frame, bg, win_w - 58, 2, 54, 7)
+        draw_number(frame, 6, 3, gs.score.clone(), image::rgba(255, 255, 255, 255))
+        draw_number(frame, 70, 3, gs.wave.clone(), image::rgba(110, 220, 140, 255))
+        hp_w := physics_laws::clamp_coord(gs.hp.clone() / 2, 0, 50)
+        image::fill_rect(frame, win_w - 57, 2, 52, 6, image::rgba(40, 20, 24, 255))
+        image::fill_rect(frame, win_w - 56, 3, hp_w, 4, image::rgba(72, 224, 112, 255))
+    }
+    return next_dirty
+}
+
+func save_highscore(path: str, score: int, wave: int) err {
+    if path == "" { return noerr }
+    prev_best := 0
+    if os::exists(path.clone()) {
+        raw, re := os::read_file(path.clone())
+        if re == noerr {
+            doc, pe := json::parse(raw)
+            if pe == noerr {
+                bo := json::obj_get(doc, "high_score")
+                if bo.is_some {
+                    bi := json::as_int(bo.value)
+                    if bi.is_some { prev_best = bi.value }
+                }
+            }
+        }
+    }
+    best := if score > prev_best { score } else { prev_best }
+    return os::write_file(path, "{\"high_score\":" + best.to_str() + ",\"best_wave\":" +
+            wave.to_str() + "}")
+}
+
+func main() err {
+    argv, ae := os::args()
+    if ae != noerr { return ae }
+    fs := flag::new("pleb-arena")
+    flag::define_bool(&mut fs, "headless", false, "run headless RGBA simulation without X11")
+    flag::define_int(&mut fs, "frames", 600, "number of frames to simulate (0 = run until quit)")
+    flag::define_int(&mut fs, "seed", 1337, "deterministic RNG seed")
+    flag::define_str(&mut fs, "screenshot", "", "optional PNG output path for final frame")
+    flag::define_str(&mut fs, "highscore", "", "optional JSON path for high-score persistence")
+    pe := flag::parse(&mut fs, argv)
+    if pe != noerr { return pe }
+
+    headless   := flag::get_bool(&fs, "headless")
+    max_frames := flag::get_int(&fs, "frames")
+    seed       := flag::get_int(&fs, "seed")
+    shot_path  := flag::get_str(&fs, "screenshot")
+    hs_path    := flag::get_str(&fs, "highscore")
+
+    bg, bge := build_arena_bg()
+    if bge != noerr { return bge }
+    win, we := window::open("Pleb Arena 2D", win_w, win_h, headless.clone())
+    if we != noerr { return we }
+
+    gs := GameState{
+            px: 76.0,
+            py: 56.0,
+            aim_angle: 0.0,
+            hp: 100,
+            score: 0,
+            wave: 1,
+            wave_kills: 0,
+            cooldown: 0,
+            rng: rand::new(seed),
+            enemies: [],
+            bullets: [],
+            particles: [],
+    }
+    spawn_wave_enemies(&mut gs)
+
+    frame_us: list<int>
+    frame, fe_bg := build_arena_bg()
+    if fe_bg != noerr {
+        c0 := window::close(&mut win)
+        if c0 != noerr { return fe_bg }
+        return fe_bg
+    }
+    dirty: list<Rect>
+    total_t0, t0e := time::monotonic_ns()
+    if t0e != noerr {
+        c1 := window::close(&mut win)
+        if c1 != noerr { return t0e }
+        return t0e
+    }
+    accum     := 0
+    finished  := false
+    count     := 0
+    hud_score := -1
+    hud_wave  := -1
+    hud_hp    := -1
+    for !finished {
+        if max_frames > 0 && count >= max_frames { break }
+        f0, fe0 := time::monotonic_ns()
+        if fe0 != noerr {
+            c1 := window::close(&mut win)
+            if c1 != noerr { return fe0 }
+            return fe0
+        }
+        evs, eve := window::poll_events(&mut win)
+        if eve != noerr {
+            c1 := window::close(&mut win)
+            if c1 != noerr { return eve }
+            return eve
+        }
+        for ev in evs {
+            is_quit := case ev{
+                    quit => true,
+                    key_down(k) => k == 9,
+                    key_up(k) => false,
+                    mouse_down(b, mx, my) => false,
+                    mouse_up(b, mx, my) => false,
+                    mouse_move(mx, my) => false,
+            }
+            if is_quit { finished = true }
+        }
+        accum = physics_laws::step_accum(accum, 16667)
+        if accum >= 16667 {
+            step_game(&mut gs, count.clone(), 0.0, 0.0)
+            accum = accum - 16667
+        }
+        redraw_hud := gs.score != hud_score || gs.wave != hud_wave || gs.hp != hud_hp
+        if redraw_hud {
+            hud_score = gs.score.clone()
+            hud_wave = gs.wave.clone()
+            hud_hp = gs.hp.clone()
+        }
+        dirty = render_frame_in_place(&mut frame, &bg, &gs, &dirty, redraw_hud)
+        perr := window::present(&mut win, &frame)
+        if perr != noerr {
+            c1 := window::close(&mut win)
+            if c1 != noerr { return perr }
+            return perr
+        }
+        f1, fe1 := time::monotonic_ns()
+        if fe1 != noerr {
+            c1 := window::close(&mut win)
+            if c1 != noerr { return fe1 }
+            return fe1
+        }
+        dt_us := time::elapsed_ns(f0, f1) / 1000
+        frame_us.push(dt_us)
+        count = count + 1
+    }
+    total_t1, t1e := time::monotonic_ns()
+    c_win := window::close(&mut win)
+    if t1e != noerr {
+        if c_win != noerr { return t1e }
+        return t1e
+    }
+    if c_win != noerr { return c_win }
+
+    if shot_path != "" {
+        png_data, pe_png := png::encode(&frame)
+        if pe_png != noerr { return pe_png }
+        wse := os::write_bytes(shot_path, png_data)
+        if wse != noerr { return wse }
+    }
+    hse := save_highscore(hs_path, gs.score.clone(), gs.wave.clone())
+    if hse != noerr { return hse }
+
+    sorted_us := sort::ints(frame_us)
+    med_us    := if sorted_us.len() > 0 { sorted_us[sorted_us.len() / 2].clone() } else { 0 }
+    p99_idx   := if sorted_us.len() > 0 { (sorted_us.len() * 99) / 100 } else { 0 }
+    if p99_idx >= sorted_us.len() && sorted_us.len() > 0 { p99_idx = sorted_us.len() - 1 }
+    p99_us   := if sorted_us.len() > 0 { sorted_us[p99_idx].clone() } else { 0 }
+    total_ms := time::elapsed_ns(total_t0, total_t1) / 1000000
+    return io::print("ARENA_STATS frames=" + count.to_str() + " total_ms=" + total_ms.to_str() +
+            " median_us=" + med_us.to_str() + " p99_us=" + p99_us.to_str() + " score=" +
+            gs.score.to_str() + " wave=" + gs.wave.to_str())
+}

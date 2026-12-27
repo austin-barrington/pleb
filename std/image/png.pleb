@@ -1,0 +1,243 @@
+# RFC 2083 PNG encoder and decoder (8-bit RGBA & RGB, all 5 PNG scanline filters, CRC-32 verified).
+
+import std/bytes
+import std/compress/gzip
+import std/compress/zlib
+import std/encoding/binary
+import std/image
+import std/math/bits
+
+# Pure helper: RFC 2083 Section 6.6 Paeth predictor for PNG scanline filtering.
+func paeth_predictor(a: int, b: int, c: int) int {
+    p  := a.clone() + b.clone() - c.clone()
+    pa := if p >= a { p.clone() - a.clone() } else { a.clone() - p.clone() }
+    pb := if p >= b { p.clone() - b.clone() } else { b.clone() - p.clone() }
+    pc := if p >= c { p - c } else { c - p }
+    if pa <= pb && pa <= pc { return a }
+    if pb <= pc { return b }
+    return c
+}
+
+# Pure helper: bytes per pixel for supported PNG color types (2 = RGB, 6 = RGBA).
+func bytes_per_pixel(color_type: int) int {
+    if color_type == 6 { return 4 }
+    if color_type == 2 { return 3 }
+    if color_type == 0 { return 1 }
+    if color_type == 4 { return 2 }
+    return 0
+}
+
+# Pure helper: encoded raw scanline byte size (1 filter byte + width * bpp).
+func scanline_bytes(width: int, bpp: int) int {
+    return 1 + width * bpp
+}
+
+func push_all(dst: &mut list<byte>, src: list<byte>) {
+    for b in src { dst.push(b) }
+}
+
+func write_chunk(out: &mut list<byte>, chunk_type: str, data: &list<byte>) {
+    push_all(out, binary::put_u32_be(data.len()))
+    body := chunk_type.bytes()
+    for i := 0; i < data.len(); i = i + 1 { body.push(data[i.clone()].clone()) }
+    crc := gzip::crc32(&body)
+    push_all(out, body)
+    push_all(out, binary::put_u32_be(crc))
+}
+
+# Encodes an image::Rgba buffer into a standard 8-bit RGBA PNG byte stream.
+func encode(img: &image::Rgba) (list<byte>, err) {
+    if img.width <= 0 || img.height <= 0 {
+        return [], error("png: invalid image dimensions")
+    }
+    if img.pixels.len() != img.width * img.height * 4 {
+        return [], error("png: pixel buffer size mismatch")
+    }
+    # PNG 8-byte magic signature.
+    out: list<byte> = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    # IHDR chunk: width(4) height(4) bit_depth=8 color_type=6(RGBA) comp=0 filter=0 interlace=0.
+    ihdr: list<byte>
+    push_all(&mut ihdr, binary::put_u32_be(img.width.clone()))
+    push_all(&mut ihdr, binary::put_u32_be(img.height.clone()))
+    ihdr.push(0x08)
+    ihdr.push(0x06)
+    ihdr.push(0x00)
+    ihdr.push(0x00)
+    ihdr.push(0x00)
+    write_chunk(&mut out, "IHDR", &ihdr)
+    # Build filtered scanlines using Filter 1 (Sub) for compact compression.
+    stride := img.width.clone() * 4
+    raw: list<byte>
+    for y := 0; y < img.height; y = y + 1 {
+        raw.push(0x01)
+        row_off := y.clone() * stride.clone()
+        for x := 0; x < stride; x = x + 1 {
+            cur  := bits::byte_to_int(img.pixels[row_off.clone() + x.clone()].clone())
+            left := if x >= 4 {
+                bits::byte_to_int(img.pixels[row_off.clone() + x.clone() -
+                        4].clone())
+            } else { 0 }
+            diff := (cur - left) % 256
+            if diff < 0 { diff = diff + 256 }
+            raw.push(bits::low_byte(diff))
+        }
+    }
+    idat, zerr := zlib::compress_level(raw, 6)
+    if zerr != noerr { return [], zerr }
+    write_chunk(&mut out, "IDAT", &idat)
+    empty_b: list<byte>
+    write_chunk(&mut out, "IEND", &empty_b)
+    return out, noerr
+}
+
+# Decodes a standard 8-bit PNG (grayscale, RGB, gray+alpha, or RGBA) into an image::Rgba buffer.
+func decode(data: &list<byte>) (image::Rgba, err) {
+    empty := image::Rgba{width: 0, height: 0, pixels: []}
+    sig: list<byte> = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    if data.len() < 33 || !bytes::has_prefix(data, &sig) {
+        return empty, error("png: invalid PNG signature")
+    }
+    pos        := 8
+    n          := data.len()
+    width      := 0
+    height     := 0
+    bit_depth  := 0
+    color_type := 0
+    saw_ihdr   := false
+    idat_all: list<byte>
+    for pos + 12 <= n {
+        clen, e1 := binary::u32_be(data, pos.clone())
+        if e1 != noerr { return empty, e1 }
+        if pos + 12 + clen > n { return empty, error("png: truncated chunk") }
+        ctype, cerr := bytes::to_str(bytes::slice(data, pos.clone() + 4, pos.clone() + 8))
+        if cerr != noerr { return empty, cerr }
+        body_with_type := bytes::slice(data, pos.clone() + 4, pos.clone() + 8 + clen.clone())
+        want_crc, e2 := binary::u32_be(data, pos.clone() + 8 + clen.clone())
+        if e2 != noerr { return empty, e2 }
+        if gzip::crc32(&body_with_type) != want_crc { return empty, error("png: chunk CRC-32 mismatch") }
+        dstart := pos.clone() + 8
+        if ctype == "IHDR" {
+            if clen != 13 { return empty, error("png: invalid IHDR length") }
+            w, ew := binary::u32_be(data, dstart.clone())
+            if ew != noerr { return empty, ew }
+            h, eh := binary::u32_be(data, dstart.clone() + 4)
+            if eh != noerr { return empty, eh }
+            if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
+                return empty, error("png: invalid IHDR dimensions")
+            }
+            bit_depth = bits::byte_to_int(data[dstart.clone() + 8].clone())
+            color_type = bits::byte_to_int(data[dstart.clone() + 9].clone())
+            comp  := bits::byte_to_int(data[dstart.clone() + 10].clone())
+            filt  := bits::byte_to_int(data[dstart.clone() + 11].clone())
+            inter := bits::byte_to_int(data[dstart + 12].clone())
+            if bit_depth != 8 || comp != 0 || filt != 0 || inter != 0 {
+                return empty, error("png: only 8-bit non-interlaced PNGs are supported")
+            }
+            width = w
+            height = h
+            saw_ihdr = true
+        } else if ctype == "IDAT" {
+            for i := 0; i < clen; i = i + 1 { idat_all.push(data[dstart.clone() + i.clone()].clone()) }
+        } else if ctype == "IEND" {
+            break
+        }
+        pos = pos + 12 + clen
+    }
+    if !saw_ihdr { return empty, error("png: missing IHDR chunk") }
+    bpp := bytes_per_pixel(color_type.clone())
+    if bpp == 0 { return empty, error("png: unsupported color type") }
+    raw, zerr := zlib::decompress(idat_all)
+    if zerr != noerr { return empty, zerr }
+    stride   := width.clone() * bpp.clone()
+    line_len := scanline_bytes(width.clone(), bpp.clone())
+    if raw.len() != height * line_len { return empty, error("png: decompressed scanline length mismatch") }
+    # Reconstruct unfiltered scanlines.
+    prev_row: list<int>
+    for i := 0; i < stride; i = i + 1 { prev_row.push(0) }
+    pixels: list<byte>
+    for y := 0; y < height; y = y + 1 {
+        off   := y.clone() * line_len.clone()
+        ftype := bits::byte_to_int(raw[off.clone()].clone())
+        cur_row: list<int>
+        for x := 0; x < stride; x = x + 1 {
+            rv   := bits::byte_to_int(raw[off.clone() + 1 + x.clone()].clone())
+            a    := if x >= bpp { cur_row[x.clone() - bpp.clone()].clone() } else { 0 }
+            b    := prev_row[x.clone()].clone()
+            c    := if x >= bpp { prev_row[x.clone() - bpp.clone()].clone() } else { 0 }
+            pred := 0
+            if ftype == 0 {
+                pred = 0
+            } else if ftype == 1 {
+                pred = a
+            } else if ftype == 2 {
+                pred = b
+            } else if ftype == 3 {
+                pred = (a + b) / 2
+            } else if ftype == 4 {
+                pred = paeth_predictor(a, b, c)
+            } else {
+                return empty, error("png: unknown scanline filter type")
+            }
+            cur_row.push((rv + pred) % 256)
+        }
+        for px := 0; px < width; px = px + 1 {
+            p := px.clone() * bpp.clone()
+            if color_type == 6 {
+                pixels.push(bits::low_byte(cur_row[p.clone()].clone()))
+                pixels.push(bits::low_byte(cur_row[p.clone() + 1].clone()))
+                pixels.push(bits::low_byte(cur_row[p.clone() + 2].clone()))
+                pixels.push(bits::low_byte(cur_row[p + 3].clone()))
+            } else if color_type == 2 {
+                pixels.push(bits::low_byte(cur_row[p.clone()].clone()))
+                pixels.push(bits::low_byte(cur_row[p.clone() + 1].clone()))
+                pixels.push(bits::low_byte(cur_row[p + 2].clone()))
+                pixels.push(0xff)
+            } else if color_type == 0 {
+                g := bits::low_byte(cur_row[p].clone())
+                pixels.push(g.clone())
+                pixels.push(g.clone())
+                pixels.push(g)
+                pixels.push(0xff)
+            } else {
+                g := bits::low_byte(cur_row[p.clone()].clone())
+                a := bits::low_byte(cur_row[p + 1].clone())
+                pixels.push(g.clone())
+                pixels.push(g.clone())
+                pixels.push(g)
+                pixels.push(a)
+            }
+        }
+        prev_row = cur_row
+    }
+    return image::Rgba{width: width, height: height, pixels: pixels}, noerr
+}
+
+law paeth_all_equal {
+    for x: int: paeth_predictor(x, x, x) == x
+}
+proof {
+    done
+}
+
+law paeth_samples {
+    paeth_predictor(0, 0, 0) == 0 && paeth_predictor(10, 0, 0) == 10 &&
+            paeth_predictor(0, 20, 0) == 20 && paeth_predictor(10, 20, 10) == 20
+}
+proof {
+    done
+}
+
+law png_bpp_values {
+    bytes_per_pixel(0) == 1 && bytes_per_pixel(2) == 3 &&
+            bytes_per_pixel(4) == 2 && bytes_per_pixel(6) == 4 && bytes_per_pixel(3) == 0
+}
+proof {
+    done
+}
+
+law scanline_bytes_rgba {
+    for w: int: scanline_bytes(w, 4) == 1 + w * 4
+}
+proof {
+    done
+}

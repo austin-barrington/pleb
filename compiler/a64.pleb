@@ -1,0 +1,479 @@
+# AArch64 instruction encoding for the per-function backend.
+#
+# Registers are numbered as in ARMv8-A: x0..x30 are 0..30; 31 is sp in
+# stack/base/add-imm/sub-imm forms and xzr in shifted-register/compare forms.
+# x16 and x17 are reserved exclusively as encoder scratch registers for
+# large immediates and displacements; callers must not hold live values in them.
+# Label addressing uses ADRP + ADD (a64-adrp / a64-add12) for +/- 4 GiB reach;
+# conditional branches invert and skip a B instruction (a64-branch) for
+# +/- 128 MiB reach.
+
+type Block = (str, list<byte>, list<(str, int, str)>)
+
+# Finished blocks, the current block's name, bytes and fixups.
+type Asm = (list<Block>, str, list<byte>, list<(str, int, str)>)
+
+const x0  = 0
+const x1  = 1
+const x2  = 2
+const x3  = 3
+const x4  = 4
+const x5  = 5
+const x6  = 6
+const x7  = 7
+const x8  = 8
+const x9  = 9
+const x10 = 10
+const x11 = 11
+const x12 = 12
+const x13 = 13
+const x14 = 14
+const x15 = 15
+const x16 = 16
+const x17 = 17
+const x19 = 19
+const x20 = 20
+const x28 = 28
+const x29 = 29
+const x30 = 30
+const sp  = 31
+const xzr = 31
+
+# AArch64 condition codes.
+const cond_eq = 0
+const cond_ne = 1
+const cond_hs = 2
+const cond_lo = 3
+const cond_mi = 4
+const cond_pl = 5
+const cond_vs = 6
+const cond_vc = 7
+const cond_hi = 8
+const cond_ls = 9
+const cond_ge = 10
+const cond_lt = 11
+const cond_gt = 12
+const cond_le = 13
+
+func invert_cond(cond: int) int {
+    if cond % 2 == 0 { return cond + 1 }
+    return cond - 1
+}
+
+func start(name: str) Asm {
+    blocks: list<Block>
+    code: list<byte>
+    fixups: list<(str, int, str)>
+    return (blocks, name, code, fixups)
+}
+
+func empty_code() list<byte> {
+    code: list<byte>
+    return code
+}
+
+func empty_fixups() list<(str, int, str)> {
+    fixups: list<(str, int, str)>
+    return fixups
+}
+
+# Close the current block and start a new one with the given name.
+func label(asm: &mut Asm, name: str) {
+    asm.0.push((asm.1.clone(), asm.2.clone(), asm.3.clone()))
+    asm.1 = name
+    asm.2 = empty_code()
+    asm.3 = empty_fixups()
+}
+
+func finish(asm: &mut Asm) list<Block> {
+    asm.0.push((asm.1.clone(), asm.2.clone(), asm.3.clone()))
+    asm.2 = empty_code()
+    asm.3 = empty_fixups()
+    return asm.0.clone()
+}
+
+func append(asm: &mut Asm, bytes: list<byte>) {
+    for octet in bytes { asm.2.push(octet) }
+}
+
+func octet(value: int) byte {
+    low := value % 256
+    if low < 0 { low = low + 256 }
+    converted := low.to_byte()
+    if converted.is_some { return converted.value }
+    return 0x00
+}
+
+# Little-endian two's complement bytes of a signed value.
+func le(value: int, width: int) list<byte> {
+    bytes: list<byte>
+    remaining := value
+    for index := 0; index < width; index = index + 1 {
+        low := remaining % 256
+        if low < 0 { low = low + 256 }
+        bytes.push(octet(low.clone()))
+        remaining = (remaining - low) / 256
+    }
+    return bytes
+}
+
+func emit(asm: &mut Asm, word: int) {
+    append(asm, le(word, 4))
+}
+
+func emit_fixup(asm: &mut Asm, kind: str, word: int, target: str) {
+    offset := asm.2.len()
+    emit(asm, word)
+    asm.3.push((kind, offset, target))
+}
+
+# ADD (immediate) dst, src, #0 — works for x0..x30 and sp (31).
+func move(asm: &mut Asm, dst: int, src: int) {
+    emit(asm, 0x91000000 + src * 32 + dst)
+}
+
+# Load any signed 64-bit immediate into reg (x0..x30), including i64::MIN.
+func set(asm: &mut Asm, reg: int, value: int) {
+    if value >= 0 {
+        emit(asm, 0xd2800000 + (value.clone() % 65536) * 32 + reg.clone())
+        rem := value / 65536
+        hw := 1
+        for rem > 0 && hw < 4 {
+            chunk := rem.clone() % 65536
+            if chunk != 0 {
+                emit(asm, 0xf2800000 + hw.clone() * 2097152 + chunk * 32 + reg.clone())
+            }
+            rem = rem / 65536
+            hw = hw + 1
+        }
+        return
+    }
+    inv := -1 - value
+    emit(asm, 0x92800000 + (inv.clone() % 65536) * 32 + reg.clone())
+    rem := inv / 65536
+    hw := 1
+    for rem > 0 && hw < 4 {
+        chunk := rem.clone() % 65536
+        if chunk != 0 {
+            emit(asm, 0xf2800000 + hw.clone() * 2097152 + (65535 - chunk) * 32 + reg.clone())
+        }
+        rem = rem / 65536
+        hw = hw + 1
+    }
+}
+
+# ADD (extended register, UXTX #0): dst|sp = base|sp + idx.
+func add_ext(asm: &mut Asm, dst: int, base: int, idx: int) {
+    emit(asm, 0x8b206000 + idx * 65536 + base * 32 + dst)
+}
+
+# SUB (extended register, UXTX #0): dst|sp = base|sp - idx.
+func sub_ext(asm: &mut Asm, dst: int, base: int, idx: int) {
+    emit(asm, 0xcb206000 + idx * 65536 + base * 32 + dst)
+}
+
+# dst|sp = base|sp + disp, materializing large displacements into x16.
+func lea(asm: &mut Asm, dst: int, base: int, disp: int) {
+    if disp == 0 {
+        move(asm, dst, base)
+        return
+    }
+    if disp > 0 && disp <= 4095 {
+        emit(asm, 0x91000000 + disp * 1024 + base * 32 + dst)
+        return
+    }
+    if disp < 0 && disp >= -4095 {
+        emit(asm, 0xd1000000 + (0 - disp) * 1024 + base * 32 + dst)
+        return
+    }
+    set(asm, x16, disp)
+    add_ext(asm, dst, base, x16)
+}
+
+func add_imm(asm: &mut Asm, reg: int, value: int) {
+    lea(asm, reg.clone(), reg, value)
+}
+
+func sub_imm(asm: &mut Asm, reg: int, value: int) {
+    if value >= -4095 && value <= 4095 {
+        lea(asm, reg.clone(), reg, 0 - value)
+        return
+    }
+    set(asm, x16, value)
+    sub_ext(asm, reg.clone(), reg, x16)
+}
+
+# LDR Xt, [base + disp] with automatic large/unaligned displacement handling.
+func load(asm: &mut Asm, reg: int, base: int, disp: int) {
+    if disp >= 0 && disp % 8 == 0 && disp <= 32760 {
+        emit(asm, 0xf9400000 + (disp / 8) * 1024 + base * 32 + reg)
+        return
+    }
+    if disp >= -256 && disp <= 255 {
+        imm9 := if disp < 0 { disp + 512 } else { disp }
+        emit(asm, 0xf8400000 + imm9 * 4096 + base * 32 + reg)
+        return
+    }
+    lea(asm, x17, base, disp)
+    emit(asm, 0xf9400000 + x17 * 32 + reg)
+}
+
+# STR Xt, [base + disp] with automatic large/unaligned displacement handling.
+func store(asm: &mut Asm, base: int, disp: int, reg: int) {
+    if disp >= 0 && disp % 8 == 0 && disp <= 32760 {
+        emit(asm, 0xf9000000 + (disp / 8) * 1024 + base * 32 + reg)
+        return
+    }
+    if disp >= -256 && disp <= 255 {
+        imm9 := if disp < 0 { disp + 512 } else { disp }
+        emit(asm, 0xf8000000 + imm9 * 4096 + base * 32 + reg)
+        return
+    }
+    lea(asm, x17, base, disp)
+    emit(asm, 0xf9000000 + x17 * 32 + reg)
+}
+
+# LDRB Wt, [base + disp] (zero-extends into Xt).
+func load_byte(asm: &mut Asm, reg: int, base: int, disp: int) {
+    if disp >= 0 && disp <= 4095 {
+        emit(asm, 0x39400000 + disp * 1024 + base * 32 + reg)
+        return
+    }
+    lea(asm, x17, base, disp)
+    emit(asm, 0x39400000 + x17 * 32 + reg)
+}
+
+# STRB Wt, [base + disp].
+func store_byte(asm: &mut Asm, base: int, disp: int, reg: int) {
+    if disp >= 0 && disp <= 4095 {
+        emit(asm, 0x39000000 + disp * 1024 + base * 32 + reg)
+        return
+    }
+    lea(asm, x17, base, disp)
+    emit(asm, 0x39000000 + x17 * 32 + reg)
+}
+
+# 16-byte aligned stack operations. Never pass reg1 == reg2 to pop_pair.
+func push_pair(asm: &mut Asm, reg1: int, reg2: int) {
+    emit(asm, 0xa9bf03e0 + reg2 * 1024 + reg1)
+}
+
+func pop_pair(asm: &mut Asm, reg1: int, reg2: int) {
+    emit(asm, 0xa8c103e0 + reg2 * 1024 + reg1)
+}
+
+func push_one(asm: &mut Asm, reg: int) {
+    sub_imm(asm, sp, 16)
+    store(asm, sp, 0, reg)
+}
+
+func pop_one(asm: &mut Asm, reg: int) {
+    load(asm, reg, sp, 0)
+    add_imm(asm, sp, 16)
+}
+
+# PC-relative label addressing via ADRP + ADD (+/- 4 GiB range).
+func adr_label(asm: &mut Asm, reg: int, target: str) {
+    emit_fixup(asm, "a64-adrp", 0x90000000 + reg.clone(), target.clone())
+    emit_fixup(asm, "a64-add12", 0x91000000 + reg.clone() * 32 + reg, target)
+}
+
+# Register ALU and bit operations (64-bit).
+func add(asm: &mut Asm, dst: int, lhs: int, rhs: int) {
+    emit(asm, 0x8b000000 + rhs * 65536 + lhs * 32 + dst)
+}
+
+func adds(asm: &mut Asm, dst: int, lhs: int, rhs: int) {
+    emit(asm, 0xab000000 + rhs * 65536 + lhs * 32 + dst)
+}
+
+func sub(asm: &mut Asm, dst: int, lhs: int, rhs: int) {
+    emit(asm, 0xcb000000 + rhs * 65536 + lhs * 32 + dst)
+}
+
+func subs(asm: &mut Asm, dst: int, lhs: int, rhs: int) {
+    emit(asm, 0xeb000000 + rhs * 65536 + lhs * 32 + dst)
+}
+
+func negs(asm: &mut Asm, dst: int, src: int) {
+    subs(asm, dst, xzr, src)
+}
+
+func mul(asm: &mut Asm, dst: int, lhs: int, rhs: int) {
+    emit(asm, 0x9b007c00 + rhs * 65536 + lhs * 32 + dst)
+}
+
+func smulh(asm: &mut Asm, dst: int, lhs: int, rhs: int) {
+    emit(asm, 0x9b407c00 + rhs * 65536 + lhs * 32 + dst)
+}
+
+func sdiv(asm: &mut Asm, dst: int, lhs: int, rhs: int) {
+    emit(asm, 0x9ac00c00 + rhs * 65536 + lhs * 32 + dst)
+}
+
+func udiv(asm: &mut Asm, dst: int, lhs: int, rhs: int) {
+    emit(asm, 0x9ac00800 + rhs * 65536 + lhs * 32 + dst)
+}
+
+# dst = minuend - mul1 * mul2.
+func msub(asm: &mut Asm, dst: int, mul1: int, mul2: int, minuend: int) {
+    emit(asm, 0x9b008000 + mul2 * 65536 + minuend * 1024 + mul1 * 32 + dst)
+}
+
+func and_reg(asm: &mut Asm, dst: int, lhs: int, rhs: int) {
+    emit(asm, 0x8a000000 + rhs * 65536 + lhs * 32 + dst)
+}
+
+# UBFM dst, src, #0, #7 (zero-extend low byte).
+func and_byte(asm: &mut Asm, dst: int, src: int) {
+    emit(asm, 0xd3401c00 + src * 32 + dst)
+}
+
+func orr(asm: &mut Asm, dst: int, lhs: int, rhs: int) {
+    emit(asm, 0xaa000000 + rhs * 65536 + lhs * 32 + dst)
+}
+
+func eor(asm: &mut Asm, dst: int, lhs: int, rhs: int) {
+    emit(asm, 0xca000000 + rhs * 65536 + lhs * 32 + dst)
+}
+
+func lsl(asm: &mut Asm, dst: int, lhs: int, rhs: int) {
+    emit(asm, 0x9ac02000 + rhs * 65536 + lhs * 32 + dst)
+}
+
+func lsr(asm: &mut Asm, dst: int, lhs: int, rhs: int) {
+    emit(asm, 0x9ac02400 + rhs * 65536 + lhs * 32 + dst)
+}
+
+func asr(asm: &mut Asm, dst: int, lhs: int, rhs: int) {
+    emit(asm, 0x9ac02800 + rhs * 65536 + lhs * 32 + dst)
+}
+
+func lsl_imm(asm: &mut Asm, dst: int, src: int, shift: int) {
+    if shift == 0 {
+        move(asm, dst, src)
+        return
+    }
+    emit(asm, 0xd3400000 + (64 - shift.clone()) * 65536 + (63 - shift) * 1024 + src * 32 + dst)
+}
+
+func asr_imm(asm: &mut Asm, dst: int, src: int, shift: int) {
+    if shift == 0 {
+        move(asm, dst, src)
+        return
+    }
+    emit(asm, 0x9340fc00 + shift * 65536 + src * 32 + dst)
+}
+
+func clz(asm: &mut Asm, dst: int, src: int) {
+    emit(asm, 0xdac01000 + src * 32 + dst)
+}
+
+func cmp(asm: &mut Asm, lhs: int, rhs: int) {
+    emit(asm, 0xeb00001f + rhs * 65536 + lhs * 32)
+}
+
+func cmp_imm(asm: &mut Asm, reg: int, value: int) {
+    if value >= 0 && value <= 4095 {
+        emit(asm, 0xf100001f + value * 1024 + reg * 32)
+        return
+    }
+    if value < 0 && value >= -4095 {
+        emit(asm, 0xb100001f + (0 - value) * 1024 + reg * 32)
+        return
+    }
+    set(asm, x16, value)
+    cmp(asm, reg, x16)
+}
+
+func tst(asm: &mut Asm, lhs: int, rhs: int) {
+    emit(asm, 0xea00001f + rhs * 65536 + lhs * 32)
+}
+
+func cset(asm: &mut Asm, dst: int, cond: int) {
+    emit(asm, 0x9a9f07e0 + invert_cond(cond) * 4096 + dst)
+}
+
+# Control flow (+/- 128 MiB reach for both unconditional and conditional).
+func jump(asm: &mut Asm, target: str) {
+    emit_fixup(asm, "a64-branch", 0x14000000, target)
+}
+
+func call(asm: &mut Asm, target: str) {
+    emit_fixup(asm, "a64-branch", 0x94000000, target)
+}
+
+func blr(asm: &mut Asm, reg: int) {
+    emit(asm, 0xd63f0000 + reg * 32)
+}
+
+# Scalar double-precision floating-point helpers (d0..d7).
+func fmov_to_d(asm: &mut Asm, dreg: int, xreg: int) {
+    emit(asm, 0x9e670000 + xreg * 32 + dreg)
+}
+
+func fmov_from_d(asm: &mut Asm, xreg: int, dreg: int) {
+    emit(asm, 0x9e660000 + dreg * 32 + xreg)
+}
+
+func fadd_d(asm: &mut Asm, dst: int, lhs: int, rhs: int) {
+    emit(asm, 0x1e602800 + rhs * 65536 + lhs * 32 + dst)
+}
+
+func fsub_d(asm: &mut Asm, dst: int, lhs: int, rhs: int) {
+    emit(asm, 0x1e603800 + rhs * 65536 + lhs * 32 + dst)
+}
+
+func fmul_d(asm: &mut Asm, dst: int, lhs: int, rhs: int) {
+    emit(asm, 0x1e600800 + rhs * 65536 + lhs * 32 + dst)
+}
+
+func fdiv_d(asm: &mut Asm, dst: int, lhs: int, rhs: int) {
+    emit(asm, 0x1e601800 + rhs * 65536 + lhs * 32 + dst)
+}
+
+func frintz_d(asm: &mut Asm, dst: int, src: int) {
+    emit(asm, 0x1e65c000 + src * 32 + dst)
+}
+
+func fcmp_d(asm: &mut Asm, lhs: int, rhs: int) {
+    emit(asm, 0x1e602000 + rhs * 65536 + lhs * 32)
+}
+
+func fmov_d(asm: &mut Asm, dst: int, src: int) {
+    emit(asm, 0x1e604000 + src * 32 + dst)
+}
+
+func branch(asm: &mut Asm, cond: int, target: str) {
+    emit(asm, 0x54000040 + invert_cond(cond))
+    jump(asm, target)
+}
+
+func ret(asm: &mut Asm) {
+    emit(asm, 0xd65f03c0)
+}
+
+func svc(asm: &mut Asm) {
+    emit(asm, 0xd4000001)
+}
+
+# ARMv8.0-A LL/SC atomics (portable across all AArch64 cores, no LSE required).
+func ldaxr(asm: &mut Asm, dst: int, addr_reg: int) {
+    emit(asm, 0xc85ffc00 + addr_reg * 32 + dst)
+}
+
+func stlxr(asm: &mut Asm, status_reg: int, src: int, addr_reg: int) {
+    emit(asm, 0xc800fc00 + status_reg * 65536 + addr_reg * 32 + src)
+}
+
+func ldar(asm: &mut Asm, dst: int, addr_reg: int) {
+    emit(asm, 0xc8dffc00 + addr_reg * 32 + dst)
+}
+
+func stlr(asm: &mut Asm, src: int, addr_reg: int) {
+    emit(asm, 0xc89ffc00 + addr_reg * 32 + src)
+}
+
+func yield_cpu(asm: &mut Asm) {
+    emit(asm, 0xd503203f)
+}

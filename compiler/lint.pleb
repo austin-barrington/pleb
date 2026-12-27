@@ -1,0 +1,165 @@
+import std/io
+
+import diagnostics
+
+# Naming convention linter for `pleb check --lint` (guide/FMT.md W101-W105).
+# Default `pleb check` does not invoke this pass so valid corpus programs
+# remain quiet on stdout and stderr.
+
+type Node = (str, str, int, int, list<int>)
+
+func is_upper(b: byte) bool {
+    return b >= 0x41 && b <= 0x5a
+}
+
+func is_lower(b: byte) bool {
+    return b >= 0x61 && b <= 0x7a
+}
+
+func is_snake_case(name: str) bool {
+    bytes := name.bytes()
+    if bytes.len() == 0 { return true }
+    for b in bytes {
+        if is_upper(b) { return false }
+    }
+    return true
+}
+
+func is_screaming_snake(name: str) bool {
+    bytes := name.bytes()
+    if bytes.len() == 0 { return true }
+    for b in bytes {
+        if is_lower(b) { return false }
+    }
+    return true
+}
+
+func is_camel_case(name: str) bool {
+    bytes := name.bytes()
+    if bytes.len() == 0 { return true }
+    if !is_upper(bytes[0].clone()) { return false }
+    for b in bytes {
+        if b == 0x5f { return false }
+    }
+    return true
+}
+
+# True when an identifier contains a run of 3 or more consecutive ASCII
+# uppercase letters (an all-caps acronym of length > 2, e.g. HTTPServer).
+func has_allcaps_acronym(name: str) bool {
+    run := 0
+    for b in name.bytes() {
+        if is_upper(b) {
+            run = run + 1
+            if run > 2 { return true }
+        } else {
+            run = 0
+        }
+    }
+    return false
+}
+
+func emit_warning(
+    out:        &mut list<str>,
+    path:       str,
+    source:     &str,
+    code:       str,
+    start:      int,
+    end:        int,
+    message:    str,
+    suggestion: str
+) {
+    lines := diagnostics::render(path.clone(), source.clone(), code, start, end, message,
+            suggestion)
+    for line, index in lines {
+        if index == 0 {
+            head   := line.clone()
+            prefix := path.clone() + ":"
+            split  := head.split(": error ")
+            if split.len() > 1 {
+                out.push(split[0].clone() + ": warning " + head.slice(split[0].len() + 8,
+                        head.len()))
+            } else {
+                out.push(prefix + line)
+            }
+        } else {
+            out.push(line)
+        }
+    }
+}
+
+func check_file(path: str, source: str, nodes: &list<Node>, roots: &list<int>) list<str> {
+    out: list<str>
+    for root in roots.clone() {
+        if root < 0 || root >= nodes.len() { continue }
+        item := nodes[root.clone()].clone()
+        kind := item.0.clone()
+        name := item.1.clone()
+        if name == "" || name == "_" { continue }
+        if kind == "struct" || kind == "choice" || kind == "alias" {
+            if !is_camel_case(name.clone()) {
+                emit_warning(&mut out, path.clone(), &source, "W102", item.2.clone(),
+                        item.3.clone(),
+                        "type name " + name.clone() + " should be CamelCase",
+                        "rename " + name.clone() + " to CamelCase without underscores")
+            }
+            if has_allcaps_acronym(name.clone()) {
+                emit_warning(&mut out, path.clone(), &source, "W105", item.2.clone(),
+                        item.3.clone(),
+                        "identifier " + name.clone() +
+                        " contains an all-caps acronym longer than 2 letters",
+                        "capitalize only the first letter of the acronym (e.g. HttpServer)")
+            }
+        } else if kind == "function" {
+            if !is_snake_case(name.clone()) {
+                emit_warning(&mut out, path.clone(), &source, "W103", item.2.clone(),
+                        item.3.clone(),
+                        "function name " + name.clone() + " should be snake_case",
+                        "rename " + name.clone() + " using lowercase letters and underscores")
+            }
+            if has_allcaps_acronym(name.clone()) {
+                emit_warning(&mut out, path.clone(), &source, "W105", item.2.clone(),
+                        item.3.clone(),
+                        "identifier " + name.clone() +
+                        " contains an all-caps acronym longer than 2 letters",
+                        "use lowercase acronym letters in snake_case names")
+            }
+        } else if kind == "constant" {
+            if !is_screaming_snake(name.clone()) {
+                emit_warning(&mut out, path.clone(), &source, "W104", item.2.clone(),
+                        item.3.clone(),
+                        "const name " + name.clone() + " should be SCREAMING_SNAKE",
+                        "rename " + name + " using uppercase letters and underscores")
+            }
+        }
+    }
+    for item in nodes.clone() {
+        kind := item.0.clone()
+        if kind != "parameter" && kind != "bind" && kind != "typed-binding" &&
+                kind != "binding-name" && kind != "range-name" {
+            continue
+        }
+        name := item.1.clone()
+        if name == "" || name == "_" { continue }
+        if !is_snake_case(name.clone()) {
+            emit_warning(&mut out, path.clone(), &source, "W101", item.2.clone(), item.3.clone(),
+                    "local variable " + name.clone() + " should be snake_case",
+                    "rename " + name.clone() + " using lowercase letters and underscores")
+        }
+        if has_allcaps_acronym(name.clone()) {
+            emit_warning(&mut out, path.clone(), &source, "W105", item.2.clone(), item.3.clone(),
+                    "identifier " + name.clone() +
+                    " contains an all-caps acronym longer than 2 letters",
+                    "use lowercase acronym letters in snake_case names")
+        }
+    }
+    return out
+}
+
+func print_warnings(warnings: list<str>) err {
+    for line in warnings {
+        printed := io::eprint(line)
+        if printed != noerr { return printed }
+    }
+    return noerr
+}

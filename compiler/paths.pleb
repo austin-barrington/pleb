@@ -1,0 +1,99 @@
+# OS-neutral path helpers shared by the driver, project loader, and tooling.
+
+func is_sep(b: byte) bool {
+    return b == 0x2f || b == 0x5c
+}
+
+func is_drive_letter(b: byte) bool {
+    return (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a)
+}
+
+func is_absolute(path: str) bool {
+    bytes := path.bytes()
+    if bytes.len() == 0 { return false }
+    if is_sep(bytes[0].clone()) { return true }
+    if bytes.len() >= 3 && is_drive_letter(bytes[0].clone()) && bytes[1].clone() == 0x3a &&
+            is_sep(bytes[2].clone()) {
+        return true
+    }
+    return false
+}
+
+func trimmed(path: str) str {
+    result := path
+    for result.len() > 1 {
+        bytes := result.bytes()
+        if !is_sep(bytes[bytes.len() - 1].clone()) { break }
+        if bytes.len() == 3 && is_drive_letter(bytes[0].clone()) && bytes[1].clone() == 0x3a {
+            break
+        }
+        result = result.slice(0, result.len() - 1)
+    }
+    return result
+}
+
+func last_sep(path: str) int {
+    bytes := path.bytes()
+    found := -1
+    for value, index in bytes {
+        if is_sep(value) { found = index }
+    }
+    return found
+}
+
+func join(base: str, child: str) str {
+    if is_absolute(child.clone()) || base == "" { return child }
+    bytes := base.bytes()
+    if is_sep(bytes[bytes.len() - 1].clone()) { return base + child }
+    return base + "/" + child
+}
+
+# Directory part of `path`, or "" when there is no separator.
+func directory(path: str) str {
+    text  := trimmed(path)
+    slash := last_sep(text.clone())
+    if slash < 0 { return "" }
+    if slash == 0 { return text.slice(0, 1) }
+    if slash == 2 {
+        bytes := text.bytes()
+        if bytes.len() >= 3 && is_drive_letter(bytes[0].clone()) && bytes[1].clone() == 0x3a {
+            return text.slice(0, 3)
+        }
+    }
+    return text.slice(0, slash)
+}
+
+func base_name(path: str) str {
+    text  := trimmed(path)
+    slash := last_sep(text.clone())
+    return text.slice(slash + 1, text.len())
+}
+
+func without_extension(path: str, ext: str) str {
+    if ext != "" && path.ends_with(ext.clone()) {
+        return path.slice(0, path.len() - ext.len())
+    }
+    return path
+}
+
+# Remove the final file extension, matching Rust's Path::with_extension("").
+func strip_extension(path: str) str {
+    slash := -1
+    dot   := -1
+    for value, index in path.bytes() {
+        if is_sep(value.clone()) {
+            slash = index
+            dot = -1
+        } else if value == 0x2e {
+            dot = index
+        }
+    }
+    name := path.slice(slash + 1, path.len())
+    if dot <= slash + 1 || name == ".." { return path }
+    return path.slice(0, dot)
+}
+
+func exe_suffix(target: str) str {
+    if target.starts_with("windows-") { return ".exe" }
+    return ""
+}

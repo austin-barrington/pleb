@@ -1,0 +1,982 @@
+# The formatter: a port of the seed's src/format.rs.
+#
+# The seed's parser records a role for every token (binary operator, block
+# brace, signature parenthesis and so on) and splits the file into sections,
+# one per declaration. `fmt` sorts the sections, then renders each one's
+# tokens into lines by their roles. Here the file is first parsed with
+# parser::program, so syntax errors match `check`. The roles are then
+# assigned by one scan over the raw tokens, which follows the seed's grammar
+# for the places that set a role, with a small scanner for types.
+
+import lexer
+import parser
+
+type Token = (str, str, int, int)
+# Text, token kind, role, and the spaces before it.
+type Piece = (str, str, str, int)
+# Indent, continuation indent, pieces, alignment kind ("" for none) and the
+# index of the aligned piece.
+type Line = (int, int, list<Piece>, str, int)
+# Order, key, and the range of tokens.
+type Section = (int, str, int, int)
+
+const line_limit = 100
+
+struct Renderer {
+    lines:              list<Line>,
+    indent:             int,
+    continuation_indent: int,
+    pieces:             list<Piece>,
+    scopes:             list<str>,
+    record_declaration: str,
+    continuation:       bool,
+}
+
+# Format a source file. Returns its lines, each to be followed by a newline.
+func format(source: str) (list<str>, err) {
+    imports, nodes, roots, parse_error := parser::program(source.clone())
+    if parse_error != noerr { return [], parse_error }
+    tokens, lex_error := lexer::lex(source)
+    if lex_error != noerr { return [], lex_error }
+    roles, starts := roles_of(&tokens)
+    sections := sorted(sections_of(&tokens, starts))
+
+    lines: list<Line>
+    previous_order := -1
+    previous_group := -1
+    trailing := 0
+    for section in sections {
+        order := section.0.clone()
+        group := import_group(section.1.clone())
+        original_gap := kind_at(&tokens, section.2.clone()) == "newline"
+        if previous_order >= 0 && (previous_order != order || previous_group != group || (order != 0 && original_gap)) {
+            lines.push(empty_line())
+        }
+        for line in render(&tokens, &roles, section.2.clone(), section.3.clone()) { lines.push(line) }
+        previous_order = order
+        previous_group = group
+        if section.3 > trailing { trailing = section.3.clone() }
+    }
+    suffix := render(&tokens, &roles, trailing.clone(), tokens.len())
+    if suffix.len() > 0 && kind_at(&tokens, trailing) == "newline" && lines.len() > 0 { lines.push(empty_line()) }
+    for line in suffix { lines.push(line) }
+
+    wrapped: list<Line>
+    for line in lines {
+        for part in wrap_line(line) { wrapped.push(part) }
+    }
+    aligned := align(wrapped)
+    output: list<str>
+    for line in aligned { output.push(write_line(line)) }
+    if output.len() == 0 { output.push("") }
+    return output, noerr
+}
+
+func empty_line() Line {
+    pieces: list<Piece>
+    return (0, 0, pieces, "", 0)
+}
+
+func import_group(path: str) int {
+    first := path.split("/")[0].clone()
+    if first == "" || first == "std" { return 0 }
+    if first == "local" || !path.contains("/") { return 1 }
+    return 2
+}
+
+# Sort sections by order, import group and key, keeping the file order of
+# equal sections as the seed's stable sort does.
+func sorted(sections: list<Section>) list<Section> {
+    result := sections
+    for i := 1; i < result.len(); i = i + 1 {
+        for j := i.clone(); j > 0; j = j - 1 {
+            left := result[j - 1].clone()
+            right := result[j.clone()].clone()
+            if !before(right.clone(), left.clone()) { break }
+            result[j - 1] = right
+            result[j.clone()] = left
+        }
+    }
+    return result
+}
+
+func before(a: Section, b: Section) bool {
+    if a.0 != b.0 { return a.0 < b.0 }
+    group_a := import_group(a.1.clone())
+    group_b := import_group(b.1.clone())
+    if group_a != group_b { return group_a < group_b }
+    return a.1 < b.1
+}
+
+# ---------------------------------------------------------------------------
+# Tokens
+
+func token_of(tokens: &list<Token>, index: int) Token {
+    found := tokens.get(index)
+    if found.is_some { return found.value }
+    return ("eof", "", 0, 0)
+}
+
+func kind_at(tokens: &list<Token>, index: int) str {
+    return token_of(tokens, index).0
+}
+
+func text_at(tokens: &list<Token>, index: int) str {
+    return token_of(tokens, index).1
+}
+
+func trivia(kind: str) bool {
+    return kind == "newline" || kind == "comment"
+}
+
+func skip_trivia(tokens: &list<Token>, start: int) int {
+    index := start
+    for index < tokens.len() && trivia(kind_at(tokens, index.clone())) { index = index + 1 }
+    return index
+}
+
+func digits_only(text: str) bool {
+    if text.len() == 0 { return false }
+    for value in text.bytes() {
+        if value < 0x30 || value > 0x39 { return false }
+    }
+    return true
+}
+
+func chars(text: str) int {
+    return text.chars().len()
+}
+
+# ---------------------------------------------------------------------------
+# Roles and sections
+
+func container_name(text: str) bool {
+    return text == "list" || text == "map" || text == "opt" || text == "channel" || text == "handle"
+}
+
+# Scan one type starting at start and return the index after it. Marks the
+# angle brackets of container types and the & of references.
+func scan_type(tokens: &list<Token>, roles: &mut list<str>, start: int) int {
+    stack: list<str>
+    index := skip_trivia(tokens, start)
+    need := true
+    for step := 0; step < tokens.len() * 4 + 4; step = step + 1 {
+        if need {
+            text := text_at(tokens, index.clone())
+            if text == "&" {
+                roles[index.clone()] = "unary"
+                index = index + 1
+                if text_at(tokens, index.clone()) == "mut" { index = index + 1 }
+                continue
+            }
+            if text == "(" {
+                stack.push("(")
+                index = skip_trivia(tokens, index + 1)
+                continue
+            }
+            if text == "func" {
+                stack.push("func")
+                index = skip_trivia(tokens, index + 2)
+                if text_at(tokens, index.clone()) == ")" { need = false }
+                continue
+            }
+            if container_name(text) && text_at(tokens, index + 1) == "<" {
+                roles[index + 1] = "angle"
+                stack.push("<")
+                index = skip_trivia(tokens, index + 2)
+                continue
+            }
+            if text_at(tokens, index + 1) == "::" && kind_at(tokens, index + 2) == "word" {
+                index = index + 3
+                need = false
+                continue
+            }
+            index = index + 1
+            need = false
+            continue
+        }
+        if stack.len() == 0 { return index }
+        index = skip_trivia(tokens, index)
+        text := text_at(tokens, index.clone())
+        if text == "," {
+            index = skip_trivia(tokens, index + 1)
+            need = true
+            continue
+        }
+        popped := stack.pop()
+        opener := if popped.is_some { popped.value } else { "" }
+        if text == ">" { roles[index.clone()] = "angle" }
+        index = index + 1
+        if opener == "func" {
+            following := token_of(tokens, index.clone())
+            if following.0 == "word" || following.1 == "(" || following.1 == "&" || following.1 == "func" { need = true }
+        }
+    }
+    return index
+}
+
+# Whether a token ends an operand, so a following - is binary.
+func operand_end(token: Token) bool {
+    return token.0 == "word" || token.0 == "number" || token.0 == "string" ||
+            [")", "]", "}", "true", "false", "noerr"].contains(token.1)
+}
+
+# Whether the block between two braces stays on one line: no newline, and
+# something inside.
+func inline_block(tokens: &list<Token>, open: int, close: int) bool {
+    filled := false
+    for index := open + 1; index < close; index = index + 1 {
+        kind := kind_at(tokens, index.clone())
+        if kind == "newline" { return false }
+        if kind != "comment" { filled = true }
+    }
+    return filled
+}
+
+func last_pending(pending: &list<(int, str)>) (int, str) {
+    found := pending.get(pending.len() - 1)
+    if found.is_some { return found.value }
+    return (-1, "")
+}
+
+# Each token's role, as the seed's parser assigns it, and the index of each
+# declaration's keyword.
+func roles_of(tokens: &list<Token>) (list<str>, list<int>) {
+    roles: list<str>
+    for token in tokens.clone() { roles.push("plain") }
+    starts: list<int>
+    # Open braces, brackets and parentheses: kind and index.
+    scopes: list<(str, int)>
+    # The kind of the next brace at a depth, scheduled by the keyword
+    # that introduces it.
+    pending: list<(int, str)>
+    import_line := false
+    alias := false
+    signature_next := false
+    record_kind := ""
+    # Law binders: "name" before a binder's colon, "after" after its type.
+    binders := ""
+    type_end := -1
+    declarations := ["import", "const", "type", "struct", "choice", "func", "law"]
+    binary := ["+", "*", "%", "==", "!=", "<=", ">=", "&&", "||", "<", ">", "/"]
+    index := 0
+    for step := 0; step < tokens.len() * 2 + 2; step = step + 1 {
+        if index >= tokens.len() { break }
+        token := token_of(tokens, index.clone())
+        kind := token.0.clone()
+        text := token.1.clone()
+        if kind == "newline" {
+            import_line = false
+            index = index + 1
+            continue
+        }
+        if kind == "comment" || kind == "eof" {
+            index = index + 1
+            continue
+        }
+        depth := scopes.len()
+        top := if depth > 0 { scopes[depth - 1].0.clone() } else { "" }
+        previous := if index > 0 { token_of(tokens, index - 1) } else { ("newline", "", 0, 0) }
+        line_start := previous.0 == "newline"
+        if depth == 0 && line_start && declarations.contains(text.clone()) {
+            starts.push(index.clone())
+            if text == "import" { import_line = true }
+            if text == "type" { alias = true }
+            if text == "struct" || text == "choice" {
+                pending.push((0, "decl"))
+                record_kind = text.clone()
+            }
+            if text == "func" {
+                pending.push((0, "body"))
+                signature_next = true
+            }
+            if text == "law" {
+                pending.push((0, "law"))
+                signature_next = true
+            }
+            index = index + 1
+            continue
+        }
+        if depth == 0 && text == "proof" {
+            pending.push((0, "proof"))
+            index = index + 1
+            continue
+        }
+        if import_line && text == "/" {
+            roles[index.clone()] = "slash"
+            index = index + 1
+            continue
+        }
+        if text == "=" {
+            roles[index.clone()] = "binary"
+            if alias {
+                alias = false
+                index = scan_type(tokens, &mut roles, index + 1)
+                type_end = index.clone()
+                continue
+            }
+            index = index + 1
+            continue
+        }
+        if text == ":=" || text == "=>" {
+            roles[index.clone()] = "binary"
+            index = index + 1
+            continue
+        }
+        if text == ":" {
+            if binders == "after" {
+                binders = ""
+                index = index + 1
+                continue
+            }
+            if top == "signature" || top == "body" || (top == "decl" && record_kind == "struct") || binders == "name" {
+                if binders == "name" { binders = "after" }
+                index = scan_type(tokens, &mut roles, index + 1)
+                type_end = index.clone()
+                continue
+            }
+            index = index + 1
+            continue
+        }
+        if text == "," && binders == "after" {
+            binders = "name"
+            index = index + 1
+            continue
+        }
+        if text == "for" {
+            if top == "law" { binders = "name" } else { pending.push((depth.clone(), "body")) }
+            index = index + 1
+            continue
+        }
+        if text == "if" {
+            pending.push((depth.clone(), "body"))
+            index = index + 1
+            continue
+        }
+        if text == "else" {
+            following := skip_trivia(tokens, index + 1)
+            if text_at(tokens, following) != "if" { pending.push((depth.clone(), "body")) }
+            index = index + 1
+            continue
+        }
+        prior := index - 1
+        for prior >= 0 && trivia(kind_at(tokens, prior.clone())) { prior = prior - 1 }
+        step_start := top == "proof" && (line_start || text_at(tokens, prior) == "{")
+        if step_start && (text == "case" || text == "cases" || text == "induct") {
+            pending.push((depth.clone(), "proof"))
+            index = index + 1
+            continue
+        }
+        if text == "case" || text == "match" {
+            pending.push((depth.clone(), "record"))
+            index = index + 1
+            continue
+        }
+        if text == "func" {
+            pending.push((depth.clone(), "body"))
+            signature_next = true
+            index = index + 1
+            continue
+        }
+        if text == "(" {
+            if signature_next {
+                signature_next = false
+                roles[index.clone()] = "signature-open"
+                scopes.push(("signature", index.clone()))
+                index = index + 1
+                continue
+            }
+            if top == "decl" && record_kind == "choice" {
+                index = scan_type(tokens, &mut roles, index)
+                type_end = index.clone()
+                continue
+            }
+            scopes.push(("paren", index.clone()))
+            index = index + 1
+            continue
+        }
+        if text == "[" {
+            scopes.push(("bracket", index.clone()))
+            index = index + 1
+            continue
+        }
+        if text == ")" || text == "]" {
+            popped := scopes.pop()
+            closed := if popped.is_some { popped.value.0 } else { "" }
+            if closed == "signature" {
+                roles[index.clone()] = "signature-close"
+                following := token_of(tokens, index + 1)
+                if following.0 == "word" || following.1 == "(" || following.1 == "&" || following.1 == "func" {
+                    index = scan_type(tokens, &mut roles, index + 1)
+                    type_end = index.clone()
+                    continue
+                }
+            }
+            index = index + 1
+            continue
+        }
+        if text == "{" {
+            signature_next = false
+            chosen := ""
+            scheduled := last_pending(&pending)
+            if scheduled.0 == depth && (scheduled.1 == "decl" || scheduled.1 == "law") {
+                chosen = scheduled.1.clone()
+                pending.pop()
+            }
+            if chosen == "" && previous.0 == "word" && parser::capitalized(previous.1.clone()) && type_end != index {
+                chosen = "record"
+            }
+            if chosen == "" && scheduled.0 == depth {
+                chosen = scheduled.1.clone()
+                pending.pop()
+            }
+            if chosen == "" { chosen = if top == "proof" { "proof" } else { "body" } }
+            roles[index.clone()] = if chosen == "record" { "record-open" } else { "block-open" }
+            if chosen == "law" { binders = "" }
+            scopes.push((chosen, index.clone()))
+            index = index + 1
+            continue
+        }
+        if text == "}" {
+            popped := scopes.pop()
+            closed: (str, int) = if popped.is_some { popped.value } else { ("", 0) }
+            if closed.0 == "record" {
+                roles[index.clone()] = "record-close"
+            } else if closed.0 == "body" && inline_block(tokens, closed.1.clone(), index.clone()) {
+                roles[closed.1.clone()] = "inline-open"
+                roles[index.clone()] = "inline-close"
+            } else {
+                roles[index.clone()] = "block-close"
+            }
+            if closed.0 == "decl" { record_kind = "" }
+            index = index + 1
+            continue
+        }
+        if text == "map" && kind == "word" && text_at(tokens, index + 1) == "<" {
+            pending.push((depth.clone(), "record"))
+            index = scan_type(tokens, &mut roles, index)
+            type_end = index.clone()
+            continue
+        }
+        if text == "channel" && kind == "word" && text_at(tokens, index + 1) == "<" {
+            if index >= 2 && text_at(tokens, index - 2) == "sync" &&
+                    (text_at(tokens, index - 1) == "::" || text_at(tokens, index - 1) == ".") {
+                roles[index + 1] = "angle"
+                after := scan_type(tokens, &mut roles, index + 2)
+                if text_at(tokens, after.clone()) == ">" {
+                    roles[after.clone()] = "angle"
+                    type_end = after + 1
+                    index = after + 1
+                    continue
+                }
+            }
+        }
+        if binary.contains(text.clone()) {
+            roles[index.clone()] = "binary"
+        } else if text == "-" {
+            roles[index.clone()] = if operand_end(previous.clone()) { "binary" } else { "unary" }
+        } else if text == "!" || text == "&" {
+            roles[index.clone()] = "unary"
+        } else if kind == "number" && previous.1 == "." && digits_only(text) {
+            roles[index.clone()] = "index"
+        }
+        index = index + 1
+    }
+    return roles, starts
+}
+
+func order_of(keyword: str) int {
+    if keyword == "import" { return 0 }
+    if keyword == "const" { return 1 }
+    if keyword == "func" { return 3 }
+    if keyword == "law" { return 4 }
+    return 2
+}
+
+# One section per declaration: from the end of the previous one through the
+# newline that ends the declaration, as the seed's parser splits them.
+func sections_of(tokens: &list<Token>, starts: list<int>) list<Section> {
+    sections: list<Section>
+    begin := 0
+    for start, position in starts.clone() {
+        keyword := text_at(tokens, start.clone())
+        key := ""
+        if keyword == "import" {
+            for index := start + 1; index < tokens.len(); index = index + 1 {
+                token := token_of(tokens, index.clone())
+                if token.0 != "word" && token.1 != "/" { break }
+                key = key + token.1
+            }
+        }
+        next := starts.get(position + 1)
+        limit := if next.is_some { next.value } else { tokens.len() - 1 }
+        last := limit - 1
+        for last > start && trivia(kind_at(tokens, last.clone())) { last = last - 1 }
+        finish := last + 1
+        if kind_at(tokens, finish.clone()) == "comment" { finish = finish + 1 }
+        if kind_at(tokens, finish.clone()) == "newline" { finish = finish + 1 }
+        sections.push((order_of(keyword), key, begin.clone(), finish.clone()))
+        begin = finish
+    }
+    return sections
+}
+
+# ---------------------------------------------------------------------------
+# Rendering
+
+func new_renderer() Renderer {
+    return Renderer{
+        lines: [],
+        indent: 0,
+        continuation_indent: 0,
+        pieces: [],
+        scopes: [],
+        record_declaration: "",
+        continuation: false,
+    }
+}
+
+func last_piece(pieces: &list<Piece>) (Piece, bool) {
+    found := pieces.get(pieces.len() - 1)
+    if found.is_some { return found.value, true }
+    return ("", "", "", 0), false
+}
+
+func last_scope(r: &mut Renderer) str {
+    found := r.scopes.get(r.scopes.len() - 1)
+    if found.is_some { return found.value }
+    return ""
+}
+
+func line_width(line: &Line) int {
+    width := line.0.clone()
+    for piece in line.2.clone() { width = width + piece.3 + chars(piece.0) }
+    return width
+}
+
+func push_piece(r: &mut Renderer, token: Token, role: str) {
+    text := if token.0 == "comment" { token.1.trim() } else { token.1.clone() }
+    piece: Piece = (text, token.0.clone(), role.clone(), 0)
+    previous, present := last_piece(&r.pieces)
+    if present {
+        piece.3 = spacing(previous, piece.clone())
+    } else {
+        indent := 0
+        for scope in r.scopes.clone() {
+            if scope == "block" || scope == "multiline" { indent = indent + 4 }
+        }
+        r.continuation_indent = indent + 8
+        top := last_scope(r)
+        if (r.continuation.clone() && role != "block-close" && role != "signature-close") ||
+                top == "delimiter" || top == "angle" || top == "record" || top == "signature" {
+            indent = indent + 8
+        }
+        r.indent = indent
+    }
+    r.pieces.push(piece)
+}
+
+func finish_line(r: &mut Renderer) {
+    pieces := r.pieces.clone()
+    if pieces.len() == 0 { return }
+    first := pieces[0].clone()
+    second := pieces.get(1)
+    third := pieces.get(2)
+    second_text := if second.is_some { second.value.0 } else { "" }
+    third_text := if third.is_some { third.value.0 } else { "" }
+    top := last_scope(r)
+    declaration := r.record_declaration.clone()
+    alignment := ""
+    position := 0
+    if declaration != "" && r.scopes.len() == 1 && first.1 == "word" {
+        alignment = declaration.clone()
+        position = if declaration == "field" { 2 } else { 1 }
+    } else if top == "multiline" && second_text == ":" {
+        alignment = "parameter"
+        position = 2
+    } else if first.0 == "const" && third_text == "=" {
+        alignment = "constant"
+        position = 2
+    } else if first.1 == "word" && second_text == ":=" {
+        alignment = "binding"
+        position = 1
+    }
+    if alignment != "" {
+        aligned := pieces.get(position.clone())
+        if !aligned.is_some {
+            alignment = ""
+        } else if aligned.value.0 == "," {
+            alignment = ""
+        }
+    }
+    binary_end := false
+    for index := pieces.len() - 1; index >= 0; index = index - 1 {
+        piece := pieces[index.clone()].clone()
+        if piece.1 != "comment" {
+            binary_end = piece.2 == "binary"
+            break
+        }
+    }
+    last := pieces[pieces.len() - 1].clone()
+    r.continuation = binary_end || (last.0 == "," && (top == "block" || top == "") && declaration == "")
+    r.lines.push((r.indent.clone(), r.continuation_indent.clone(), pieces, alignment, position))
+    empty: list<Piece>
+    r.pieces = empty
+    r.indent = 0
+    r.continuation_indent = 0
+}
+
+func trim_blank(r: &mut Renderer) {
+    found := r.lines.get(r.lines.len() - 1)
+    if found.is_some {
+        if found.value.2.len() == 0 { r.lines.pop() }
+    }
+}
+
+func render(tokens: &list<Token>, roles: &list<str>, start: int, end: int) list<Line> {
+    r := new_renderer()
+    for index := start; index < end; index = index + 1 {
+        token := token_of(tokens, index.clone())
+        found := roles.get(index.clone())
+        role := if found.is_some { found.value } else { "plain" }
+        if token.0 == "eof" { break }
+        if token.0 == "newline" {
+            if r.pieces.len() == 0 {
+                previous := r.lines.get(r.lines.len() - 1)
+                if !r.continuation.clone() && previous.is_some {
+                    if previous.is_some {
+                        line := previous.value
+                        piece, present := last_piece(&line.2)
+                        if present && piece.2 != "block-open" && piece.2 != "record-open" && piece.2 != "signature-open" {
+                            r.lines.push(empty_line())
+                        }
+                    }
+                }
+            } else {
+                finish_line(&mut r)
+            }
+            continue
+        }
+        if token.0 == "comment" {
+            push_piece(&mut r, token, role)
+            continue
+        }
+        if role == "block-close" {
+            finish_line(&mut r)
+            trim_blank(&mut r)
+            r.scopes.pop()
+            r.continuation = false
+        } else if role == "signature-close" || role == "record-close" {
+            if last_scope(&mut r) == "multiline" {
+                finish_line(&mut r)
+                trim_blank(&mut r)
+            }
+            r.scopes.pop()
+        } else if role == "angle" && token.1 == ">" {
+            r.scopes.pop()
+        } else if role == "plain" && (token.1 == ")" || token.1 == "]") {
+            r.scopes.pop()
+        }
+        previous, present := last_piece(&r.pieces)
+        if present {
+            joins := ["else", ")", ",", "]", ";", "{", "(", ".", "::"].contains(token.1.clone())
+            if previous.2 == "block-open" || (previous.2 == "block-close" && !joins && role != "binary") {
+                finish_line(&mut r)
+            }
+        }
+        if r.pieces.len() == 0 && token.1 == "else" {
+            trim_blank(&mut r)
+            prior := r.lines.get(r.lines.len() - 1)
+            if prior.is_some {
+                line := prior.value
+                piece, closing := last_piece(&line.2)
+                if closing && piece.2 == "block-close" {
+                    r.lines.pop()
+                    r.indent = line.0.clone()
+                    r.continuation_indent = line.1.clone()
+                    r.pieces = line.2
+                }
+            }
+        }
+        if r.scopes.len() == 0 && r.pieces.len() == 0 {
+            r.record_declaration = if token.1 == "struct" { "field" } else { if token.1 == "choice" { "variant" } else { "" } }
+        }
+        push_piece(&mut r, token.clone(), role.clone())
+        if role == "block-open" {
+            r.scopes.push("block")
+        } else if role == "record-open" {
+            r.scopes.push("record")
+        } else if role == "signature-open" {
+            line: Line = (r.indent.clone(), r.continuation_indent.clone(), r.pieces.clone(), "", 0)
+            multiline := signature_multiline(tokens, roles, index.clone(), end.clone(), line)
+            r.scopes.push(if multiline.clone() { "multiline" } else { "signature" })
+            if multiline && text_at(tokens, index + 1) != ")" { finish_line(&mut r) }
+        } else if role == "angle" && token.1 == "<" {
+            r.scopes.push("angle")
+        } else if role == "plain" && (token.1 == "(" || token.1 == "[") {
+            r.scopes.push("delimiter")
+        }
+        if token.1 == "," {
+            top := last_scope(&mut r)
+            if top == "multiline" || (r.record_declaration != "" && r.scopes.len() == 1) {
+                if !trivia(kind_at(tokens, index + 1)) { finish_line(&mut r) }
+            }
+        }
+    }
+    finish_line(&mut r)
+    trim_blank(&mut r)
+    return r.lines
+}
+
+func signature_multiline(tokens: &list<Token>, roles: &list<str>, start: int, end: int, line: Line) bool {
+    width := line_width(&line)
+    previous, present := last_piece(&line.2)
+    depth := 1
+    for index := start + 1; index < end; index = index + 1 {
+        token := token_of(tokens, index.clone())
+        if trivia(token.0.clone()) { return depth > 0 }
+        found := roles.get(index.clone())
+        role := if found.is_some { found.value } else { "plain" }
+        piece: Piece = (token.1.clone(), token.0.clone(), role, 0)
+        width = width + spacing(previous, piece.clone()) + chars(token.1.clone())
+        previous = piece
+        if token.1 == "(" { depth = depth + 1 }
+        if token.1 == ")" { depth = depth - 1 }
+        if token.1 == "{" && depth == 0 { break }
+    }
+    return width > line_limit
+}
+
+# The spaces between two adjacent pieces.
+func spacing(previous: Piece, current: Piece) int {
+    if (previous.0 == "&" && current.0 == "&") ||
+            (current.0 == "." && previous.1 == "number" && previous.2 != "index" && digits_only(previous.0.clone())) {
+        return 1
+    }
+    if current.1 == "comment" { return 2 }
+    if current.2 == "block-open" || current.2 == "inline-open" || current.2 == "inline-close" || current.2 == "binary" ||
+            previous.2 == "binary" || previous.2 == "inline-open" {
+        return 1
+    }
+    if current.2 == "angle" || [")", "]", ",", ";", ".", "::", ":"].contains(current.0.clone()) ||
+            current.2 == "slash" || previous.2 == "slash" || previous.2 == "unary" ||
+            ["(", "[", ".", "::"].contains(previous.0.clone()) || (previous.2 == "angle" && previous.0 == "<") ||
+            current.2 == "record-close" || (previous.2 == "record-open" && current.1 != "comment") {
+        return 0
+    }
+    if current.2 == "record-open" ||
+            (current.0 == "[" && ![":", ",", ";", "return", "for", "in", "if"].contains(previous.0.clone())) ||
+            (current.0 == "(" && !["return", "if", "for", "in", ":", ",", ";", ")"].contains(previous.0.clone()) &&
+                    previous.2 != "inline-open") {
+        return 0
+    }
+    if current.0 == "(" && previous.0 == ")" && current.2 != "signature-open" {
+        return if previous.2 == "signature-close" { 1 } else { 0 }
+    }
+    return 1
+}
+
+# The column where a line's aligned piece starts.
+func aligned_offset(line: &Line) int {
+    offset := 0
+    for index := 0; index <= line.4; index = index + 1 {
+        piece := line.2[index.clone()].clone()
+        offset = offset + piece.3 + chars(piece.0)
+    }
+    return offset - chars(line.2[line.4.clone()].0.clone())
+}
+
+# Align runs of consecutive lines of the same kind at the same indent, when
+# every line still fits.
+func align(lines: list<Line>) list<Line> {
+    result := lines
+    start := 0
+    for start < result.len() {
+        first := result[start.clone()].clone()
+        if first.3 == "" {
+            start = start + 1
+            continue
+        }
+        end := start + 1
+        for end < result.len() {
+            candidate := result[end.clone()].clone()
+            if candidate.0 != first.0 || candidate.3 != first.3 { break }
+            end = end + 1
+        }
+        column := 0
+        for index := start.clone(); index < end; index = index + 1 {
+            line := result[index.clone()].clone()
+            offset := aligned_offset(&line)
+            if offset > column { column = offset }
+        }
+        fits := true
+        for index := start.clone(); index < end; index = index + 1 {
+            line := result[index.clone()].clone()
+            if line_width(&line) + column - aligned_offset(&line) > line_limit { fits = false }
+        }
+        if fits {
+            for index := start.clone(); index < end; index = index + 1 {
+                line := result[index.clone()].clone()
+                gap := column - aligned_offset(&line)
+                pieces := line.2.clone()
+                piece := pieces[line.4.clone()].clone()
+                piece.3 = piece.3 + gap
+                pieces[line.4.clone()] = piece
+                result[index.clone()] = (line.0, line.1, pieces, line.3, line.4)
+            }
+        }
+        start = end
+    }
+    return result
+}
+
+# Break a line after a comma or binary operator when it exceeds the limit,
+# before column alignment checks line widths so formatting is idempotent.
+func wrap_line(line: Line) list<Line> {
+    output: list<Line>
+    if line.2.len() == 0 {
+        output.push(empty_line())
+        return output
+    }
+    preserve := false
+    for piece in line.2.clone() {
+        if piece.2 == "inline-open" { preserve = true }
+    }
+    pieces := line.2.clone()
+    indent := line.0.clone()
+    first_chunk := true
+    for step := 0; step < line.2.len() + 1; step = step + 1 {
+        if pieces.len() == 0 { break }
+        width := indent.clone()
+        candidate := -1
+        overflow := false
+        # Do not break a multi-variable binding LHS (e.g. `a, b, c := expr`)
+        # across a newline at delimiter depth 0; the parser requires the LHS
+        # before `:=` to stay on one line.
+        bind_pos := -1
+        if first_chunk {
+            bdepth := 0
+            for bi := 0; bi < pieces.len(); bi = bi + 1 {
+                bt := pieces[bi.clone()].0.clone()
+                if bt == "(" || bt == "[" || bt == "{" {
+                    bdepth = bdepth + 1
+                } else if bt == ")" || bt == "]" || bt == "}" {
+                    if bdepth > 0 { bdepth = bdepth - 1 }
+                } else if bdepth == 0 && (bt == ":=" || bt == "=") {
+                    bind_pos = bi
+                    break
+                }
+            }
+        }
+        pdepth := 0
+        for index := 0; index < pieces.len(); index = index + 1 {
+            piece := pieces[index.clone()].clone()
+            width = width + chars(piece.0.clone()) + if index == 0 { 0 } else { piece.3.clone() }
+            if width > line_limit { overflow = true }
+            if !overflow && index + 1 < pieces.len() {
+                following := pieces[index + 1].clone()
+                in_lhs := bind_pos >= 0 && pdepth == 0 && index < bind_pos
+                if !in_lhs && following.1 != "comment" && (piece.0 == "," || (piece.2 == "binary" && piece.0 != "=>")) {
+                    candidate = index + 1
+                }
+            }
+            pt := piece.0.clone()
+            if pt == "(" || pt == "[" || pt == "{" {
+                pdepth = pdepth + 1
+            } else if pt == ")" || pt == "]" || pt == "}" {
+                if pdepth > 0 { pdepth = pdepth - 1 }
+            }
+        }
+        count := pieces.len()
+        if overflow && !preserve && candidate >= 0 { count = candidate }
+        chunk := pieces.slice(0, count.clone())
+        if chunk.len() > 0 {
+            head := chunk[0].clone()
+            chunk[0] = (head.0, head.1, head.2, 0)
+        }
+        alignment := if first_chunk && line.4 < count { line.3.clone() } else { "" }
+        position := if first_chunk && line.4 < count { line.4.clone() } else { 0 }
+        output.push((indent.clone(), line.1.clone(), chunk, alignment, position))
+        pieces = pieces.slice(count, pieces.len())
+        indent = line.1.clone()
+        first_chunk = false
+    }
+    return output
+}
+
+func write_line(line: Line) str {
+    if line.2.len() == 0 { return "" }
+    text := " ".repeat(line.0.clone())
+    for index := 0; index < line.2.len(); index = index + 1 {
+        piece := line.2[index.clone()].clone()
+        if index > 0 { text = text + " ".repeat(piece.3) }
+        text = text + piece.0
+    }
+    return text
+}
+
+# ---------------------------------------------------------------------------
+# Declarations, for `doc` and `test`
+
+# Each declaration other than an import: its label ("func name") and the
+# byte range of its section, with the comments before it, as `doc` shows it.
+func declarations(source: str) (list<(str, int, int)>, err) {
+    result: list<(str, int, int)>
+    tokens, lex_error := lexer::lex(source)
+    if lex_error != noerr { return result, lex_error }
+    roles, starts := roles_of(&tokens)
+    for section, index in sections_of(&tokens, starts.clone()) {
+        if section.0 == 0 { continue }
+        keyword := starts[index.clone()].clone()
+        name := skip_trivia(&tokens, keyword + 1)
+        label := text_at(&tokens, keyword) + " " + text_at(&tokens, name)
+        first := token_of(&tokens, section.2.clone())
+        last := token_of(&tokens, section.3 - 1)
+        result.push((label, first.2, last.3))
+    }
+    return result, noerr
+}
+
+# Each top-level law name, in declaration order.
+func law_names(source: str) (list<str>, err) {
+    result: list<str>
+    tokens, lex_error := lexer::lex(source)
+    if lex_error != noerr { return result, lex_error }
+    roles, starts := roles_of(&tokens)
+    for start in starts {
+        if text_at(&tokens, start.clone()) != "law" { continue }
+        position := skip_trivia(&tokens, start + 1)
+        name := text_at(&tokens, position)
+        if name != "" { result.push(name) }
+    }
+    return result, noerr
+}
+
+# Each function whose name starts with test_, and its result: "" for none,
+# "err", or "invalid" when it takes arguments or returns something else.
+func test_functions(source: str) (list<(str, str)>, err) {
+    result: list<(str, str)>
+    tokens, lex_error := lexer::lex(source)
+    if lex_error != noerr { return result, lex_error }
+    roles, starts := roles_of(&tokens)
+    for start in starts {
+        if text_at(&tokens, start.clone()) != "func" { continue }
+        position := skip_trivia(&tokens, start + 1)
+        name := text_at(&tokens, position.clone())
+        if !name.starts_with("test_") { continue }
+        open := skip_trivia(&tokens, position + 1)
+        close := skip_trivia(&tokens, open + 1)
+        after := skip_trivia(&tokens, close + 1)
+        following := text_at(&tokens, after.clone())
+        kind := "invalid"
+        if text_at(&tokens, open) == "(" && text_at(&tokens, close) == ")" {
+            if following == "{" {
+                kind = ""
+            } else if following == "err" && text_at(&tokens, skip_trivia(&tokens, after + 1)) == "{" {
+                kind = "err"
+            }
+        }
+        result.push((name, kind))
+    }
+    return result, noerr
+}

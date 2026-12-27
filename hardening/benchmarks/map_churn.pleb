@@ -1,0 +1,25 @@
+import std/io
+
+func main() err {
+    table: map<str, int>
+    for i := 0; i < 5000; i = i + 1 {
+        key := "k" + i.to_str()
+        table.put(key, i.clone())
+    }
+    total := 0
+    for i := 0; i < 5000; i = i + 1 {
+        key := "k" + i.to_str()
+        found := table.get(key)
+        if found.is_some { total = total + found.value }
+    }
+    for i := 0; i < 2500; i = i + 1 {
+        key := "k" + i.to_str()
+        table.put(key, i * 2)
+    }
+    for i := 0; i < 1000; i = i + 1 {
+        key := "k" + i.to_str()
+        removed := table.delete(key)
+        if removed.is_some { total = total + removed.value }
+    }
+    return io::print(table.len().to_str() + " " + total.to_str())
+}

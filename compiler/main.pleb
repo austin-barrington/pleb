@@ -1,0 +1,64 @@
+import std/io
+import std/process
+
+import diagnostics
+import driver
+import mod
+import tooling
+
+func main() err {
+    args, args_error := process::args()
+    if args_error != noerr { return args_error }
+    if args.len() == 2 && args[0] == "tokens" { return driver::dump_tokens(args[1]) }
+    if args.len() == 2 && args[0] == "ast" { return driver::dump_ast(args[1]) }
+    if args.len() >= 2 && args[0] == "modules" {
+        search, path_error := driver::library_dirs(&args, 2)
+        if path_error != noerr { return path_error }
+        return driver::dump_modules(args[1], search)
+    }
+    if args.len() >= 1 && args[0] == "check" { return driver::check_command(args.slice(1, args.len())) }
+    if args.len() >= 1 && args[0] == "build" { return driver::build_command(args.slice(1, args.len())) }
+    if args.len() >= 1 && args[0] == "run" { return tooling::run_command(args.slice(1, args.len())) }
+    if args.len() >= 1 && args[0] == "test" { return tooling::test_command(args.slice(1, args.len())) }
+    if args.len() >= 1 && args[0] == "doc" { return tooling::doc_command(args.slice(1, args.len())) }
+    if args.len() >= 1 && args[0] == "init" { return tooling::init_command(args.slice(1, args.len())) }
+    if args.len() >= 1 && args[0] == "get" { return mod::get_command(args.slice(1, args.len())) }
+    if args.len() >= 1 && args[0] == "mod" { return mod::mod_command(args.slice(1, args.len())) }
+    if args.len() >= 1 && args[0] == "fmt" { return driver::fmt_command(args.slice(1, args.len())) }
+    if args.len() == 1 && (args[0] == "-V" || args[0] == "--version") { return driver::version() }
+    if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") { return driver::help() }
+    if args.len() < 3 {
+        return driver::usage_exit()
+    }
+    search, opts, path_error := driver::target_options(&args, 3)
+    if path_error != noerr { return path_error }
+    target := args[0].clone()
+    input  := args[1].clone()
+    output := args[2]
+    if target == "linux-x86_64-calls-symbols" || target == "linux-x86_64-symbols" {
+        return driver::calls_symbols_for_target(input, search, "linux-x86_64")
+    }
+    if target == "linux-aarch64-calls-symbols" || target == "linux-aarch64-symbols" {
+        return driver::calls_symbols_for_target(input, search, "linux-aarch64")
+    }
+    if target == "windows-x86_64-symbols" {
+        return driver::calls_symbols_for_target(input, search, "windows-x86_64")
+    }
+    if target == "macos-x86_64-symbols" {
+        return driver::calls_symbols_for_target(input, search, "macos-x86_64")
+    }
+    if target == "macos-aarch64-symbols" {
+        return driver::calls_symbols_for_target(input, search, "macos-aarch64")
+    }
+    if target == "linux-x86_64" || target == "linux-x86_64-calls" ||
+            target == "linux-aarch64" || target == "linux-aarch64-calls" ||
+            target == "windows-x86_64" || target == "windows-x86_64-calls" ||
+            target == "macos-x86_64" || target == "macos-x86_64-calls" ||
+            target == "macos-aarch64" || target == "macos-aarch64-calls" {
+        built, build_error := driver::calls_image_for_target_with_opts(input, output.clone(),
+                search, target, opts)
+        if build_error != noerr { return diagnostics::display(build_error) }
+        return io::create_executable(output, built)
+    }
+    return error("unsupported target %s", target)
+}

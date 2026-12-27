@@ -1,0 +1,33 @@
+import std/io
+import std/sync
+
+func worker(ch: channel<int>, lo: int, hi: int) err {
+    for i := lo; i <= hi; i = i + 1 {
+        e := ch.send(i.clone())
+        if e != noerr { return e }
+    }
+    return noerr
+}
+
+func main() err {
+    ch := sync::channel<int>(64)
+    w1 := spawn(worker, ch.clone(), 1, 2500)
+    w2 := spawn(worker, ch.clone(), 2501, 5000)
+    w3 := spawn(worker, ch.clone(), 5001, 7500)
+    w4 := spawn(worker, ch.clone(), 7501, 10000)
+    total := 0
+    for i := 0; i < 10000; i = i + 1 {
+        v, e := ch.recv()
+        if e != noerr { return e }
+        total = total + v
+    }
+    e1 := w1.join()
+    if e1 != noerr { return e1 }
+    e2 := w2.join()
+    if e2 != noerr { return e2 }
+    e3 := w3.join()
+    if e3 != noerr { return e3 }
+    e4 := w4.join()
+    if e4 != noerr { return e4 }
+    return io::print(total.to_str())
+}

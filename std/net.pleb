@@ -1,0 +1,550 @@
+import std/str
+import std/strconv
+
+# TCP, UDP, and Unix-domain sockets with non-blocking poll multiplexing.
+
+import host/net
+
+# A listening TCP socket bound to a local IPv4 address and port.
+struct TcpListener {
+    fd:     int,
+    host:   str,
+    port:   int,
+    closed: bool,
+}
+
+# A connected TCP stream socket.
+struct TcpConn {
+    fd:        int,
+    peer_host: str,
+    peer_port: int,
+    closed:    bool,
+}
+
+# A bound UDP datagram socket.
+struct UdpSocket {
+    fd:     int,
+    host:   str,
+    port:   int,
+    closed: bool,
+}
+
+# A connected Unix-domain stream socket (AF_UNIX).
+struct UnixConn {
+    fd:     int,
+    path:   str,
+    closed: bool,
+}
+
+# A Linux epoll event-loop multiplexer descriptor.
+struct Poller {
+    fd:     int,
+    closed: bool,
+}
+
+# One readiness event returned by poller_wait.
+struct PollEvent {
+    token:  int,
+    events: int,
+}
+
+# Poll event flags matching POSIX POLLIN / POLLOUT / POLLERR / POLLHUP.
+func poll_in() int { return 1 }
+func poll_out() int { return 4 }
+func poll_err() int { return 8 }
+func poll_hup() int { return 16 }
+
+# Epoll event flags matching Linux EPOLLIN / EPOLLOUT / EPOLLERR / EPOLLHUP / EPOLLRDHUP.
+func epoll_in() int { return 1 }
+func epoll_out() int { return 4 }
+func epoll_err() int { return 8 }
+func epoll_hup() int { return 16 }
+func epoll_rdhup() int { return 8192 }
+
+# Epoll control operations matching EPOLL_CTL_ADD / EPOLL_CTL_DEL / EPOLL_CTL_MOD.
+func epoll_ctl_add() int { return 1 }
+func epoll_ctl_del() int { return 2 }
+func epoll_ctl_mod() int { return 3 }
+
+# Pure helper: validates epoll_ctl operation code (1=ADD, 2=DEL, 3=MOD).
+func valid_epoll_op(op: int) bool {
+    return op >= 1 && op <= 3
+}
+
+# Pure helper: clamps epoll_wait batch size into [1, 1024] (default 64 when < 1).
+func clamp_epoll_batch(n: int) int {
+    if n < 1 { return 64 }
+    if n > 1024 { return 1024 }
+    return n
+}
+
+# Pure helper: normalizes negative epoll timeout values to -1 (wait indefinitely).
+func normalize_epoll_timeout(ms: int) int {
+    if ms < 0 { return -1 }
+    return ms
+}
+
+# Pure helper: returns true when non-negative epoll mask has EPOLLIN (bit 0) set.
+func mask_has_in(mask: int) bool {
+    return mask >= 0 && mask % 2 == 1
+}
+
+# Pure helper: returns true when non-negative epoll mask has EPOLLOUT (bit 2) set.
+func mask_has_out(mask: int) bool {
+    return mask >= 0 && (mask / 4) % 2 == 1
+}
+
+# Pure helper: returns true when non-negative epoll mask has EPOLLERR or EPOLLHUP set.
+func mask_has_err_or_hup(mask: int) bool {
+    return mask >= 0 && ((mask / 8) % 2 == 1 || (mask / 16) % 2 == 1)
+}
+
+# Pure helper: returns true when non-negative epoll mask has EPOLLRDHUP (bit 13) set.
+func mask_has_rdhup(mask: int) bool {
+    return mask >= 0 && (mask / 8192) % 2 == 1
+}
+
+# Shutdown direction flags (SHUT_RD, SHUT_WR, SHUT_RDWR).
+func shut_rd() int { return 0 }
+func shut_wr() int { return 1 }
+func shut_rdwr() int { return 2 }
+
+# Pure helper: validates TCP/UDP port for bind (0 allows ephemeral OS assignment).
+func valid_bind_port(port: int) bool {
+    return port >= 0 && port <= 65535
+}
+
+# Pure helper: validates TCP/UDP port for outbound dial/send (1..65535).
+func valid_dial_port(port: int) bool {
+    return port >= 1 && port <= 65535
+}
+
+# Pure helper: validates an IPv4 octet value (0..255).
+func valid_ipv4_octet(v: int) bool {
+    return v >= 0 && v <= 255
+}
+
+# Pure helper: validates shutdown mode (0, 1, or 2).
+func valid_shutdown_how(how: int) bool {
+    return how >= 0 && how <= 2
+}
+
+# Pure helper: clamps backlog into [1, 4096].
+func clamp_backlog(n: int) int {
+    if n < 1 { return 128 }
+    if n > 4096 { return 4096 }
+    return n
+}
+
+# Validates dotted-quad IPv4 string ("a.b.c.d").
+func is_valid_ipv4(text: str) bool {
+    parts := text.split(".")
+    if parts.len() != 4 { return false }
+    for part in parts {
+        if part.len() == 0 || part.len() > 3 { return false }
+        v, problem := strconv::atoi(part)
+        if problem != noerr || !valid_ipv4_octet(v) { return false }
+    }
+    return true
+}
+
+# Splits "host:port" into (host, port).
+func parse_host_port(addr: str) (str, int, err) {
+    idx := str::last_index_of(addr.clone(), ":")
+    if idx < 0 { return "", 0, error("net: address missing ':' port separator") }
+    host := addr.slice(0, idx.clone())
+    port, perr := strconv::atoi(addr.slice(idx + 1, addr.len()))
+    if perr != noerr || !valid_bind_port(port.clone()) {
+        return "", 0, error("net: invalid port number")
+    }
+    return host, port, noerr
+}
+
+# Opens a TCP listening socket on host:port (port 0 chooses an available ephemeral port).
+func listen_tcp(host: str, port: int) (TcpListener, err) {
+    empty := TcpListener{fd: -1, host: host.clone(), port: 0, closed: true}
+    if !valid_bind_port(port.clone()) { return empty, error("net: port out of range 0..65535") }
+    fd, actual_port, problem := net::tcp_listen(host.clone(), port, clamp_backlog(128))
+    if problem != noerr { return empty, problem }
+    return TcpListener{fd: fd, host: host, port: actual_port, closed: false}, noerr
+}
+
+# Accepts one incoming TCP connection on listener.
+func accept(listener: &TcpListener) (TcpConn, err) {
+    empty := TcpConn{fd: -1, peer_host: "", peer_port: 0, closed: true}
+    if listener.closed || listener.fd < 0 { return empty, error("net: listener is closed") }
+    cfd, pip, pport, problem := net::tcp_accept(listener.fd.clone())
+    if problem != noerr { return empty, problem }
+    return TcpConn{fd: cfd, peer_host: pip, peer_port: pport, closed: false}, noerr
+}
+
+# Closes a TcpListener.
+func close_listener(listener: &mut TcpListener) err {
+    if listener.closed { return noerr }
+    fd := listener.fd.clone()
+    listener.closed = true
+    listener.fd = -1
+    return net::sock_close(fd)
+}
+
+# Connects to a remote TCP server at host:port.
+func dial_tcp(host: str, port: int) (TcpConn, err) {
+    empty := TcpConn{fd: -1, peer_host: host.clone(), peer_port: port.clone(), closed: true}
+    if !valid_dial_port(port.clone()) { return empty, error("net: dial port must be 1..65535") }
+    fd, problem := net::tcp_connect(host.clone(), port.clone())
+    if problem != noerr { return empty, problem }
+    return TcpConn{fd: fd, peer_host: host, peer_port: port, closed: false}, noerr
+}
+
+# Reads up to max_len bytes from a TCP connection (empty list indicates peer EOF).
+func tcp_read(conn: &TcpConn, max_len: int) (list<byte>, err) {
+    if conn.closed || conn.fd < 0 { return [], error("net: connection is closed") }
+    return net::sock_read(conn.fd.clone(), max_len)
+}
+
+# Reads exactly n bytes from a TCP connection, returning an error if EOF occurs early.
+func tcp_read_exact(conn: &TcpConn, n: int) (list<byte>, err) {
+    if conn.closed || conn.fd < 0 { return [], error("net: connection is closed") }
+    if n < 0 { return [], error("net: negative read count") }
+    out: list<byte>
+    for out.len() < n {
+        chunk, problem := net::sock_read(conn.fd.clone(), n.clone() - out.len())
+        if problem != noerr { return [], problem }
+        if chunk.len() == 0 { return [], error("net: unexpected EOF") }
+        for b in chunk { out.push(b) }
+    }
+    return out, noerr
+}
+
+# Writes data to a TCP connection, returning bytes written.
+func tcp_write(conn: &TcpConn, data: list<byte>) (int, err) {
+    if conn.closed || conn.fd < 0 { return 0, error("net: connection is closed") }
+    return net::sock_write(conn.fd.clone(), data)
+}
+
+# Writes every byte in data to a TCP connection.
+func tcp_write_all(conn: &TcpConn, data: &list<byte>) err {
+    if conn.closed || conn.fd < 0 { return error("net: connection is closed") }
+    total := data.len()
+    pos   := 0
+    for pos < total {
+        chunk: list<byte>
+        for i := pos.clone(); i < total; i = i + 1 { chunk.push(data[i.clone()].clone()) }
+        n, problem := net::sock_write(conn.fd.clone(), chunk)
+        if problem != noerr { return problem }
+        if n <= 0 { return error("net: short write on socket") }
+        pos = pos + n
+    }
+    return noerr
+}
+
+# Shuts down read, write, or both halves of a TCP connection.
+func tcp_shutdown(conn: &TcpConn, how: int) err {
+    if conn.closed || conn.fd < 0 { return error("net: connection is closed") }
+    if !valid_shutdown_how(how.clone()) { return error("net: invalid shutdown mode") }
+    return net::sock_shutdown(conn.fd.clone(), how)
+}
+
+# Closes a TCP connection.
+func tcp_close(conn: &mut TcpConn) err {
+    if conn.closed { return noerr }
+    fd := conn.fd.clone()
+    conn.closed = true
+    conn.fd = -1
+    return net::sock_close(fd)
+}
+
+# Binds a UDP socket on host:port (port 0 assigns an ephemeral port).
+func bind_udp(host: str, port: int) (UdpSocket, err) {
+    empty := UdpSocket{fd: -1, host: host.clone(), port: 0, closed: true}
+    if !valid_bind_port(port.clone()) { return empty, error("net: UDP port out of range") }
+    fd, actual_port, problem := net::udp_bind(host.clone(), port)
+    if problem != noerr { return empty, problem }
+    return UdpSocket{fd: fd, host: host, port: actual_port, closed: false}, noerr
+}
+
+# Sends a UDP datagram to ip:port.
+func udp_send_to(sock: &UdpSocket, ip: str, port: int, data: list<byte>) (int, err) {
+    if sock.closed || sock.fd < 0 { return 0, error("net: UDP socket is closed") }
+    if !valid_dial_port(port.clone()) { return 0, error("net: destination port must be 1..65535") }
+    return net::udp_send_to(sock.fd.clone(), ip, port, data)
+}
+
+# Receives one UDP datagram, returning (payload, peer_ip, peer_port, err).
+func udp_recv_from(sock: &UdpSocket, max_len: int) (list<byte>, str, int, err) {
+    if sock.closed || sock.fd < 0 { return [], "", 0, error("net: UDP socket is closed") }
+    return net::udp_recv_from(sock.fd.clone(), max_len)
+}
+
+# Closes a UDP socket.
+func udp_close(sock: &mut UdpSocket) err {
+    if sock.closed { return noerr }
+    fd := sock.fd.clone()
+    sock.closed = true
+    sock.fd = -1
+    return net::sock_close(fd)
+}
+
+# Connects to a Unix-domain stream socket (prefix '@' for Linux abstract namespace).
+func dial_unix(socket_path: str) (UnixConn, err) {
+    empty := UnixConn{fd: -1, path: socket_path.clone(), closed: true}
+    fd, problem := net::unix_connect(socket_path.clone())
+    if problem != noerr { return empty, problem }
+    return UnixConn{fd: fd, path: socket_path, closed: false}, noerr
+}
+
+# Reads up to max_len bytes from a Unix-domain stream socket.
+func unix_read(conn: &UnixConn, max_len: int) (list<byte>, err) {
+    if conn.closed || conn.fd < 0 { return [], error("net: unix socket is closed") }
+    return net::sock_read(conn.fd.clone(), max_len)
+}
+
+# Reads exactly n bytes from a Unix-domain stream socket.
+func unix_read_exact(conn: &UnixConn, n: int) (list<byte>, err) {
+    if conn.closed || conn.fd < 0 { return [], error("net: unix socket is closed") }
+    out: list<byte>
+    for out.len() < n {
+        chunk, problem := net::sock_read(conn.fd.clone(), n.clone() - out.len())
+        if problem != noerr { return [], problem }
+        if chunk.len() == 0 { return [], error("net: unexpected EOF on unix socket") }
+        for b in chunk { out.push(b) }
+    }
+    return out, noerr
+}
+
+# Writes all bytes in data to a Unix-domain stream socket.
+func unix_write_all(conn: &UnixConn, data: &list<byte>) err {
+    if conn.closed || conn.fd < 0 { return error("net: unix socket is closed") }
+    total := data.len()
+    pos   := 0
+    for pos < total {
+        chunk: list<byte>
+        for i := pos.clone(); i < total; i = i + 1 { chunk.push(data[i.clone()].clone()) }
+        n, problem := net::sock_write(conn.fd.clone(), chunk)
+        if problem != noerr { return problem }
+        if n <= 0 { return error("net: short write on unix socket") }
+        pos = pos + n
+    }
+    return noerr
+}
+
+# Closes a Unix-domain socket.
+func unix_close(conn: &mut UnixConn) err {
+    if conn.closed { return noerr }
+    fd := conn.fd.clone()
+    conn.closed = true
+    conn.fd = -1
+    return net::sock_close(fd)
+}
+
+# Polls a single raw socket descriptor with timeout_ms (< 0 waits indefinitely).
+func poll_fd(fd: int, events: int, timeout_ms: int) (int, err) {
+    return net::sock_poll(fd, events, timeout_ms)
+}
+
+# Polls multiple raw socket descriptors with timeout_ms, returning revents for each.
+func poll_many(fds: list<int>, events: list<int>, timeout_ms: int) (list<int>, err) {
+    return net::sock_poll_many(fds, events, timeout_ms)
+}
+
+# Enables or disables O_NONBLOCK on a raw socket descriptor.
+func set_nonblocking(fd: int, nonblocking: bool) err {
+    return net::sock_set_nonblock(fd, nonblocking)
+}
+
+# Enables or disables O_NONBLOCK on a TcpListener.
+func set_listener_nonblocking(listener: &TcpListener, nonblocking: bool) err {
+    if listener.closed || listener.fd < 0 { return error("net: listener is closed") }
+    return net::sock_set_nonblock(listener.fd.clone(), nonblocking)
+}
+
+# Enables or disables O_NONBLOCK on a TcpConn.
+func set_conn_nonblocking(conn: &TcpConn, nonblocking: bool) err {
+    if conn.closed || conn.fd < 0 { return error("net: connection is closed") }
+    return net::sock_set_nonblock(conn.fd.clone(), nonblocking)
+}
+
+# Non-blocking accept returning (conn, has_conn, err); has_conn == false with noerr means EAGAIN.
+func accept_nb(listener: &TcpListener) (TcpConn, bool, err) {
+    empty := TcpConn{fd: -1, peer_host: "", peer_port: 0, closed: true}
+    if listener.closed || listener.fd < 0 { return empty, false, error("net: listener is closed") }
+    cfd, pip, pport, would_block, problem := net::tcp_accept_nb(listener.fd.clone())
+    if problem != noerr { return empty, false, problem }
+    if would_block { return empty, false, noerr }
+    return TcpConn{fd: cfd, peer_host: pip, peer_port: pport, closed: false}, true, noerr
+}
+
+# Non-blocking read returning (bytes, would_block, eof, err).
+func tcp_read_nb(conn: &TcpConn, max_len: int) (list<byte>, bool, bool, err) {
+    if conn.closed || conn.fd < 0 { return [], false, false, error("net: connection is closed") }
+    data, would_block, problem := net::sock_read_nb(conn.fd.clone(), max_len)
+    if problem != noerr { return [], false, false, problem }
+    eof := !would_block && data.len() == 0
+    return data, would_block, eof, noerr
+}
+
+# Non-blocking write returning (bytes_sent, would_block, err).
+func tcp_write_nb(conn: &TcpConn, data: list<byte>) (int, bool, err) {
+    if conn.closed || conn.fd < 0 { return 0, false, error("net: connection is closed") }
+    return net::sock_write_nb(conn.fd.clone(), data)
+}
+
+# Creates a new Linux epoll event-loop Poller.
+func poller_new() (Poller, err) {
+    empty := Poller{fd: -1, closed: true}
+    epfd, problem := net::epoll_create()
+    if problem != noerr { return empty, problem }
+    return Poller{fd: epfd, closed: false}, noerr
+}
+
+# Registers fd with events and opaque user token on poller p.
+func poller_add(p: &Poller, fd: int, events: int, token: int) err {
+    if p.closed || p.fd < 0 { return error("net: poller is closed") }
+    if fd < 0 { return error("net: invalid descriptor") }
+    return net::epoll_ctl(p.fd.clone(), epoll_ctl_add(), fd, events, token)
+}
+
+# Updates the interest mask and user token for fd on poller p.
+func poller_mod(p: &Poller, fd: int, events: int, token: int) err {
+    if p.closed || p.fd < 0 { return error("net: poller is closed") }
+    if fd < 0 { return error("net: invalid descriptor") }
+    return net::epoll_ctl(p.fd.clone(), epoll_ctl_mod(), fd, events, token)
+}
+
+# Removes fd from poller p.
+func poller_del(p: &Poller, fd: int) err {
+    if p.closed || p.fd < 0 { return error("net: poller is closed") }
+    if fd < 0 { return error("net: invalid descriptor") }
+    return net::epoll_ctl(p.fd.clone(), epoll_ctl_del(), fd, 0, 0)
+}
+
+# Waits for up to max_events ready events (timeout_ms < 0 waits indefinitely).
+func poller_wait(p: &Poller, max_events: int, timeout_ms: int) (list<PollEvent>, err) {
+    out: list<PollEvent>
+    if p.closed || p.fd < 0 { return out, error("net: poller is closed") }
+    batch := clamp_epoll_batch(max_events)
+    to    := normalize_epoll_timeout(timeout_ms)
+    toks, evs, problem := net::epoll_wait(p.fd.clone(), batch, to)
+    if problem != noerr { return out, problem }
+    n := if toks.len() < evs.len() { toks.len() } else { evs.len() }
+    for i := 0; i < n; i = i + 1 {
+        out.push(PollEvent{token: toks[i.clone()].clone(), events: evs[i].clone()})
+    }
+    return out, noerr
+}
+
+# Closes a Poller (idempotent).
+func poller_close(p: &mut Poller) err {
+    if p.closed { return noerr }
+    fd := p.fd.clone()
+    p.closed = true
+    p.fd = -1
+    return net::sock_close(fd)
+}
+
+law bind_port_allows_ephemeral_zero {
+    valid_bind_port(0) && valid_bind_port(80) && valid_bind_port(65535) &&
+            !valid_bind_port(-1) && !valid_bind_port(65536)
+}
+proof {
+    done
+}
+
+law dial_port_rejects_zero {
+    !valid_dial_port(0) && valid_dial_port(1) && valid_dial_port(443) &&
+            valid_dial_port(65535) && !valid_dial_port(65536)
+}
+proof {
+    done
+}
+
+law dial_port_implies_bind_port {
+    for p: int: if valid_dial_port(p) {
+        if p >= 0 { valid_bind_port(p) } else { true }
+    } else { true }
+}
+proof {
+    case p < 1 {
+        done
+    }
+    case p >= 1 {
+        case p > 65535 {
+            done
+        }
+        case p <= 65535 {
+            case p < 0 {
+                done
+            }
+            case p >= 0 {
+                done
+            }
+        }
+    }
+}
+
+law ipv4_octet_bounds {
+    valid_ipv4_octet(0) && valid_ipv4_octet(127) && valid_ipv4_octet(255) &&
+            !valid_ipv4_octet(-1) && !valid_ipv4_octet(256)
+}
+proof {
+    done
+}
+
+law shutdown_constants_valid {
+    valid_shutdown_how(shut_rd()) && valid_shutdown_how(shut_wr()) &&
+            valid_shutdown_how(shut_rdwr()) && !valid_shutdown_how(-1) && !valid_shutdown_how(3)
+}
+proof {
+    done
+}
+
+law clamp_backlog_bounds {
+    for n: int: clamp_backlog(n) >= 1 && clamp_backlog(n) <= 4096
+}
+proof {
+    case n < 1 {
+        done
+    }
+    case n >= 1 {
+        case n > 4096 {
+            done
+        }
+        case n <= 4096 {
+            done
+        }
+    }
+}
+
+law epoll_op_valid_range {
+    valid_epoll_op(epoll_ctl_add()) && valid_epoll_op(epoll_ctl_del()) &&
+            valid_epoll_op(epoll_ctl_mod()) && !valid_epoll_op(0) && !valid_epoll_op(4)
+}
+
+law clamp_epoll_batch_bounds(n: int) {
+    clamp_epoll_batch(n) >= 1 && clamp_epoll_batch(n) <= 1024
+}
+
+law normalize_epoll_timeout_bounds(ms: int) {
+    normalize_epoll_timeout(ms) == -1 || normalize_epoll_timeout(ms) >= 0
+}
+
+law epoll_mask_in_flag {
+    mask_has_in(epoll_in()) && !mask_has_in(epoll_out()) &&
+            mask_has_in(epoll_in() + epoll_out()) && !mask_has_in(-1)
+}
+
+law epoll_mask_out_flag {
+    mask_has_out(epoll_out()) && !mask_has_out(epoll_in()) &&
+            mask_has_out(epoll_in() + epoll_out()) && !mask_has_out(-1)
+}
+
+law epoll_mask_err_hup_flags {
+    mask_has_err_or_hup(epoll_err()) && mask_has_err_or_hup(epoll_hup()) &&
+            mask_has_err_or_hup(epoll_err() + epoll_hup()) &&
+            !mask_has_err_or_hup(epoll_in() + epoll_out()) && !mask_has_err_or_hup(-1)
+}
+
+law epoll_mask_rdhup_flag {
+    mask_has_rdhup(epoll_rdhup()) && !mask_has_rdhup(epoll_in() + epoll_out()) &&
+            mask_has_rdhup(epoll_in() + epoll_rdhup()) && !mask_has_rdhup(-1)
+}

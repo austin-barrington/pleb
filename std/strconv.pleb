@@ -1,0 +1,317 @@
+# String conversions for integers, booleans, floats, and quoted strings.
+
+import std/math/bits
+import std/str
+
+# Pure helper: returns true when base is a valid radix in 2..36.
+func valid_base(base: int) bool {
+    return base >= 2 && base <= 36
+}
+
+# Pure helper: decodes an ASCII byte into its digit value (0..35), or -1 if not alphanumeric.
+func digit_value(b: int) int {
+    if b >= 48 {
+        if b <= 57 { return b - 48 }
+    }
+    if b >= 65 {
+        if b <= 90 { return b - 55 }
+    }
+    if b >= 97 {
+        if b <= 122 { return b - 87 }
+    }
+    return -1
+}
+
+# Pure helper: encodes a digit value (0..35) to lowercase ASCII byte, or 63 ('?') if invalid.
+func digit_ascii(d: int) int {
+    if d >= 0 {
+        if d <= 9 { return 48 + d }
+    }
+    if d >= 10 {
+        if d <= 35 { return 87 + d }
+    }
+    return 63
+}
+
+# Pure helper: applies a sign flag to a non-negative magnitude.
+func apply_sign(neg: bool, mag: int) int {
+    if neg { return 0 - mag }
+    return mag
+}
+
+# Parses an integer in the given base (2..36), supporting optional leading +/-.
+func parse_int(text: str, base: int) (int, err) {
+    if !valid_base(base.clone()) { return 0, error("strconv: base must be between 2 and 36") }
+    bs := text.bytes()
+    n  := bs.len()
+    if n == 0 { return 0, error("strconv: empty integer string") }
+    idx := 0
+    neg := false
+    b0  := bits::byte_to_int(bs[0].clone())
+    if b0 == 45 {
+        neg = true
+        idx = 1
+    } else if b0 == 43 {
+        idx = 1
+    }
+    if idx >= n { return 0, error("strconv: missing digits after sign") }
+    acc := 0
+    for idx < n {
+        d := digit_value(bits::byte_to_int(bs[idx.clone()].clone()))
+        if d < 0 || d >= base { return 0, error("strconv: invalid digit for base") }
+        acc = acc * base.clone() + d
+        idx = idx + 1
+    }
+    return apply_sign(neg, acc), noerr
+}
+
+# Parses a base-10 integer string.
+func atoi(text: str) (int, err) {
+    return parse_int(text, 10)
+}
+
+# Formats an integer in the given base (2..36), using lowercase letters for digits >= 10.
+func format_int(n: int, base: int) (str, err) {
+    if !valid_base(base.clone()) { return "", error("strconv: base must be between 2 and 36") }
+    radix := base
+    if radix <= 0 { return "", error("strconv: base must be between 2 and 36") }
+    if n == 0 { return "0", noerr }
+    neg := n < 0
+    mag := if neg { 0 - n } else { n }
+    rev: list<byte>
+    for mag > 0 {
+        r1 := radix.clone()
+        if r1 == 0 { break }
+        d := mag.clone() % r1
+        rev.push(bits::low_byte(digit_ascii(d)))
+        r2 := radix.clone()
+        if r2 == 0 { break }
+        mag = mag / r2
+    }
+    if neg { rev.push(0x2d) }
+    rev.reverse()
+    return str::from_bytes(rev)
+}
+
+# Formats an integer in base 10.
+func itoa(n: int) str {
+    return n.to_str()
+}
+
+# Parses a boolean ("true", "false", "1", "0", "t", "f", "T", "F", "TRUE", "FALSE").
+func parse_bool(text: str) (bool, err) {
+    if text == "true" || text == "1" || text == "t" || text == "T" || text == "TRUE" ||
+            text == "True" {
+        return true, noerr
+    }
+    if text == "false" || text == "0" || text == "f" || text == "F" || text == "FALSE" ||
+            text == "False" {
+        return false, noerr
+    }
+    return false, error("strconv: invalid boolean value")
+}
+
+# Formats a boolean as "true" or "false".
+func format_bool(flag: bool) str {
+    if flag { return "true" }
+    return "false"
+}
+
+# Parses a floating-point string into an IEEE-754 float.
+func parse_float(text: str) (float, err) {
+    parsed := text.to_float()
+    if parsed.is_some { return parsed.value, noerr }
+    return 0.0, error("strconv: invalid float syntax")
+}
+
+# Formats a floating-point value as a string.
+func format_float(x: float) str {
+    return x.to_str()
+}
+
+# Returns a double-quoted string with backslash escapes for control characters, quotes, and backslashes.
+func quote(text: str) str {
+    bs := text.bytes()
+    out: list<byte>
+    out.push(0x22)
+    for i := 0; i < bs.len(); i = i + 1 {
+        v := bits::byte_to_int(bs[i.clone()].clone())
+        if v == 34 {
+            out.push(0x5c)
+            out.push(0x22)
+        } else if v == 92 {
+            out.push(0x5c)
+            out.push(0x5c)
+        } else if v == 10 {
+            out.push(0x5c)
+            out.push(0x6e)
+        } else if v == 13 {
+            out.push(0x5c)
+            out.push(0x72)
+        } else if v == 9 {
+            out.push(0x5c)
+            out.push(0x74)
+        } else {
+            out.push(bs[i.clone()].clone())
+        }
+    }
+    out.push(0x22)
+    s, problem := str::from_bytes(out)
+    if problem != noerr { return "\"\"" }
+    return s
+}
+
+# Unquotes a double-quoted string produced by quote().
+func unquote(text: str) (str, err) {
+    bs := text.bytes()
+    n  := bs.len()
+    if n < 2 || bits::byte_to_int(bs[0].clone()) != 34 ||
+            bits::byte_to_int(bs[n.clone() - 1].clone()) != 34 {
+        return "", error("strconv: string is not double-quoted")
+    }
+    out: list<byte>
+    i := 1
+    for i < n - 1 {
+        v := bits::byte_to_int(bs[i.clone()].clone())
+        if v == 92 {
+            if i + 1 >= n - 1 { return "", error("strconv: unterminated escape sequence") }
+            esc := bits::byte_to_int(bs[i.clone() + 1].clone())
+            if esc == 34 {
+                out.push(0x22)
+            } else if esc == 92 {
+                out.push(0x5c)
+            } else if esc == 110 {
+                out.push(0x0a)
+            } else if esc == 114 {
+                out.push(0x0d)
+            } else if esc == 116 {
+                out.push(0x09)
+            } else {
+                return "", error("strconv: unknown escape sequence")
+            }
+            i = i + 2
+        } else {
+            out.push(bs[i.clone()].clone())
+            i = i + 1
+        }
+    }
+    return str::from_bytes(out)
+}
+
+law valid_base_bounds {
+    valid_base(2) && valid_base(10) && valid_base(16) && valid_base(36) &&
+            !valid_base(1) && !valid_base(37)
+}
+proof {
+    done
+}
+
+law valid_base_rejects_lt2 {
+    for b: int: if b < 2 { !valid_base(b) } else { true }
+}
+proof {
+    case b < 2 {
+        done
+    }
+    case b >= 2 {
+        done
+    }
+}
+
+law valid_base_rejects_gt36 {
+    for b: int: if b > 36 { !valid_base(b) } else { true }
+}
+proof {
+    case b > 36 {
+        done
+    }
+    case b <= 36 {
+        done
+    }
+}
+
+law digit_roundtrip_decimal_samples {
+    digit_value(digit_ascii(0)) == 0 && digit_value(digit_ascii(5)) == 5 &&
+            digit_value(digit_ascii(9)) == 9 && digit_ascii(0) == 48 && digit_ascii(9) == 57
+}
+proof {
+    done
+}
+
+law digit_roundtrip_alpha_samples {
+    digit_value(digit_ascii(10)) == 10 && digit_value(digit_ascii(15)) == 15 &&
+            digit_value(digit_ascii(35)) == 35 && digit_ascii(10) == 97 && digit_ascii(35) == 122
+}
+proof {
+    done
+}
+
+law digit_value_decimal_exact {
+    for b: int: if b >= 48 { if b <= 57 { digit_value(b) == b - 48 } else { true } } else { true }
+}
+proof {
+    case b < 48 {
+        done
+    }
+    case b >= 48 {
+        case b <= 57 {
+            done
+        }
+        case b > 57 {
+            done
+        }
+    }
+}
+
+law digit_value_upper_lower_samples {
+    digit_value(65) == digit_value(97) && digit_value(70) == digit_value(102) &&
+            digit_value(90) == digit_value(122) && digit_value(65) == 10 && digit_value(70) == 15
+}
+proof {
+    done
+}
+
+law digit_value_invalid_negative {
+    for b: int: if b < 48 { if b < 65 { if b < 97 { digit_value(b) == -1 } else { true } } else { true } } else { true }
+}
+proof {
+    case b < 48 {
+        case b < 65 {
+            case b < 97 {
+                done
+            }
+            case b >= 97 {
+                done
+            }
+        }
+        case b >= 65 {
+            done
+        }
+    }
+    case b >= 48 {
+        done
+    }
+}
+
+law apply_sign_false_identity {
+    for m: int: apply_sign(false, m) == m
+}
+proof {
+    done
+}
+
+law apply_sign_neg_exact {
+    for m: int: apply_sign(true, m) == 0 - m
+}
+proof {
+    done
+}
+
+law apply_sign_involution_samples {
+    apply_sign(true, apply_sign(true, 0)) == 0 &&
+            apply_sign(true, apply_sign(true, 42)) == 42 &&
+            apply_sign(true, apply_sign(true, -17)) == -17
+}
+proof {
+    done
+}

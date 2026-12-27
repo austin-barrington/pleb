@@ -1,0 +1,8 @@
+import std/io
+import std/list
+import laws
+
+func main() err {
+    value := list::sum([20, 22]) + laws::sum([])
+    return io::print(value.to_str())
+}

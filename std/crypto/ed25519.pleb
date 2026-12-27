@@ -1,0 +1,344 @@
+# RFC 7748 X25519 Diffie-Hellman and RFC 8032 Ed25519 digital signatures over Curve25519.
+
+import std/crypto/sha512
+import std/math/bits
+
+# Pure helper: validates Ed25519 seed/public-key (32 bytes) and signature (64 bytes) lengths.
+func valid_key_len(n: int) bool { return n == 32 }
+func valid_sig_len(n: int) bool { return n == 64 }
+
+# Pure helper: RFC 7748 / RFC 8032 low-byte scalar clamping (clears low 3 bits).
+func clamp_low_byte(b: int) int {
+    return (b / 8) * 8
+}
+
+# Pure helper: RFC 7748 / RFC 8032 high-byte scalar clamping (clears bit 7, sets bit 6).
+func clamp_high_byte(b: int) int {
+    return 64 + (b % 64)
+}
+
+func field_p() int {
+    return 57896044618658097711785492504343953926634992332820282019728792003956564819949
+}
+
+func group_l() int {
+    return 7237005577332262213973186563042994240857116359379907606001950938285454250989
+}
+
+func curve_d() int {
+    return 37095705934669439343138083508754565189542113879843219016388785533085940283555
+}
+
+func sqrt_m1() int {
+    return 19681161376707505956807079304988542015446066515923890162744021073123829784752
+}
+
+func base_x() int {
+    return 15112221349535400772501151409588531511454012693041857206046113283949847762202
+}
+
+func base_y() int {
+    return 46316835694926478169428394003475163141307993866256225615783033603165251855960
+}
+
+func mod_norm(x: int, m: int) int {
+    d := m.clone()
+    if d == 0 { return 0 }
+    r := x % d
+    if r < 0 { return r + m }
+    return r
+}
+
+func mod_pow(base: int, exp: int, m: int) int {
+    d := m.clone()
+    if d == 0 { return 0 }
+    res := 1
+    b   := mod_norm(base, m.clone())
+    e   := exp
+    for e > 0 {
+        if e.clone() % 2 == 1 {
+            dm := m.clone()
+            if dm == 0 { return 0 }
+            res = (res * b.clone()) % dm
+        }
+        ds := m.clone()
+        if ds == 0 { return 0 }
+        b = (b.clone() * b) % ds
+        e = e / 2
+    }
+    return res
+}
+
+func mod_inv_p(x: int) int {
+    p := field_p()
+    return mod_pow(x, p.clone() - 2, p)
+}
+
+func le_to_int(bs: &list<byte>, start: int, count: int) int {
+    acc  := 0
+    mult := 1
+    for i := 0; i < count; i = i + 1 {
+        acc = acc + bits::byte_to_int(bs[start.clone() + i.clone()].clone()) * mult.clone()
+        mult = mult * 256
+    }
+    return acc
+}
+
+func int_to_le32(val: int) list<byte> {
+    out: list<byte>
+    cur := val
+    for i := 0; i < 32; i = i + 1 {
+        b := cur.clone() % 256
+        if b < 0 { b = b + 256 }
+        out.push(bits::low_byte(b))
+        cur = cur / 256
+    }
+    return out
+}
+
+# Computes the RFC 7748 X25519 scalar multiplication X25519(scalar, u_point).
+func x25519(scalar: &list<byte>, u_point: &list<byte>) (list<byte>, err) {
+    if !valid_key_len(scalar.len()) || !valid_key_len(u_point.len()) {
+        return [], error("x25519: scalar and point must be 32 bytes")
+    }
+    p := field_p()
+    k := scalar.clone()
+    k[0] = bits::low_byte(clamp_low_byte(bits::byte_to_int(k[0].clone())))
+    k[31] = bits::low_byte(clamp_high_byte(bits::byte_to_int(k[31].clone())))
+    ub := u_point.clone()
+    ub[31] = bits::low_byte(bits::bit_and(bits::byte_to_int(ub[31].clone()), 127))
+    u    := mod_norm(le_to_int(&ub, 0, 32), p.clone())
+    kv   := le_to_int(&k, 0, 32)
+    x_1  := u.clone()
+    x_2  := 1
+    z_2  := 0
+    x_3  := u
+    z_3  := 1
+    swap := 0
+    # Pre-extract 255 bits of kv for clean descending Montgomery ladder.
+    kbits: list<int>
+    tmp := kv
+    for i := 0; i < 255; i = i + 1 {
+        kbits.push(tmp.clone() % 2)
+        tmp = tmp / 2
+    }
+    for t := 254; t >= 0; t = t - 1 {
+        kt := kbits[t.clone()].clone()
+        if swap != kt {
+            tx := x_2.clone()
+            tz := z_2.clone()
+            x_2 = x_3.clone()
+            z_2 = z_3.clone()
+            x_3 = tx
+            z_3 = tz
+        }
+        swap = kt
+        A     := mod_norm(x_2.clone() + z_2.clone(), p.clone())
+        AA    := mod_norm(A.clone() * A, p.clone())
+        B     := mod_norm(x_2 - z_2, p.clone())
+        BB    := mod_norm(B.clone() * B, p.clone())
+        E     := mod_norm(AA.clone() - BB.clone(), p.clone())
+        C     := mod_norm(x_3.clone() + z_3.clone(), p.clone())
+        D     := mod_norm(x_3 - z_3, p.clone())
+        da_ok := mod_norm(D * A, p.clone())
+        cb_ok := mod_norm(C * B, p.clone())
+        s1    := mod_norm(da_ok.clone() + cb_ok.clone(), p.clone())
+        s2    := mod_norm(da_ok - cb_ok, p.clone())
+        x_3 = mod_norm(s1.clone() * s1, p.clone())
+        z_3 = mod_norm(x_1.clone() * mod_norm(s2.clone() * s2, p.clone()), p.clone())
+        x_2 = mod_norm(AA.clone() * BB, p.clone())
+        z_2 = mod_norm(E.clone() * mod_norm(AA + 121665 * E, p.clone()), p.clone())
+    }
+    if swap != 0 {
+        x_2 = x_3
+        z_2 = z_3
+    }
+    res := mod_norm(x_2 * mod_inv_p(z_2), p)
+    return int_to_le32(res), noerr
+}
+
+# Computes the RFC 7748 X25519 public key corresponding to a 32-byte private key.
+func x25519_public(private_key: &list<byte>) (list<byte>, err) {
+    base: list<byte> = [0x09]
+    for i := 1; i < 32; i = i + 1 { base.push(0x00) }
+    return x25519(private_key, &base)
+}
+
+# Extended homogeneous point (X, Y, Z, T) on twisted Edwards curve -x^2 + y^2 = 1 + d*x^2*y^2.
+func point_add(p1: (int, int, int, int), p2: (int, int, int, int)) (int, int, int, int) {
+    p  := field_p()
+    d  := curve_d()
+    a  := mod_norm((p1.1.clone() - p1.0.clone()) * (p2.1.clone() - p2.0.clone()), p.clone())
+    b  := mod_norm((p1.1.clone() + p1.0.clone()) * (p2.1.clone() + p2.0.clone()), p.clone())
+    c  := mod_norm(2 * p1.3 * p2.3 * d, p.clone())
+    dd := mod_norm(2 * p1.2 * p2.2, p.clone())
+    e  := mod_norm(b.clone() - a.clone(), p.clone())
+    f  := mod_norm(dd.clone() - c.clone(), p.clone())
+    g  := mod_norm(dd + c, p.clone())
+    h  := mod_norm(b + a, p.clone())
+    x3 := mod_norm(e.clone() * f.clone(), p.clone())
+    y3 := mod_norm(g.clone() * h.clone(), p.clone())
+    t3 := mod_norm(e * h, p.clone())
+    z3 := mod_norm(f * g, p)
+    return x3, y3, z3, t3
+}
+
+func point_mul(s: int, pt: (int, int, int, int)) (int, int, int, int) {
+    q := (0, 1, 1, 0)
+    r := pt
+    e := s
+    for e > 0 {
+        if e.clone() % 2 == 1 { q = point_add(q, r.clone()) }
+        r = point_add(r.clone(), r)
+        e = e / 2
+    }
+    return q
+}
+
+func base_point() (int, int, int, int) {
+    p  := field_p()
+    bx := base_x()
+    by := base_y()
+    return bx.clone(), by.clone(), 1, mod_norm(bx * by, p)
+}
+
+func point_encode(pt: (int, int, int, int)) list<byte> {
+    p    := field_p()
+    zinv := mod_inv_p(pt.2)
+    x    := mod_norm(pt.0 * zinv.clone(), p.clone())
+    y    := mod_norm(pt.1 * zinv, p)
+    out  := int_to_le32(y)
+    if x % 2 == 1 {
+        out[31] = bits::low_byte(bits::bit_or(bits::byte_to_int(out[31].clone()), 128))
+    }
+    return out
+}
+
+func point_decode(enc: &list<byte>) ((int, int, int, int), err) {
+    empty := (0, 1, 1, 0)
+    if enc.len() != 32 { return empty, error("ed25519: encoded point must be 32 bytes") }
+    p    := field_p()
+    d    := curve_d()
+    sign := bits::bit_and(bits::shr(bits::byte_to_int(enc[31].clone()), 7), 1)
+    yb   := enc.clone()
+    yb[31] = bits::low_byte(bits::bit_and(bits::byte_to_int(yb[31].clone()), 127))
+    y := le_to_int(&yb, 0, 32)
+    if y >= p { return empty, error("ed25519: non-canonical y coordinate") }
+    y2 := mod_norm(y.clone() * y.clone(), p.clone())
+    u := mod_norm(y2.clone() - 1, p.clone())
+    v := mod_norm(d * y2 + 1, p.clone())
+    v3 := mod_norm(mod_norm(v.clone() * v.clone(), p.clone()) * v.clone(), p.clone())
+    v7 := mod_norm(mod_norm(v3.clone() * v3.clone(), p.clone()) * v.clone(), p.clone())
+    x := mod_norm(u.clone() * v3 * mod_pow(mod_norm(u.clone() * v7, p.clone()), (p.clone() - 5) / 8,
+            p.clone()), p.clone())
+    chk := mod_norm(v.clone() * mod_norm(x.clone() * x.clone(), p.clone()), p.clone())
+    if chk != u {
+        if chk == mod_norm(0 - u.clone(), p.clone()) {
+            x = mod_norm(x * sqrt_m1(), p.clone())
+        } else {
+            return empty, error("ed25519: point not on curve")
+        }
+    }
+    if x == 0 && sign == 1 { return empty, error("ed25519: invalid sign bit for x == 0") }
+    if x.clone() % 2 != sign { x = mod_norm(p.clone() - x, p.clone()) }
+    return (x.clone(), y.clone(), 1, mod_norm(x * y, p)), noerr
+}
+
+func expand_seed(seed: &list<byte>) (int, list<byte>) {
+    h := sha512::sum(seed)
+    a_bytes: list<byte>
+    for i := 0; i < 32; i = i + 1 { a_bytes.push(h[i.clone()].clone()) }
+    a_bytes[0] = bits::low_byte(clamp_low_byte(bits::byte_to_int(a_bytes[0].clone())))
+    a_bytes[31] = bits::low_byte(clamp_high_byte(bits::byte_to_int(a_bytes[31].clone())))
+    prefix: list<byte>
+    for i := 32; i < 64; i = i + 1 { prefix.push(h[i.clone()].clone()) }
+    return le_to_int(&a_bytes, 0, 32), prefix
+}
+
+# Derives the 32-byte RFC 8032 Ed25519 public key from a 32-byte private seed.
+func public_key(seed: &list<byte>) (list<byte>, err) {
+    if !valid_key_len(seed.len()) { return [], error("ed25519: seed must be 32 bytes") }
+    a, prefix := expand_seed(seed)
+    pt := point_mul(a, base_point())
+    return point_encode(pt), noerr
+}
+
+# Signs message with a 32-byte Ed25519 private seed, producing a 64-byte RFC 8032 signature.
+func sign(seed: &list<byte>, message: &list<byte>) (list<byte>, err) {
+    if !valid_key_len(seed.len()) { return [], error("ed25519: seed must be 32 bytes") }
+    l := group_l()
+    a, prefix := expand_seed(seed)
+    pub_enc := point_encode(point_mul(a.clone(), base_point()))
+    # r = SHA-512(prefix || message) mod L
+    r_in := prefix
+    for i := 0; i < message.len(); i = i + 1 { r_in.push(message[i.clone()].clone()) }
+    r_hash := sha512::sum(&r_in)
+    r      := mod_norm(le_to_int(&r_hash, 0, 64), l.clone())
+    r_enc  := point_encode(point_mul(r.clone(), base_point()))
+    # k = SHA-512(R || A || message) mod L
+    k_in := r_enc.clone()
+    for b in pub_enc { k_in.push(b) }
+    for i := 0; i < message.len(); i = i + 1 { k_in.push(message[i.clone()].clone()) }
+    k_hash := sha512::sum(&k_in)
+    k      := mod_norm(le_to_int(&k_hash, 0, 64), l.clone())
+    s      := mod_norm(r + k * a, l)
+    sig    := r_enc
+    for b in int_to_le32(s) { sig.push(b) }
+    return sig, noerr
+}
+
+# Verifies a 64-byte RFC 8032 Ed25519 signature against a 32-byte public key and message.
+func verify(pub_key: &list<byte>, message: &list<byte>, signature: &list<byte>) (bool, err) {
+    if !valid_key_len(pub_key.len()) { return false, error("ed25519: public key must be 32 bytes") }
+    if !valid_sig_len(signature.len()) { return false, error("ed25519: signature must be 64 bytes") }
+    l := group_l()
+    a_pt, aerr := point_decode(pub_key)
+    if aerr != noerr { return false, noerr }
+    r_bytes: list<byte>
+    for i := 0; i < 32; i = i + 1 { r_bytes.push(signature[i.clone()].clone()) }
+    r_pt, rerr := point_decode(&r_bytes)
+    if rerr != noerr { return false, noerr }
+    s := le_to_int(signature, 32, 32)
+    if s >= l { return false, noerr }
+    k_in := r_bytes
+    for i := 0; i < 32; i = i + 1 { k_in.push(pub_key[i.clone()].clone()) }
+    for i := 0; i < message.len(); i = i + 1 { k_in.push(message[i.clone()].clone()) }
+    k_hash := sha512::sum(&k_in)
+    k := mod_norm(le_to_int(&k_hash, 0, 64), l)
+    lhs := point_mul(s, base_point())
+    rhs := point_add(r_pt, point_mul(k, a_pt))
+    p := field_p()
+    ok_x := mod_norm(lhs.0 * rhs.2.clone(), p.clone()) == mod_norm(rhs.0 * lhs.2.clone(), p.clone())
+    ok_y := mod_norm(lhs.1 * rhs.2, p.clone()) == mod_norm(rhs.1 * lhs.2, p)
+    return ok_x && ok_y, noerr
+}
+
+law ed25519_key_and_sig_sizes {
+    valid_key_len(32) && !valid_key_len(16) && valid_sig_len(64) && !valid_sig_len(32)
+}
+proof {
+    done
+}
+
+law clamp_low_byte_samples {
+    clamp_low_byte(0) == 0 && clamp_low_byte(7) == 0 &&
+            clamp_low_byte(8) == 8 && clamp_low_byte(255) == 248
+}
+proof {
+    done
+}
+
+law clamp_high_byte_samples {
+    clamp_high_byte(0) == 64 && clamp_high_byte(63) == 127 &&
+            clamp_high_byte(128) == 64 && clamp_high_byte(255) == 127
+}
+proof {
+    done
+}
+
+law clamp_low_byte_clears_low_bits {
+    for b: int: clamp_low_byte(b) == (b / 8) * 8
+}
+proof {
+    done
+}

@@ -1,0 +1,250 @@
+# FIPS 180-4 SHA-512 cryptographic hash function using exact unsigned (hi32, lo32) arithmetic.
+
+import std/encoding/binary
+import std/encoding/hex
+import std/math/bits
+
+# Digest size in bytes (64) and internal block size in bytes (128).
+func digest_size() int { return 64 }
+func block_size() int { return 128 }
+
+# Pure helper: computes padded SHA-512 message length (multiple of 128 bytes, >= n + 17).
+func padded_len(n: int) int {
+    if n < 0 { return 128 }
+    base := n + 17
+    rem  := base.clone() % 128
+    if rem == 0 { return base }
+    return base + (128 - rem)
+}
+
+func u64_add(a: (int, int), b: (int, int)) (int, int) {
+    lo    := a.1 + b.1
+    carry := bits::shr(lo.clone(), 32)
+    hi    := bits::mask32(a.0 + b.0 + carry)
+    return hi, bits::mask32(lo)
+}
+
+func u64_xor(a: (int, int), b: (int, int)) (int, int) {
+    return bits::bit_xor(a.0, b.0), bits::bit_xor(a.1, b.1)
+}
+
+func u64_and(a: (int, int), b: (int, int)) (int, int) {
+    return bits::bit_and(a.0, b.0), bits::bit_and(a.1, b.1)
+}
+
+func u64_not(a: (int, int)) (int, int) {
+    return bits::not32(a.0), bits::not32(a.1)
+}
+
+func u64_rotr(a: (int, int), n: int) (int, int) {
+    if n == 0 { return a }
+    if n == 32 { return a.1, a.0 }
+    if n < 32 {
+        s  := 32 - n.clone()
+        nh := bits::bit_or(bits::shr(a.0.clone(), n.clone()), bits::mask32(bits::shl(a.1.clone(),
+                s.clone())))
+        nl := bits::bit_or(bits::shr(a.1, n), bits::mask32(bits::shl(a.0, s)))
+        return nh, nl
+    }
+    m  := n - 32
+    s  := 32 - m.clone()
+    nh := bits::bit_or(bits::shr(a.1.clone(), m.clone()), bits::mask32(bits::shl(a.0.clone(),
+            s.clone())))
+    nl := bits::bit_or(bits::shr(a.0, m), bits::mask32(bits::shl(a.1, s)))
+    return nh, nl
+}
+
+func u64_shr(a: (int, int), n: int) (int, int) {
+    if n == 0 { return a }
+    if n >= 32 { return 0, bits::shr(a.0, n - 32) }
+    nh := bits::shr(a.0.clone(), n.clone())
+    nl := bits::bit_or(bits::shr(a.1, n.clone()), bits::mask32(bits::shl(a.0, 32 - n)))
+    return nh, nl
+}
+
+func sha512_k() list<(int, int)> {
+    return [
+            (0x428a2f98, 0xd728ae22), (0x71374491, 0x23ef65cd), (0xb5c0fbcf, 0xec4d3b2f),
+            (0xe9b5dba5, 0x8189dbbc), (0x3956c25b, 0xf348b538), (0x59f111f1, 0xb605d019),
+            (0x923f82a4, 0xaf194f9b), (0xab1c5ed5, 0xda6d8118), (0xd807aa98, 0xa3030242),
+            (0x12835b01, 0x45706fbe), (0x243185be, 0x4ee4b28c), (0x550c7dc3, 0xd5ffb4e2),
+            (0x72be5d74, 0xf27b896f), (0x80deb1fe, 0x3b1696b1), (0x9bdc06a7, 0x25c71235),
+            (0xc19bf174, 0xcf692694), (0xe49b69c1, 0x9ef14ad2), (0xefbe4786, 0x384f25e3),
+            (0x0fc19dc6, 0x8b8cd5b5), (0x240ca1cc, 0x77ac9c65), (0x2de92c6f, 0x592b0275),
+            (0x4a7484aa, 0x6ea6e483), (0x5cb0a9dc, 0xbd41fbd4), (0x76f988da, 0x831153b5),
+            (0x983e5152, 0xee66dfab), (0xa831c66d, 0x2db43210), (0xb00327c8, 0x98fb213f),
+            (0xbf597fc7, 0xbeef0ee4), (0xc6e00bf3, 0x3da88fc2), (0xd5a79147, 0x930aa725),
+            (0x06ca6351, 0xe003826f), (0x14292967, 0x0a0e6e70), (0x27b70a85, 0x46d22ffc),
+            (0x2e1b2138, 0x5c26c926), (0x4d2c6dfc, 0x5ac42aed), (0x53380d13, 0x9d95b3df),
+            (0x650a7354, 0x8baf63de), (0x766a0abb, 0x3c77b2a8), (0x81c2c92e, 0x47edaee6),
+            (0x92722c85, 0x1482353b), (0xa2bfe8a1, 0x4cf10364), (0xa81a664b, 0xbc423001),
+            (0xc24b8b70, 0xd0f89791), (0xc76c51a3, 0x0654be30), (0xd192e819, 0xd6ef5218),
+            (0xd6990624, 0x5565a910), (0xf40e3585, 0x5771202a), (0x106aa070, 0x32bbd1b8),
+            (0x19a4c116, 0xb8d2d0c8), (0x1e376c08, 0x5141ab53), (0x2748774c, 0xdf8eeb99),
+            (0x34b0bcb5, 0xe19b48a8), (0x391c0cb3, 0xc5c95a63), (0x4ed8aa4a, 0xe3418acb),
+            (0x5b9cca4f, 0x7763e373), (0x682e6ff3, 0xd6b2b8a3), (0x748f82ee, 0x5defb2fc),
+            (0x78a5636f, 0x43172f60), (0x84c87814, 0xa1f0ab72), (0x8cc70208, 0x1a6439ec),
+            (0x90befffa, 0x23631e28), (0xa4506ceb, 0xde82bde9), (0xbef9a3f7, 0xb2c67915),
+            (0xc67178f2, 0xe372532b), (0xca273ece, 0xea26619c), (0xd186b8c7, 0x21c0c207),
+            (0xeada7dd6, 0xcde0eb1e), (0xf57d4f7f, 0xee6ed178), (0x06f067aa, 0x72176fba),
+            (0x0a637dc5, 0xa2c898a6), (0x113f9804, 0xbef90dae), (0x1b710b35, 0x131c471b),
+            (0x28db77f5, 0x23047d84), (0x32caab7b, 0x40c72493), (0x3c9ebe0a, 0x15c9bebc),
+            (0x431d67c4, 0x9c100d4c), (0x4cc5d4be, 0xcb3e42b6), (0x597f299c, 0xfc657e2a),
+            (0x5fcb6fab, 0x3ad6faec), (0x6c44198c, 0x4a475817),
+    ]
+}
+
+# Computes the 64-byte FIPS 180-4 SHA-512 digest of data.
+func sum(data: &list<byte>) list<byte> {
+    k       := sha512_k()
+    msg     := data.clone()
+    bit_len := msg.len() * 8
+    msg.push(0x80)
+    for msg.len() % 128 != 112 { msg.push(0x00) }
+    for i := 0; i < 8; i = i + 1 { msg.push(0x00) }
+    for b in binary::put_u64_be(bit_len) { msg.push(b) }
+    h0 := (0x6a09e667, 0xf3bcc908)
+    h1 := (0xbb67ae85, 0x84caa73b)
+    h2 := (0x3c6ef372, 0xfe94f82b)
+    h3 := (0xa54ff53a, 0x5f1d36f1)
+    h4 := (0x510e527f, 0xade682d1)
+    h5 := (0x9b05688c, 0x2b3e6c1f)
+    h6 := (0x1f83d9ab, 0xfb41bd6b)
+    h7 := (0x5be0cd19, 0x137e2179)
+    w: list<(int, int)>
+    for i := 0; i < 80; i = i + 1 { w.push((0, 0)) }
+    for off := 0; off < msg.len(); off = off + 128 {
+        for i := 0; i < 16; i = i + 1 {
+            p  := off.clone() + i.clone() * 8
+            hi := bits::byte_to_int(msg[p.clone()].clone()) * 16777216 +
+                    bits::byte_to_int(msg[p.clone() + 1].clone()) * 65536 +
+                    bits::byte_to_int(msg[p.clone() + 2].clone()) * 256 +
+                    bits::byte_to_int(msg[p.clone() + 3].clone())
+            lo := bits::byte_to_int(msg[p.clone() + 4].clone()) * 16777216 +
+                    bits::byte_to_int(msg[p.clone() + 5].clone()) * 65536 +
+                    bits::byte_to_int(msg[p.clone() + 6].clone()) * 256 +
+                    bits::byte_to_int(msg[p + 7].clone())
+            w[i.clone()] = (hi, lo)
+        }
+        for i := 16; i < 80; i = i + 1 {
+            w15 := w[i.clone() - 15].clone()
+            s0  := u64_xor(u64_xor(u64_rotr(w15.clone(), 1), u64_rotr(w15.clone(), 8)),
+                    u64_shr(w15, 7))
+            w2 := w[i.clone() - 2].clone()
+            s1 := u64_xor(u64_xor(u64_rotr(w2.clone(), 19), u64_rotr(w2.clone(), 61)),
+                    u64_shr(w2, 6))
+            t1 := u64_add(w[i.clone() - 16].clone(), s0)
+            t2 := u64_add(w[i.clone() - 7].clone(), s1)
+            w[i.clone()] = u64_add(t1, t2)
+        }
+        a := h0.clone()
+        b := h1.clone()
+        c := h2.clone()
+        d := h3.clone()
+        e := h4.clone()
+        f := h5.clone()
+        g := h6.clone()
+        h := h7.clone()
+        for i := 0; i < 80; i = i + 1 {
+            S1 := u64_xor(u64_xor(u64_rotr(e.clone(), 14), u64_rotr(e.clone(), 18)),
+                    u64_rotr(e.clone(), 41))
+            ch    := u64_xor(u64_and(e.clone(), f.clone()), u64_and(u64_not(e.clone()), g.clone()))
+            temp1 := u64_add(u64_add(u64_add(h, S1), ch), u64_add(k[i.clone()].clone(),
+                    w[i.clone()].clone()))
+            S0 := u64_xor(u64_xor(u64_rotr(a.clone(), 28), u64_rotr(a.clone(), 34)),
+                    u64_rotr(a.clone(), 39))
+            maj := u64_xor(u64_xor(u64_and(a.clone(), b.clone()), u64_and(a.clone(), c.clone())),
+                    u64_and(b.clone(), c.clone()))
+            temp2 := u64_add(S0, maj)
+            h = g
+            g = f
+            f = e
+            e = u64_add(d, temp1.clone())
+            d = c
+            c = b
+            b = a
+            a = u64_add(temp1, temp2)
+        }
+        h0 = u64_add(h0, a)
+        h1 = u64_add(h1, b)
+        h2 = u64_add(h2, c)
+        h3 = u64_add(h3, d)
+        h4 = u64_add(h4, e)
+        h5 = u64_add(h5, f)
+        h6 = u64_add(h6, g)
+        h7 = u64_add(h7, h)
+    }
+    out: list<byte>
+    for word in [h0, h1, h2, h3, h4, h5, h6, h7] {
+        for b in binary::put_u32_be(word.0) { out.push(b) }
+        for b in binary::put_u32_be(word.1) { out.push(b) }
+    }
+    return out
+}
+
+# Computes the 64-byte SHA-512 digest of a UTF-8 string.
+func sum_str(text: str) list<byte> {
+    bs := text.bytes()
+    return sum(&bs)
+}
+
+# Computes the 128-character lowercase hexadecimal SHA-512 digest of data.
+func sum_hex(data: &list<byte>) str {
+    d := sum(data)
+    return hex::encode(&d)
+}
+
+# Computes the 128-character lowercase hexadecimal SHA-512 digest of a UTF-8 string.
+func hex_str(text: str) str {
+    d := sum_str(text)
+    return hex::encode(&d)
+}
+
+law sha512_sizes {
+    digest_size() == 64 && block_size() == 128 && block_size() == digest_size() + digest_size()
+}
+proof {
+    done
+}
+
+law sha512_padded_len_samples {
+    padded_len(0) == 128 && padded_len(111) == 128 && padded_len(112) == 256 &&
+            padded_len(128) == 256
+}
+proof {
+    done
+}
+
+law sha512_padded_len_negative_returns_block {
+    for n: int: if n < 0 { padded_len(n) == 128 } else { true }
+}
+proof {
+    case n < 0 {
+        done
+    }
+    case n >= 0 {
+        done
+    }
+}
+
+law sha512_padded_len_aligned_case {
+    for n: int: if n >= 0 {
+        if (n + 17) % 128 == 0 { padded_len(n) == n + 17 } else {
+            padded_len(n) ==
+                    n + 17 + (128 - (n + 17) % 128)
+        }
+    } else { true }
+}
+proof {
+    case n < 0 {
+        done
+    }
+    case n >= 0 {
+        case(n + 17) % 128 == 0 {
+            done
+        }
+        case(n + 17) % 128 != 0 {
+            done
+        }
+    }
+}

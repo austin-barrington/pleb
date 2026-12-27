@@ -1,0 +1,23 @@
+import std/io
+
+# The seed evaluates an assignment's value before its place.
+struct Counter { n: int, }
+
+func next(counter: &mut Counter) int {
+    counter.n = counter.n.clone() + 1
+    return 7
+}
+
+func selected(counter: &Counter) int { return counter.n.clone() }
+
+func main() err {
+    state := Counter{n: 0}
+    values := [10, 11]
+    values[selected(&state)] = next(&mut state)
+    grid := [[1, 2], [3, 4]]
+    grid[0] = grid[1].clone()
+    grid[1][0] = grid[1][0] + grid[0][1]
+    names := map<str, str>{"a": "x"}
+    names["a"] = names["a"] + "y"
+    return io::print(values.to_str() + " " + grid.to_str() + " " + names.to_str())
+}

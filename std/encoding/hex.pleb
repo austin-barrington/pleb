@@ -1,0 +1,137 @@
+# RFC 4648 hexadecimal encoding and decoding.
+
+import std/bytes
+import std/math/bits
+
+# Pure helper: encodes a 4-bit nibble (0..15) into lowercase ASCII hex byte, or 63 on invalid.
+func nibble_to_hex(n: int) int {
+    if n >= 0 {
+        if n <= 9 { return 48 + n }
+    }
+    if n >= 10 {
+        if n <= 15 { return 87 + n }
+    }
+    return 63
+}
+
+# Pure helper: decodes an ASCII hex byte into 0..15, or -1 if invalid.
+func hex_to_nibble(b: int) int {
+    if b >= 48 {
+        if b <= 57 { return b - 48 }
+    }
+    if b >= 65 {
+        if b <= 70 { return b - 55 }
+    }
+    if b >= 97 {
+        if b <= 102 { return b - 87 }
+    }
+    return -1
+}
+
+# Pure helper: expected encoded byte length for n input bytes.
+func encoded_len(n: int) int {
+    if n <= 0 { return 0 }
+    return n.clone() + n
+}
+
+# Pure helper: expected decoded byte length for n hex chars (or -1 if odd/negative).
+func decoded_len(n: int) int {
+    if n < 0 || n % 2 != 0 { return -1 }
+    return n / 2
+}
+
+# Encodes raw bytes to a lowercase hexadecimal string.
+func encode(data: &list<byte>) str {
+    out: list<byte>
+    for i := 0; i < data.len(); i = i + 1 {
+        v := bits::byte_to_int(data[i.clone()].clone())
+        out.push(bits::low_byte(nibble_to_hex(v.clone() / 16)))
+        out.push(bits::low_byte(nibble_to_hex(v % 16)))
+    }
+    s, problem := bytes::to_str(out)
+    if problem != noerr { return "" }
+    return s
+}
+
+# Encodes a UTF-8 string's bytes to lowercase hexadecimal.
+func encode_str(text: str) str {
+    bs := text.bytes()
+    return encode(&bs)
+}
+
+# Decodes a hexadecimal string (uppercase or lowercase) into raw bytes.
+func decode(text: str) (list<byte>, err) {
+    bs := text.bytes()
+    n  := bs.len()
+    if n % 2 != 0 { return [], error("hex: odd length hex string") }
+    out: list<byte>
+    for i := 0; i < n; i = i + 2 {
+        hi := hex_to_nibble(bits::byte_to_int(bs[i.clone()].clone()))
+        lo := hex_to_nibble(bits::byte_to_int(bs[i.clone() + 1].clone()))
+        if hi < 0 || lo < 0 { return [], error("hex: invalid hexadecimal character") }
+        out.push(bits::low_byte(hi * 16 + lo))
+    }
+    return out, noerr
+}
+
+law nibble_roundtrip_all {
+    hex_to_nibble(nibble_to_hex(0)) == 0 && hex_to_nibble(nibble_to_hex(1)) == 1 &&
+            hex_to_nibble(nibble_to_hex(9)) == 9 && hex_to_nibble(nibble_to_hex(10)) == 10 &&
+            hex_to_nibble(nibble_to_hex(14)) == 14 && hex_to_nibble(nibble_to_hex(15)) == 15
+}
+proof {
+    done
+}
+
+law hex_upper_lower_agree {
+    hex_to_nibble(65) == hex_to_nibble(97) && hex_to_nibble(66) == hex_to_nibble(98) &&
+            hex_to_nibble(70) == hex_to_nibble(102) && hex_to_nibble(70) == 15
+}
+proof {
+    done
+}
+
+law hex_rejects_non_hex {
+    hex_to_nibble(47) == -1 && hex_to_nibble(58) == -1 &&
+            hex_to_nibble(71) == -1 && hex_to_nibble(103) == -1
+}
+proof {
+    done
+}
+
+law encoded_len_nonpos_zero {
+    for n: int: if n <= 0 { encoded_len(n) == 0 } else { encoded_len(n) == n + n }
+}
+proof {
+    case n <= 0 {
+        done
+    }
+    case n > 0 {
+        done
+    }
+}
+
+law decoded_len_odd_invalid {
+    for n: int: if n % 2 != 0 { decoded_len(n) == -1 } else { true }
+}
+proof {
+    case n < 0 {
+        done
+    }
+    case n >= 0 {
+        case n % 2 != 0 {
+            done
+        }
+        case n % 2 == 0 {
+            done
+        }
+    }
+}
+
+law encoded_decoded_len_samples {
+    decoded_len(encoded_len(0)) == 0 && decoded_len(encoded_len(1)) == 1 &&
+            decoded_len(encoded_len(16)) == 16 && decoded_len(encoded_len(32)) == 32
+}
+proof {
+    done
+}

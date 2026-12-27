@@ -1,0 +1,3468 @@
+# The proof kernel: a port of the seed's src/proof.rs.
+#
+# Each law of a module is proved by symbolic reduction. Law binders become
+# variables, definitions reduce by their statements, and a proof closes when
+# its goal reduces to true under the facts and equations gathered so far.
+#
+# Terms are interned, so two terms are structurally equal exactly when their
+# ids are equal. Integers are canonical decimal text of any size, as the
+# seed's arbitrary-precision integers are.
+#
+# The seed's kernel is a family of mutually recursive functions. Pleb has no
+# recursion, so the kernel runs an explicit task stack. A task that computes
+# a term or a boolean leaves it on the value stack, and continuation tasks
+# combine values in the order the seed computes them. Each task keeps the
+# seed's depth, and the same reductions spend the same fuel, so the budget
+# errors (E203) fall where the seed's do. Every error ends the check at once,
+# as every error in the seed propagates.
+
+type Node = (str, str, int, int, list<int>)
+# Code, start, end, message, suggestion. An empty code means no problem.
+type Problem = (str, int, int, str, str)
+# Type, kind, text and children. Kinds: var, int, bool, str, tuple, nil,
+# cons, choice, op and if.
+type Term = (str, str, str, list<int>)
+type Variant = (str, list<str>)
+# Environment, facts, equations and hypothesis (-1 for none).
+type Context = (int, int, int, int)
+# Induction variable, structurally smaller terms and the original environment.
+type Hypothesis = (str, list<int>, int)
+# Statement blocks (node and next statement) and their scopes (environments).
+type Flow = (list<(int, int)>, list<int>)
+# Action, depth, slots, text and hint.
+type Task = (str, int, list<int>, str, str)
+# A function: name, parameter names, signature type and node.
+type Function = (str, list<str>, str, int)
+# A law: name, binder names, binder types, goal, proof (-1 for none), span.
+type Law = (str, list<str>, list<str>, int, int, (int, int))
+
+struct Kernel {
+    nodes:       list<Node>,
+    types:       list<str>,
+    bindings:    list<str>,
+    functions:   list<Function>,
+    constants:   list<(str, int)>,
+    choices:     list<(str, list<Variant>)>,
+    type_map:    list<(str, str)>,
+    laws:        list<Law>,
+    proved:      list<str>,
+    current:     int,
+    span:        (int, int),
+    fuel:        int,
+    next_variable: int,
+    terms:       list<Term>,
+    buckets:     list<list<(str, int)>>,
+    envs:        list<list<(str, int)>>,
+    facts:       list<list<(int, bool)>>,
+    equations:   list<list<(int, int)>>,
+    contexts:    list<Context>,
+    hypotheses:  list<Hypothesis>,
+    flows:       list<Flow>,
+    tasks:       list<Task>,
+    values:      list<int>,
+    problem:     Problem,
+}
+
+const sort_name = "sort:ascending-int"
+
+func passed() Problem {
+    return ("", 0, 0, "", "")
+}
+
+func fail(k: &mut Kernel, code: str, message: str, suggestion: str) err {
+    span := k.span.clone()
+    k.problem = (code, span.0, span.1, message, suggestion)
+    return error("proof")
+}
+
+func tick(k: &mut Kernel, depth: int) err {
+    fuel := k.fuel.clone()
+    if fuel == 0 || depth > 96 {
+        return fail(k, "E203", "proof reduction exceeded its finite budget",
+                "split the proof into smaller laws or provide a smaller structurally decreasing case")
+    }
+    k.fuel = fuel - 1
+    return noerr
+}
+
+# ---------------------------------------------------------------------------
+# Syntax
+
+func node_of(k: &mut Kernel, id: int) Node {
+    row := k.nodes.get(id)
+    if row.is_some { return row.value }
+    empty: list<int>
+    return ("", "", 0, 0, empty)
+}
+
+# The node under any grouping parentheses.
+func stripped(k: &mut Kernel, id: int) int {
+    current := id
+    for step := 0; step < 4096; step = step + 1 {
+        row := node_of(k, current.clone())
+        if row.0 != "tuple" || row.4.len() != 1 { break }
+        current = row.4[0].clone()
+    }
+    return current
+}
+
+func children(k: &mut Kernel, id: int) list<int> {
+    return node_of(k, id).4
+}
+
+func child(k: &mut Kernel, id: int, index: int) int {
+    found := children(k, id).get(index)
+    if found.is_some { return found.value }
+    return -1
+}
+
+# The checker's type of an expression, looking through parentheses.
+func type_of(k: &mut Kernel, id: int) str {
+    found := k.types.get(id.clone())
+    if found.is_some {
+        if found.value != "" { return found.value }
+    }
+    inner := stripped(k, id)
+    typed := k.types.get(inner)
+    if typed.is_some { return typed.value }
+    return ""
+}
+
+func trim_member(member: str) str {
+    text := member
+    for step := 0; step < 64; step = step + 1 {
+        if text.starts_with(".") || text.starts_with(":") {
+            text = text.slice(1, text.len())
+        } else {
+            break
+        }
+    }
+    return text
+}
+
+# A constructor pattern's head and field names.
+func pattern_parts(k: &mut Kernel, id: int) (str, list<str>, bool) {
+    hoisted1 := stripped(k, id)
+    row := node_of(k, hoisted1)
+    names: list<str>
+    if row.0 == "name" || row.0 == "literal" { return row.1, names, true }
+    if row.0 != "call" { return "", names, false }
+    hoisted2 := stripped(k, row.4[0].clone())
+    head := node_of(k, hoisted2)
+    if head.0 != "name" { return "", names, false }
+    for index := 1; index < row.4.len(); index = index + 1 {
+        hoisted3 := stripped(k, row.4[index.clone()].clone())
+        argument := node_of(k, hoisted3)
+        if argument.0 != "name" { return "", names, false }
+        names.push(argument.1)
+    }
+    return head.1, names, true
+}
+
+func function_index(k: &mut Kernel, name: str) int {
+    for index := 0; index < k.functions.len(); index = index + 1 {
+        found := k.functions.get(index.clone())
+        if found.is_some { if found.value.0 == name { return index } }
+    }
+    return -1
+}
+
+func function_at(k: &mut Kernel, index: int) Function {
+    found := k.functions.get(index)
+    if found.is_some { return found.value }
+    empty: list<str>
+    return ("", empty, "func()", -1)
+}
+
+func constant_of(k: &mut Kernel, name: str) int {
+    for index := 0; index < k.constants.len(); index = index + 1 {
+        found := k.constants.get(index.clone())
+        if found.is_some { if found.value.0 == name { return found.value.1 } }
+    }
+    return -1
+}
+
+func law_index(k: &mut Kernel, name: str) int {
+    for index := 0; index < k.laws.len(); index = index + 1 {
+        found := k.laws.get(index.clone())
+        if found.is_some { if found.value.0 == name { return index } }
+    }
+    return -1
+}
+
+func law_at(k: &mut Kernel, index: int) Law {
+    found := k.laws.get(index)
+    if found.is_some { return found.value }
+    empty: list<str>
+    return ("", empty.clone(), empty, -1, -1, (0, 0))
+}
+
+func choice_variants(k: &mut Kernel, name: str) (list<Variant>, bool) {
+    for index := 0; index < k.choices.len(); index = index + 1 {
+        found := k.choices.get(index.clone())
+        if found.is_some {
+            row := found.value
+            if row.0 == name { return row.1, true }
+        }
+    }
+    empty: list<Variant>
+    return empty, false
+}
+
+func choice_base(k: &mut Kernel, env: int, base_id: int) (str, bool) {
+    hoisted := stripped(k, base_id)
+    base := node_of(k, hoisted)
+    if base.0 == "name" && !env_has(k, env.clone(), base.1.clone()) {
+        return base.1, true
+    }
+    if base.0 == "projection" && base.1.starts_with("::") {
+        mod_id := stripped(k, base.4[0].clone())
+        mod_node := node_of(k, mod_id)
+        if mod_node.0 == "name" && !env_has(k, env, mod_node.1.clone()) {
+            qualified := mod_node.1 + "::" + trim_member(base.1.clone())
+            for entry in k.type_map.clone() {
+                if entry.0 == qualified { return entry.1, true }
+            }
+            return qualified, true
+        }
+    }
+    return "", false
+}
+
+func variant_fields(k: &mut Kernel, name: str, tag: str) (list<str>, bool) {
+    variants, found := choice_variants(k, name)
+    empty: list<str>
+    if !found { return empty, false }
+    for variant in variants {
+        if variant.0 == tag { return variant.1, true }
+    }
+    return empty, false
+}
+
+# ---------------------------------------------------------------------------
+# Types
+
+func split_types(text: str) list<str> {
+    parts: list<str>
+    if text == "" { return parts }
+    bytes := text.bytes()
+    depth := 0
+    start := 0
+    for index := 0; index < bytes.len(); index = index + 1 {
+        found := bytes.get(index.clone())
+        value := if found.is_some { found.value } else { 0x00 }
+        if value == 0x28 || value == 0x3c { depth = depth + 1 }
+        if value == 0x29 || value == 0x3e { depth = depth - 1 }
+        if value == 0x2c && depth == 0 {
+            parts.push(text.slice(start.clone(), index.clone()))
+            start = index + 2
+        }
+    }
+    parts.push(text.slice(start, bytes.len()))
+    return parts
+}
+
+func is_tuple(ty: str) bool {
+    return ty.starts_with("(")
+}
+
+func tuple_items(ty: str) list<str> {
+    if !is_tuple(ty.clone()) {
+        empty: list<str>
+        return empty
+    }
+    return split_types(ty.slice(1, ty.len() - 1))
+}
+
+func tuple_text(items: list<str>) str {
+    if items.len() == 0 { return "void" }
+    text := "("
+    for item, index in items {
+        if index > 0 { text = text + ", " }
+        text = text + item
+    }
+    return text + ")"
+}
+
+# The container name of list<T>, opt<T> and the like, or "".
+func container(ty: str) str {
+    if is_tuple(ty.clone()) || ty.starts_with("func(") || ty.starts_with("&") { return "" }
+    bytes := ty.bytes()
+    for index := 0; index < bytes.len(); index = index + 1 {
+        found := bytes.get(index.clone())
+        if found.is_some { if found.value == 0x3c { return ty.slice(0, index) } }
+    }
+    return ""
+}
+
+func container_args(ty: str) list<str> {
+    name := container(ty.clone())
+    if name == "" {
+        empty: list<str>
+        return empty
+    }
+    return split_types(ty.slice(name.len() + 1, ty.len() - 1))
+}
+
+func first_arg(ty: str) str {
+    args := container_args(ty)
+    found := args.get(0)
+    if found.is_some { return found.value }
+    return ""
+}
+
+# The parameter types of a function type.
+func function_params(ty: str) list<str> {
+    bytes := ty.bytes()
+    depth := 0
+    for index := 4; index < bytes.len(); index = index + 1 {
+        found := bytes.get(index.clone())
+        value := if found.is_some { found.value } else { 0x00 }
+        if value == 0x28 || value == 0x3c { depth = depth + 1 }
+        if value == 0x29 || value == 0x3e {
+            depth = depth - 1
+            if depth == 0 { return split_types(ty.slice(5, index)) }
+        }
+    }
+    empty: list<str>
+    return empty
+}
+
+# The result of a function type, or "" when it has none.
+func function_result(ty: str) str {
+    bytes := ty.bytes()
+    depth := 0
+    for index := 4; index < bytes.len(); index = index + 1 {
+        found := bytes.get(index.clone())
+        value := if found.is_some { found.value } else { 0x00 }
+        if value == 0x28 || value == 0x3c { depth = depth + 1 }
+        if value == 0x29 || value == 0x3e {
+            depth = depth - 1
+            if depth == 0 {
+                if index + 1 >= bytes.len() { return "" }
+                return ty.slice(index + 2, bytes.len())
+            }
+        }
+    }
+    return ""
+}
+
+# Types in the proof fragment: int, bool, str, lists, options and tuples of
+# those, and this module's choices over them.
+# A sort is checked depth first. `seen` holds the choices on the current
+# path, so a recursive choice is walked once; `checked` holds the choices
+# already finished, so a choice reached again by another path is skipped and
+# the walk is linear in the declarations rather than in the paths. A walk that
+# still has work when its step budget ends is rejected (E203), never accepted.
+func require_sort(k: &mut Kernel, sort: str) err {
+    work: list<(str, bool)> = [(sort.clone(), false)]
+    seen: list<str>
+    checked: list<str>
+    for step := 0; step < 1000000 && work.len() != 0; step = step + 1 {
+        popped := work.pop()
+        if !popped.is_some { break }
+        item := if popped.is_some { popped.value } else { ("", false) }
+        ty := item.0.clone()
+        if item.1 {
+            kept: list<str>
+            for name in seen { if name != ty { kept.push(name) } }
+            seen = kept
+            checked.push(ty)
+            continue
+        }
+        if ty == "int" || ty == "bool" || ty == "str" || ty == "void" { continue }
+        if checked.contains(ty.clone()) { continue }
+        variants, is_choice := choice_variants(k, ty.clone())
+        if is_choice {
+            if !seen.contains(ty.clone()) {
+                seen.push(ty.clone())
+                work.push((ty, true))
+                fields: list<str>
+                for variant in variants { for field in variant.1 { fields.push(field) } }
+                for index := fields.len() - 1; index >= 0; index = index - 1 {
+                    work.push((fields[index.clone()].clone(), false))
+                }
+            }
+            continue
+        }
+        name := container(ty.clone())
+        if name == "list" || name == "opt" {
+            work.push((first_arg(ty), false))
+            continue
+        }
+        if is_tuple(ty.clone()) {
+            items := tuple_items(ty)
+            for index := items.len() - 1; index >= 0; index = index - 1 {
+                work.push((items[index.clone()].clone(), false))
+            }
+            continue
+        }
+        return fail(k, "E208", ty + " is outside the total proof fragment",
+                "state the law over integers, booleans, strings, lists, options, tuples, or choices of those types")
+    }
+    if work.len() != 0 {
+        return fail(k, "E203", "the sort of " + sort + " exceeded the proof budget",
+                "state the law over a smaller type")
+    }
+    return noerr
+}
+
+# ---------------------------------------------------------------------------
+# Integers: canonical decimal text of any size. Magnitudes are little-endian
+# lists of base-10000 limbs.
+
+const base = 10000
+
+func digit_value(text: str) int {
+    lower := "0123456789abcdef"
+    upper := "0123456789ABCDEF"
+    for index := 0; index < 16; index = index + 1 {
+        if lower.slice(index.clone(), index + 1) == text || upper.slice(index.clone(), index + 1) == text { return index }
+    }
+    return -1
+}
+
+func trimmed(limbs: list<int>) list<int> {
+    result := limbs
+    for step := 0; step < 1000000; step = step + 1 {
+        last := result.get(result.len() - 1)
+        top := if last.is_some { last.value } else { 1 }
+        if top != 0 { break }
+        result.pop()
+    }
+    return result
+}
+
+func limb(limbs: &list<int>, index: int) int {
+    found := limbs.get(index)
+    if found.is_some { return found.value }
+    return 0
+}
+
+func magnitude_of(text: str) (bool, list<int>) {
+    negative := text.starts_with("-")
+    digits := if negative.clone() { text.slice(1, text.len()) } else { text }
+    limbs: list<int>
+    for end := digits.len(); end > 0; end = end - 4 {
+        start := if end > 4 { end - 4 } else { 0 }
+        chunk := digits.slice(start, end.clone()).to_int()
+        limbs.push(if chunk.is_some { chunk.value } else { 0 })
+    }
+    return negative, trimmed(limbs)
+}
+
+func text_of(negative: bool, limbs: list<int>) str {
+    digits := trimmed(limbs)
+    if digits.len() == 0 { return "0" }
+    text := if negative { "-" } else { "" }
+    text = text + limb(&digits, digits.len() - 1).to_str()
+    for index := digits.len() - 2; index >= 0; index = index - 1 {
+        part := limb(&digits, index.clone()).to_str()
+        for padding := part.len(); padding < 4; padding = padding + 1 { part = "0" + part }
+        text = text + part
+    }
+    return text
+}
+
+func magnitude_cmp(a: &list<int>, b: &list<int>) int {
+    if a.len() != b.len() { return if a.len() < b.len() { -1 } else { 1 } }
+    for index := a.len() - 1; index >= 0; index = index - 1 {
+        x := limb(a, index.clone())
+        y := limb(b, index.clone())
+        if x != y { return if x < y { -1 } else { 1 } }
+    }
+    return 0
+}
+
+func magnitude_add(a: &list<int>, b: &list<int>) list<int> {
+    result: list<int>
+    carry := 0
+    count := if a.len() > b.len() { a.len() } else { b.len() }
+    for index := 0; index < count; index = index + 1 {
+        total := limb(a, index.clone()) + limb(b, index.clone()) + carry
+        result.push(total % base)
+        carry = total / base
+    }
+    if carry > 0 { result.push(carry) }
+    return trimmed(result)
+}
+
+# a - b, where a is at least b.
+func magnitude_sub(a: &list<int>, b: &list<int>) list<int> {
+    result: list<int>
+    borrow := 0
+    for index := 0; index < a.len(); index = index + 1 {
+        value := limb(a, index.clone()) - limb(b, index.clone()) - borrow
+        borrow = 0
+        if value < 0 {
+            value = value + base
+            borrow = 1
+        }
+        result.push(value)
+    }
+    return trimmed(result)
+}
+
+func magnitude_mul(a: &list<int>, b: &list<int>) list<int> {
+    result: list<int>
+    for index := 0; index < a.len() + b.len() + 1; index = index + 1 { result.push(0) }
+    for i := 0; i < a.len(); i = i + 1 {
+        carry := 0
+        x := limb(a, i.clone())
+        for j := 0; j < b.len(); j = j + 1 {
+            position := i + j
+            total := x * limb(b, j.clone()) + limb(&result, position.clone()) + carry
+            result[position] = total % base
+            carry = total / base
+        }
+        position := i + b.len()
+        for step := 0; carry > 0 && step < 1000000; step = step + 1 {
+            total := limb(&result, position.clone()) + carry
+            result[position.clone()] = total % base
+            carry = total / base
+            position = position + 1
+        }
+    }
+    return trimmed(result)
+}
+
+func magnitude_small(a: &list<int>, factor: int, addend: int) list<int> {
+    result: list<int>
+    carry := addend
+    for index := 0; index < a.len(); index = index + 1 {
+        total := limb(a, index.clone()) * factor + carry
+        result.push(total % base)
+        carry = total / base
+    }
+    for step := 0; carry > 0 && step < 64; step = step + 1 {
+        result.push(carry % base)
+        carry = carry / base
+    }
+    return trimmed(result)
+}
+
+# Long division of magnitudes: quotient and remainder.
+func magnitude_divrem(a: &list<int>, b: &list<int>) (list<int>, list<int>) {
+    quotient: list<int>
+    for index := 0; index < a.len(); index = index + 1 { quotient.push(0) }
+    remainder: list<int>
+    for index := a.len() - 1; index >= 0; index = index - 1 {
+        remainder = magnitude_small(&remainder, base, limb(a, index.clone()))
+        low := 0
+        high := base - 1
+        for step := 0; low < high && step < 64; step = step + 1 {
+            middle := (low + high + 1) / 2
+            product := magnitude_small(b, middle.clone(), 0)
+            if magnitude_cmp(&product, &remainder) <= 0 { low = middle } else { high = middle - 1 }
+        }
+        if low > 0 {
+            product := magnitude_small(b, low.clone(), 0)
+            remainder = magnitude_sub(&remainder, &product)
+        }
+        quotient[index] = low
+    }
+    return trimmed(quotient), remainder
+}
+
+func small(text: str) bool {
+    return text.len() <= 9
+}
+
+func native(text: str) int {
+    value := text.to_int()
+    if value.is_some { return value.value }
+    return 0
+}
+
+func big_add(left: str, right: str) str {
+    if small(left.clone()) && small(right.clone()) { return (native(left) + native(right)).to_str() }
+    a_negative, a := magnitude_of(left)
+    b_negative, b := magnitude_of(right)
+    if a_negative == b_negative { return text_of(a_negative, magnitude_add(&a, &b)) }
+    order := magnitude_cmp(&a, &b)
+    if order == 0 { return "0" }
+    if order > 0 { return text_of(a_negative, magnitude_sub(&a, &b)) }
+    return text_of(b_negative, magnitude_sub(&b, &a))
+}
+
+func big_neg(value: str) str {
+    if value == "0" { return value }
+    if value.starts_with("-") { return value.slice(1, value.len()) }
+    return "-" + value
+}
+
+func big_mul(left: str, right: str) str {
+    if small(left.clone()) && small(right.clone()) { return (native(left) * native(right)).to_str() }
+    a_negative, a := magnitude_of(left)
+    b_negative, b := magnitude_of(right)
+    return text_of(a_negative != b_negative, magnitude_mul(&a, &b))
+}
+
+# Truncating division: the quotient rounds toward zero and the remainder
+# takes the dividend's sign. The divisor is nonzero.
+func big_divrem(left: str, right: str) (str, str) {
+    a_negative, a := magnitude_of(left)
+    b_negative, b := magnitude_of(right)
+    quotient, remainder := magnitude_divrem(&a, &b)
+    return text_of(a_negative != b_negative, quotient), text_of(a_negative, remainder)
+}
+
+func big_cmp(left: str, right: str) int {
+    a_negative, a := magnitude_of(left)
+    b_negative, b := magnitude_of(right)
+    if a_negative != b_negative { return if a_negative { -1 } else { 1 } }
+    order := magnitude_cmp(&a, &b)
+    return if a_negative { 0 - order } else { order }
+}
+
+# Whether a value needs more than 256 32-bit words, as the seed counts its
+# limbs: whether its magnitude is at least 2^8192, which has 2467 digits.
+func too_wide(value: str) bool {
+    digits := if value.starts_with("-") { value.len() - 1 } else { value.len() }
+    if digits < 2467 { return false }
+    if digits > 2467 { return true }
+    limit: list<int> = [2]
+    for step := 0; step < 13; step = step + 1 { limit = magnitude_mul(&limit, &limit) }
+    negative, magnitude := magnitude_of(value)
+    return magnitude_cmp(&magnitude, &limit) >= 0
+}
+
+# An integer literal's canonical text, as Int::parse reads decimal and 0x
+# hexadecimal digits.
+func parse_integer(text: str) (str, bool) {
+    negative := text.starts_with("-")
+    rest := if negative.clone() { text.slice(1, text.len()) } else { text }
+    radix := 10
+    if rest.starts_with("0x") {
+        radix = 16
+        rest = rest.slice(2, rest.len())
+    }
+    if rest.len() == 0 { return "", false }
+    magnitude: list<int>
+    for index := 0; index < rest.len(); index = index + 1 {
+        digit := digit_value(rest.slice(index.clone(), index + 1))
+        if digit < 0 || digit >= radix { return "", false }
+        magnitude = magnitude_small(&magnitude, radix.clone(), digit)
+    }
+    return text_of(negative, magnitude), true
+}
+
+# ---------------------------------------------------------------------------
+# Terms
+
+func term_hash(key_length: int, text: str, kids: &list<int>) int {
+    hash := key_length * 131
+    for kid, index in kids.clone() { hash = (hash + kid * (index + 7)) % 1000003 }
+    if text.len() <= 9 {
+        value := text.to_int()
+        if value.is_some {
+            number := value.value
+            if number < 0 { number = 0 - number }
+            hash = hash + number % 1000003
+        }
+    }
+    return hash % 4096
+}
+
+func intern(k: &mut Kernel, ty: str, kind: str, text: str, kids: list<int>) int {
+    key := kind.clone() + "|" + ty.clone() + "|"
+    for kid in kids.clone() { key = key + kid.to_str() + "," }
+    key = key + "|" + text.clone()
+    hash := term_hash(key.len(), text.clone(), &kids)
+    found := k.buckets.get(hash.clone())
+    bucket: list<(str, int)>
+    if found.is_some { bucket = found.value }
+    for entry in bucket.clone() {
+        if entry.0 == key { return entry.1 }
+    }
+    id := k.terms.len()
+    k.terms.push((ty, kind, text, kids))
+    bucket.push((key, id.clone()))
+    k.buckets[hash] = bucket
+    return id
+}
+
+func term(k: &mut Kernel, id: int) Term {
+    found := k.terms.get(id)
+    if found.is_some { return found.value }
+    empty: list<int>
+    return ("", "", "", empty)
+}
+
+func term_type(k: &mut Kernel, id: int) str {
+    return term(k, id).0
+}
+
+func int_term(k: &mut Kernel, value: str) int {
+    empty: list<int>
+    return intern(k, "int", "int", value, empty)
+}
+
+func bool_term(k: &mut Kernel, value: bool) int {
+    empty: list<int>
+    return intern(k, "bool", "bool", if value { "true" } else { "false" }, empty)
+}
+
+func op_term(k: &mut Kernel, ty: str, op: str, kids: list<int>) int {
+    return intern(k, ty, "op", op, kids)
+}
+
+func cons_term(k: &mut Kernel, ty: str, head: int, tail: int) int {
+    return intern(k, ty, "cons", "", [head, tail])
+}
+
+func nil_term(k: &mut Kernel, ty: str) int {
+    empty: list<int>
+    return intern(k, ty, "nil", "", empty)
+}
+
+func fresh(k: &mut Kernel, ty: str) int {
+    next := k.next_variable + 1
+    k.next_variable = next.clone()
+    empty: list<int>
+    return intern(k, ty, "var", next.to_str(), empty)
+}
+
+func conditional(k: &mut Kernel, condition: int, yes: int, no: int) int {
+    if yes == no { return yes }
+    ty := term_type(k, yes.clone())
+    return intern(k, ty, "if", "", [condition, yes, no])
+}
+
+func facts_of(k: &mut Kernel, id: int) list<(int, bool)> {
+    found := k.facts.get(id)
+    if found.is_some { return found.value }
+    empty: list<(int, bool)>
+    return empty
+}
+
+# The truth of a fact a < b recorded in facts, if any.
+func less(k: &mut Kernel, facts: &list<(int, bool)>, left: int, right: int) (bool, bool) {
+    for index := facts.len() - 1; index >= 0; index = index - 1 {
+        fact := facts[index.clone()].clone()
+        row := term(k, fact.0.clone())
+        if row.1 == "op" && row.2 == "<" && row.3.len() == 2 {
+            if row.3[0] == left && row.3[1] == right { return true, fact.1 }
+        }
+    }
+    return false, false
+}
+
+# A term's truth under the facts: whether it is known, and its value.
+func truth(k: &mut Kernel, value: int, facts_id: int) (bool, bool) {
+    facts := facts_of(k, facts_id)
+    negate := false
+    current := value
+    for step := 0; step < 100000; step = step + 1 {
+        row := term(k, current.clone())
+        if row.1 == "bool" { return true, (row.2 == "true") != negate }
+        for index := facts.len() - 1; index >= 0; index = index - 1 {
+            fact := facts[index.clone()].clone()
+            if fact.0 == current { return true, fact.1 != negate }
+        }
+        if row.1 != "op" { return false, false }
+        if row.2 == "!" {
+            negate = !negate
+            current = row.3[0].clone()
+            continue
+        }
+        if (row.2 == "<" || row.2 == "==") && row.3.len() == 2 {
+            a := row.3[0].clone()
+            b := row.3[1].clone()
+            if term_type(k, a.clone()) != "int" { return false, false }
+            if row.2 == "<" {
+                known, holds := less(k, &facts, b, a)
+                if known && holds { return true, negate }
+                return false, false
+            }
+            first_known, first := less(k, &facts, a.clone(), b.clone())
+            second_known, second := less(k, &facts, b, a)
+            if (first_known && first) || (second_known && second) { return true, negate }
+            if first_known && second_known && !first && !second { return true, !negate }
+            return false, false
+        }
+        return false, false
+    }
+    return false, false
+}
+
+func with_fact(k: &mut Kernel, facts_id: int, value: int, holds: bool) int {
+    target := value.clone()
+    truth_value := holds.clone()
+    row := term(k, value.clone())
+    if row.1 == "op" && row.2 == "!" {
+        target = row.3[0].clone()
+        truth_value = !holds
+    }
+    facts := facts_of(k, facts_id)
+    facts.push((target, truth_value))
+    id := k.facts.len()
+    k.facts.push(facts)
+    return id
+}
+
+func negation(k: &mut Kernel, value: int, facts: int) int {
+    known, holds := truth(k, value.clone(), facts)
+    if known { return bool_term(k, !holds) }
+    row := term(k, value.clone())
+    if row.1 == "op" && row.2 == "!" { return row.3[0].clone() }
+    return op_term(k, "bool", "!", [value])
+}
+
+# Count a term's nodes against the seed's symbolic budget.
+func term_bound(k: &mut Kernel, root: int) err {
+    work: list<(int, int)> = [(root, 0)]
+    remaining := 8192
+    for step := 0; step < 100000; step = step + 1 {
+        popped := work.pop()
+        if !popped.is_some { break }
+        item := if popped.is_some { popped.value } else { (0, 0) }
+        if remaining == 0 || item.1 > 64 {
+            return fail(k, "E203", "symbolic term exceeded the proof budget",
+                    "introduce a lemma instead of expanding the entire term")
+        }
+        remaining = remaining - 1
+        row := term(k, item.0.clone())
+        if row.1 == "tuple" || row.1 == "choice" || row.1 == "op" || row.1 == "cons" || row.1 == "if" {
+            for kid in row.3 { work.push((kid, item.1 + 1)) }
+        }
+    }
+    return noerr
+}
+
+# ---------------------------------------------------------------------------
+# Environments and contexts
+
+func env_entries(k: &mut Kernel, id: int) list<(str, int)> {
+    found := k.envs.get(id)
+    if found.is_some { return found.value }
+    empty: list<(str, int)>
+    return empty
+}
+
+func env_get(k: &mut Kernel, env: int, name: str) (int, bool) {
+    entries := env_entries(k, env)
+    for entry in entries {
+        if entry.0 == name { return entry.1, true }
+    }
+    return -1, false
+}
+
+func env_has(k: &mut Kernel, env: int, name: str) bool {
+    value, found := env_get(k, env, name)
+    return found
+}
+
+func env_insert(k: &mut Kernel, env: int, name: str, value: int) int {
+    entries: list<(str, int)>
+    replaced := false
+    for entry in env_entries(k, env) {
+        if entry.0 == name {
+            entries.push((name.clone(), value.clone()))
+            replaced = true
+        } else {
+            entries.push(entry)
+        }
+    }
+    if !replaced { entries.push((name, value)) }
+    id := k.envs.len()
+    k.envs.push(entries)
+    return id
+}
+
+func context_of(k: &mut Kernel, id: int) Context {
+    found := k.contexts.get(id)
+    if found.is_some { return found.value }
+    return (0, 0, 0, -1)
+}
+
+func new_context(k: &mut Kernel, context: Context) int {
+    id := k.contexts.len()
+    k.contexts.push(context)
+    return id
+}
+
+func equations_of(k: &mut Kernel, id: int) list<(int, int)> {
+    found := k.equations.get(id)
+    if found.is_some { return found.value }
+    empty: list<(int, int)>
+    return empty
+}
+
+# ---------------------------------------------------------------------------
+# Tasks
+
+func push(k: &mut Kernel, action: str, depth: int, slots: list<int>, text: str, hint: str) {
+    k.tasks.push((action, depth, slots, text, hint))
+}
+
+func expr(k: &mut Kernel, node: int, env: int, facts: int, hint: str, depth: int) {
+    push(k, "expr", depth, [node, env, facts], "", hint)
+}
+
+func operator(k: &mut Kernel, op: str, left: int, right: int, facts: int, depth: int) {
+    push(k, "op", depth, [left, right, facts], op, "")
+}
+
+func value(k: &mut Kernel, id: int) {
+    k.values.push(id)
+}
+
+func take(k: &mut Kernel) int {
+    popped := k.values.pop()
+    if popped.is_some { return popped.value }
+    return 0
+}
+
+# Pop count values in the order they were pushed.
+func take_many(k: &mut Kernel, count: int) list<int> {
+    reversed: list<int>
+    for index := 0; index < count; index = index + 1 { reversed.push(take(k)) }
+    result: list<int>
+    for index := reversed.len() - 1; index >= 0; index = index - 1 { result.push(reversed[index.clone()].clone()) }
+    return result
+}
+
+func slot(slots: &list<int>, index: int) int {
+    found := slots.get(index)
+    if found.is_some { return found.value }
+    return -1
+}
+
+# ---------------------------------------------------------------------------
+# Expressions
+
+func expr_start(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    slots := task.2.clone()
+    node := slot(&slots, 0)
+    env := slot(&slots, 1)
+    facts := slot(&slots, 2)
+    problem := tick(k, depth.clone())
+    if problem != noerr { return problem }
+    typed := type_of(k, node.clone())
+    hint := if task.4 != "" { task.4.clone() } else { typed.clone() }
+    inner := depth + 1
+    id := stripped(k, node)
+    row := node_of(k, id.clone())
+    kind := row.0.clone()
+    if kind == "name" {
+        bound, found := env_get(k, env.clone(), row.1.clone())
+        if found { return expr_finish(k, bound, hint) }
+        constant := constant_of(k, row.1.clone())
+        if constant >= 0 {
+            push(k, "expr-finish", 0, [], "", hint.clone())
+            expr(k, constant, 0, facts, hint, inner)
+            return noerr
+        }
+        return fail(k, "E202", row.1 + " has no definition in the proof fragment",
+                "use a proof binder or define the name in the same module")
+    }
+    if kind == "literal" {
+        text := row.1.clone()
+        hoisted4 := bool_term(k, text == "true")
+        if text == "true" || text == "false" { return expr_finish(k, hoisted4, hint) }
+        first := text.bytes().get(0)
+        if first.is_some {
+            if first.value == 0x22 {
+                empty: list<int>
+                hoisted5 := intern(k, "str", "str", text, empty)
+                return expr_finish(k, hoisted5, hint)
+            }
+        }
+        if text.len() > 4096 {
+            return fail(k, "E203", "integer literal exceeds the proof arithmetic budget",
+                    "use a symbolic binder or a shorter literal")
+        }
+        number, parsed := parse_integer(text.clone())
+        hoisted6 := int_term(k, number)
+        if parsed { return expr_finish(k, hoisted6, hint) }
+        return fail(k, "E208", text + " is outside the total proof fragment", "use an integer or boolean literal")
+    }
+    if kind == "tuple" || kind == "binding-values" {
+        expected := tuple_items(hint.clone())
+        push(k, "expr-finish", 0, [], "", hint)
+        push(k, "tuple-build", 0, [row.4.len()], "", "")
+        for index := row.4.len() - 1; index >= 0; index = index - 1 {
+            found := expected.get(index.clone())
+            item_hint := if found.is_some { found.value } else { "" }
+            expr(k, row.4[index.clone()].clone(), env.clone(), facts.clone(), item_hint, inner.clone())
+        }
+        return noerr
+    }
+    if kind == "list" {
+        element := if container(hint.clone()) == "list" { first_arg(hint.clone()) } else { "" }
+        push(k, "expr-finish", 0, [], "", hint)
+        push(k, "list-item", inner, [id, env, facts, 0], "", element)
+        return noerr
+    }
+    if kind == "unary" {
+        op := row.1.clone()
+        sort := if op == "!" { "bool" } else { "int" }
+        push(k, "expr-finish", 0, [], "", hint)
+        push(k, "unary-end", inner.clone(), [facts.clone()], op, "")
+        expr(k, row.4[0].clone(), env, facts, sort, inner)
+        return noerr
+    }
+    if kind == "binary" {
+        op := row.1.clone()
+        push(k, "expr-finish", 0, [], "", hint)
+        if op == "&&" || op == "||" {
+            push(k, "logic-mid", inner.clone(), [row.4[1].clone(), env.clone(), facts.clone()], op, "")
+            expr(k, row.4[0].clone(), env, facts, "bool", inner)
+            return noerr
+        }
+        operand := if op == "+" || op == "-" || op == "*" { typed } else { "" }
+        push(k, "binary-mid", inner.clone(), [row.4[1].clone(), env.clone(), facts.clone()], op, "")
+        expr(k, row.4[0].clone(), env, facts, operand, inner)
+        return noerr
+    }
+    if kind == "if-expression" {
+        push(k, "expr-finish", 0, [], "", hint.clone())
+        push(k, "ifx-mid", inner.clone(), [id, env.clone(), facts.clone()], "", hint)
+        expr(k, row.4[0].clone(), env, facts, "bool", inner)
+        return noerr
+    }
+    if kind == "call" {
+        push(k, "expr-finish", 0, [], "", hint.clone())
+        return call_start(k, id, env, facts, hint, inner)
+    }
+    if kind == "projection" {
+        cbase, cok := choice_base(k, env.clone(), row.4[0].clone())
+        if cok {
+            tag := trim_member(row.1.clone())
+            fields, found := variant_fields(k, cbase.clone(), tag.clone())
+            if found && fields.len() == 0 {
+                empty: list<int>
+                hoisted8 := intern(k, cbase, "choice", tag, empty)
+                return expr_finish(k, hoisted8, hint)
+            }
+        }
+        push(k, "expr-finish", 0, [], "", hint)
+        push(k, "field-end", 0, [], row.1.clone(), "")
+        expr(k, row.4[0].clone(), env, facts, "", inner)
+        return noerr
+    }
+    if kind == "case" {
+        push(k, "expr-finish", 0, [], "", hint.clone())
+        push(k, "case-mid", inner.clone(), [id, env.clone(), facts.clone()], "", hint)
+        expr(k, row.4[0].clone(), env, facts, "", inner)
+        return noerr
+    }
+    return fail(k, "E208", "expression is outside the total proof fragment",
+            "use total operations and calls to loop-free definitions")
+}
+
+# Check a reduced term against the proof fragment and the expected type.
+func expr_finish(k: &mut Kernel, id: int, hint: str) err {
+    ty := term_type(k, id.clone())
+    problem := require_sort(k, ty.clone())
+    if problem != noerr { return problem }
+    bound := term_bound(k, id.clone())
+    if bound != noerr { return bound }
+    if hint != "" && hint != ty {
+        return fail(k, "E206", "expected " + hint + ", found " + ty, "use arguments of the law's declared types")
+    }
+    value(k, id)
+    return noerr
+}
+
+func list_item(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    slots := task.2.clone()
+    node := slot(&slots, 0)
+    env := slot(&slots, 1)
+    facts := slot(&slots, 2)
+    index := slot(&slots, 3)
+    element := task.4.clone()
+    if index > 0 && element == "" {
+        last := k.values.get(k.values.len() - 1)
+        if last.is_some { element = term_type(k, last.value) }
+    }
+    items := children(k, node.clone())
+    if index < items.len() {
+        push(k, "list-item", depth.clone(), [node, env.clone(), facts.clone(), index + 1], "", element.clone())
+        expr(k, items[index.clone()].clone(), env, facts, element, depth)
+        return noerr
+    }
+    if element == "" {
+        return fail(k, "E205", "empty list has no element type",
+                "use an empty list as an argument to a function with a list parameter")
+    }
+    ty := "list<" + element + ">"
+    heads := take_many(k, items.len())
+    list := nil_term(k, ty.clone())
+    for position := heads.len() - 1; position >= 0; position = position - 1 {
+        list = cons_term(k, ty.clone(), heads[position.clone()].clone(), list)
+    }
+    value(k, list)
+    return noerr
+}
+
+func call_start(k: &mut Kernel, id: int, env: int, facts: int, hint: str, depth: int) err {
+    row := node_of(k, id)
+    hoisted9 := stripped(k, row.4[0].clone())
+    callee := node_of(k, hoisted9)
+    args := row.4.slice(1, row.4.len())
+    if callee.0 == "projection" {
+        member := trim_member(callee.1.clone())
+        base_id := callee.4[0].clone()
+        cbase, cok := choice_base(k, env.clone(), base_id.clone())
+        if cok {
+            fields, found := variant_fields(k, cbase.clone(), member.clone())
+            if found {
+                if fields.len() != args.len() {
+                    return fail(k, "E206", "wrong constructor arity", "supply each constructor argument")
+                }
+                push(k, "choice-build", 0, [args.len()], member, cbase)
+                for index := args.len() - 1; index >= 0; index = index - 1 {
+                    expr(k, args[index.clone()].clone(), env.clone(), facts.clone(), fields[index.clone()].clone(), depth.clone())
+                }
+                return noerr
+            }
+        }
+        if member == "filter" && args.len() == 1 {
+            hoisted11 := stripped(k, args[0].clone())
+            predicate := node_of(k, hoisted11)
+            if predicate.0 == "name" && !env_has(k, env.clone(), predicate.1.clone()) {
+                push(k, "filter-mid", depth.clone(), [facts.clone()], predicate.1, "")
+                expr(k, base_id, env, facts, hint, depth)
+                return noerr
+            }
+        }
+        if member == "sorted_ints" && args.len() == 0 {
+            push(k, "sort-go", depth.clone(), [], "", "")
+            expr(k, base_id, env, facts, "list<int>", depth)
+            return noerr
+        }
+        if args.len() == 0 && (member == "sum" || member == "len" || member == "clone") {
+            contextual := if member == "sum" { "list<int>" } else { "" }
+            push(k, "fold-go", depth.clone(), [facts.clone()], member, "")
+            expr(k, base_id, env, facts, contextual, depth)
+            return noerr
+        }
+    }
+    if callee.0 != "name" {
+        return fail(k, "E202", "the called function has no reducible definition",
+                "call a named, loop-free function or the list primitive directly")
+    }
+    name := callee.1.clone()
+    if env_has(k, env.clone(), name.clone()) {
+        return fail(k, "E202", "cannot reduce indirect call to " + name, "call the concrete function by its name")
+    }
+    index := function_index(k, name.clone())
+    if name == "sum" && args.len() == 1 && index < 0 {
+        push(k, "fold-go", depth.clone(), [facts.clone()], "sum", "")
+        expr(k, args[0].clone(), env, facts, "list<int>", depth)
+        return noerr
+    }
+    if index < 0 {
+        return fail(k, "E202", name + " is undefined in the proof fragment", "define the function in the same module")
+    }
+    function := function_at(k, index.clone())
+    params := function_params(function.2.clone())
+    result := function_result(function.2.clone())
+    if result == "" {
+        return fail(k, "E208", name + " has no value to reduce", "use a pure total function that returns a value")
+    }
+    sort_problem := require_sort(k, result.clone())
+    if sort_problem != noerr { return sort_problem }
+    if args.len() != params.len() {
+        return fail(k, "E206", name + " expects " + params.len().to_str() + " arguments",
+                "supply arguments of the declared types")
+    }
+    push(k, "call-body", depth.clone(), [index, facts.clone(), args.len()], "", hint)
+    for position := args.len() - 1; position >= 0; position = position - 1 {
+        expr(k, args[position.clone()].clone(), env.clone(), facts.clone(), params[position.clone()].clone(), depth.clone())
+    }
+    return noerr
+}
+
+func call_body(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    slots := task.2.clone()
+    index := slot(&slots, 0)
+    facts := slot(&slots, 1)
+    arguments := take_many(k, slot(&slots, 2))
+    function := function_at(k, index)
+    result := function_result(function.2.clone())
+    if task.4 != "" && task.4 != result {
+        return fail(k, "E206", function.0 + " returns " + result, "use a result of the expected type")
+    }
+    local := 0
+    for name, position in function.1 {
+        found := arguments.get(position)
+        if found.is_some { local = env_insert(k, local, name, found.value) }
+    }
+    flow_start(k, function.3, 2, local, facts, result, depth)
+    return noerr
+}
+
+# ---------------------------------------------------------------------------
+# Definitions
+
+func flow_start(k: &mut Kernel, node: int, first: int, scope: int, facts: int, result: str, depth: int) {
+    id := k.flows.len()
+    k.flows.push(([(node, first)], [scope]))
+    push(k, "flow", depth, [id, facts], "", result)
+}
+
+func flow_of(k: &mut Kernel, id: int) Flow {
+    found := k.flows.get(id)
+    if found.is_some { return found.value }
+    blocks: list<(int, int)>
+    scopes: list<int>
+    return (blocks, scopes)
+}
+
+# The bindings visible in a flow: every scope, inner bindings winning.
+func merged(k: &mut Kernel, scopes: list<int>) int {
+    env := 0
+    for scope in scopes {
+        for entry in env_entries(k, scope) { env = env_insert(k, env, entry.0, entry.1) }
+    }
+    return env
+}
+
+func binding_parts(k: &mut Kernel, id: int) (list<str>, int) {
+    row := node_of(k, id)
+    names: list<str>
+    if row.0 == "bind" {
+        names.push(row.1.clone())
+        return names, row.4[0].clone()
+    }
+    if row.0 == "typed-binding" {
+        names.push(row.1.clone())
+        value := if row.4.len() > 1 { row.4[1].clone() } else { -1 }
+        return names, value
+    }
+    last := row.4.len() - 1
+    for index := 0; index < last; index = index + 1 { names.push(node_of(k, row.4[index].clone()).1) }
+    values_id := row.4[last].clone()
+    values := node_of(k, values_id.clone()).4
+    value := if values.len() == 1 { values[0].clone() } else { values_id }
+    return names, value
+}
+
+# Run a definition's statements until one needs a reduction.
+func flow_loop(k: &mut Kernel, id: int, facts: int, result: str, depth: int) err {
+    for step := 0; step < 10000000; step = step + 1 {
+        problem := tick(k, depth.clone())
+        if problem != noerr { return problem }
+        state := flow_of(k, id.clone())
+        blocks := state.0
+        scopes := state.1
+        if blocks.len() == 0 {
+            return fail(k, "E208", "definition has no reducible return", "return a value on every branch")
+        }
+        last := blocks[blocks.len() - 1].clone()
+        statements := children(k, last.0.clone())
+        if last.1 >= statements.len() {
+            blocks.pop()
+            scopes.pop()
+            k.flows[id.clone()] = (blocks, scopes)
+            continue
+        }
+        statement := statements[last.1.clone()].clone()
+        blocks[blocks.len() - 1] = (last.0, last.1 + 1)
+        k.flows[id.clone()] = (blocks, scopes.clone())
+        env := merged(k, scopes)
+        row := node_of(k, statement.clone())
+        kind := row.0.clone()
+        if kind == "return" {
+            if row.4.len() == 1 {
+                expr(k, row.4[0].clone(), env, facts, result, depth + 1)
+                return noerr
+            }
+            types := tuple_items(result.clone())
+            if is_tuple(result.clone()) && types.len() == row.4.len() {
+                push(k, "tuple-typed", 0, [row.4.len()], "", result)
+                for index := row.4.len() - 1; index >= 0; index = index - 1 {
+                    expr(k, row.4[index.clone()].clone(), env.clone(), facts.clone(), types[index.clone()].clone(), depth + 1)
+                }
+                return noerr
+            }
+            return fail(k, "E208", "definition has an unsupported return", "return a total value of the declared type")
+        }
+        if kind == "bind" || kind == "typed-binding" || kind == "binding-group" {
+            names, bound := binding_parts(k, statement.clone())
+            if bound >= 0 {
+                annotation := ""
+                if kind == "typed-binding" {
+                    recorded := k.bindings.get(statement)
+                    if recorded.is_some { annotation = recorded.value.split("|")[0].clone() }
+                }
+                joined := ""
+                for name, position in names {
+                    if position > 0 { joined = joined + "|" }
+                    joined = joined + name
+                }
+                push(k, "flow-bind", depth.clone(), [id, facts.clone()], joined, result)
+                expr(k, bound, env, facts, annotation, depth + 1)
+                return noerr
+            }
+        }
+        if kind == "assign" {
+            hoisted12 := stripped(k, row.4[0].clone())
+            target := node_of(k, hoisted12)
+            if target.0 != "name" {
+                return fail(k, "E208", "mutation of a projection is outside the proof fragment",
+                        "use a total expression to build the result")
+            }
+            current, found := env_get(k, env.clone(), target.1.clone())
+            hint := if found { term_type(k, current) } else { "" }
+            push(k, "flow-assign", depth.clone(), [id, facts.clone()], target.1, result)
+            expr(k, row.4[1].clone(), env, facts, hint, depth + 1)
+            return noerr
+        }
+        if kind == "if" {
+            push(k, "flow-if", depth.clone(), [id, facts.clone(), statement], "", result)
+            expr(k, row.4[0].clone(), env, facts, "bool", depth + 1)
+            return noerr
+        }
+        if kind == "for" { return loop_error(k) }
+        return fail(k, "E208", "definition contains an operation outside the proof fragment",
+                "use an expression or total local bindings in the lawed definition")
+    }
+    return noerr
+}
+
+func loop_error(k: &mut Kernel) err {
+    return fail(k, "E209", "law depends on a function containing for",
+            "use a loop-free definition in the law or test the looped function at runtime")
+}
+
+func flow_bind(k: &mut Kernel, task: Task) err {
+    slots := task.2.clone()
+    id := slot(&slots, 0)
+    facts := slot(&slots, 1)
+    bound := take(k)
+    names := task.3.split("|")
+    items: list<int>
+    if names.len() == 1 {
+        items.push(bound)
+    } else {
+        row := term(k, bound)
+        if row.1 != "tuple" {
+            return fail(k, "E208", "cannot destructure this value symbolically", "bind each component explicitly")
+        }
+        items = row.3
+    }
+    state := flow_of(k, id.clone())
+    scopes := state.1
+    last := scopes.len() - 1
+    scope := scopes[last.clone()].clone()
+    for name, position in names {
+        found := items.get(position)
+        if found.is_some { scope = env_insert(k, scope, name, found.value) }
+    }
+    scopes[last] = scope
+    k.flows[id.clone()] = (state.0, scopes)
+    return flow_loop(k, id, facts, task.4.clone(), task.1.clone())
+}
+
+func flow_assign(k: &mut Kernel, task: Task) err {
+    slots := task.2.clone()
+    id := slot(&slots, 0)
+    facts := slot(&slots, 1)
+    assigned := take(k)
+    name := task.3.clone()
+    state := flow_of(k, id.clone())
+    scopes := state.1
+    for index := scopes.len() - 1; index >= 0; index = index - 1 {
+        scope := scopes[index.clone()].clone()
+        if env_has(k, scope.clone(), name.clone()) {
+            scopes[index] = env_insert(k, scope, name, assigned)
+            k.flows[id.clone()] = (state.0, scopes)
+            return flow_loop(k, id, facts, task.4.clone(), task.1.clone())
+        }
+    }
+    return fail(k, "E202", name + " is undefined", "introduce a local binding")
+}
+
+func flow_if(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    slots := task.2.clone()
+    id := slot(&slots, 0)
+    facts := slot(&slots, 1)
+    statement := slot(&slots, 2)
+    result := task.4.clone()
+    condition := take(k)
+    yes := child(k, statement.clone(), 1)
+    no := child(k, statement, 2)
+    state := flow_of(k, id.clone())
+    known, holds := truth(k, condition.clone(), facts.clone())
+    if known {
+        blocks := state.0
+        scopes := state.1
+        blocks.push((if holds { yes } else { no }, 0))
+        scopes.push(0)
+        k.flows[id.clone()] = (blocks, scopes)
+        return flow_loop(k, id, facts, result, depth)
+    }
+    yes_blocks := state.0.clone()
+    yes_blocks.push((yes, 0))
+    yes_scopes := state.1.clone()
+    yes_scopes.push(0)
+    yes_flow := k.flows.len()
+    k.flows.push((yes_blocks, yes_scopes))
+    no_blocks := state.0
+    no_blocks.push((no, 0))
+    no_scopes := state.1
+    no_scopes.push(0)
+    k.flows[id.clone()] = (no_blocks, no_scopes)
+    yes_facts := with_fact(k, facts.clone(), condition.clone(), true)
+    no_facts := with_fact(k, facts, condition.clone(), false)
+    push(k, "flow-if-no", depth.clone(), [id, no_facts, condition], "", result.clone())
+    push(k, "flow", depth + 1, [yes_flow, yes_facts], "", result)
+    return noerr
+}
+
+# ---------------------------------------------------------------------------
+# Operators
+
+func partial_operator(k: &mut Kernel, op: str) err {
+    return fail(k, "E208", "operator " + op + " may divide by zero", "prove the divisor is nonzero in this case")
+}
+
+func apply_operator(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    slots := task.2.clone()
+    left := slot(&slots, 0)
+    right := slot(&slots, 1)
+    facts := slot(&slots, 2)
+    op := task.3.clone()
+    problem := tick(k, depth.clone())
+    if problem != noerr { return problem }
+    a := term(k, left.clone())
+    b := term(k, right.clone())
+    if a.0 != b.0 {
+        return fail(k, "E206", "operator " + op + " compares " + a.0 + " with " + b.0, "use operands of the same type")
+    }
+    if op == "==" || op == "!=" {
+        equal := -1
+        if left == right {
+            equal = bool_term(k, true)
+        } else if (a.1 == "int" && b.1 == "int") || (a.1 == "bool" && b.1 == "bool") || (a.1 == "str" && b.1 == "str") {
+            equal = bool_term(k, a.2 == b.2)
+        } else if (a.1 == "nil" && b.1 == "cons") || (a.1 == "cons" && b.1 == "nil") {
+            equal = bool_term(k, false)
+        } else if a.1 == "choice" && b.1 == "choice" && a.2 != b.2 {
+            equal = bool_term(k, false)
+        } else {
+            equal = op_term(k, "bool", "==", [left, right])
+        }
+        if op == "!=" {
+            hoisted13 := negation(k, equal, facts)
+            value(k, hoisted13)
+            return noerr
+        }
+        known, holds := truth(k, equal.clone(), facts)
+        hoisted14 := bool_term(k, holds)
+        value(k, if known { hoisted14 } else { equal })
+        return noerr
+    }
+    if a.0 == "bool" && (op == "&&" || op == "||") {
+        left_known, left_holds := truth(k, left.clone(), facts.clone())
+        right_known, right_holds := truth(k, right.clone(), facts)
+        if op == "&&" && ((left_known && !left_holds) || (right_known && !right_holds)) {
+            hoisted15 := bool_term(k, false)
+            value(k, hoisted15)
+        } else if op == "||" && ((left_known && left_holds) || (right_known && right_holds)) {
+            hoisted16 := bool_term(k, true)
+            value(k, hoisted16)
+        } else if (op == "&&" && left_known && left_holds) || (op == "||" && left_known && !left_holds) {
+            value(k, right)
+        } else if (op == "&&" && right_known && right_holds) || (op == "||" && right_known && !right_holds) {
+            value(k, left)
+        } else {
+            hoisted17 := op_term(k, "bool", op, [left, right])
+            value(k, hoisted17)
+        }
+        return noerr
+    }
+    if a.0 == "int" && (op == "<" || op == ">" || op == ">=" || op == "<=") {
+        invert := op == ">=" || op == "<="
+        swap := op == ">" || op == "<="
+        first := if swap.clone() { right.clone() } else { left.clone() }
+        second := if swap { left } else { right }
+        x := term(k, first.clone())
+        y := term(k, second.clone())
+        compared := -1
+        if x.1 == "int" && y.1 == "int" {
+            compared = bool_term(k, big_cmp(x.2, y.2) < 0)
+        } else if first == second {
+            compared = bool_term(k, false)
+        } else {
+            compared = op_term(k, "bool", "<", [first, second])
+        }
+        if invert {
+            hoisted18 := negation(k, compared, facts)
+            value(k, hoisted18)
+            return noerr
+        }
+        known, holds := truth(k, compared.clone(), facts)
+        hoisted19 := bool_term(k, holds)
+        value(k, if known { hoisted19 } else { compared })
+        return noerr
+    }
+    if a.0 == "int" && (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") {
+        return arithmetic(k, op, left, right, facts, depth)
+    }
+    if op == "+" && container(a.0.clone()) == "list" {
+        push(k, "append", depth + 1, [left, right], "", "")
+        return noerr
+    }
+    return fail(k, "E208", "operator " + op + " is outside this proof fragment", "use a total arithmetic or list operation")
+}
+
+func arithmetic(k: &mut Kernel, op: str, left: int, right: int, facts: int, depth: int) err {
+    zero := int_term(k, "0")
+    one := int_term(k, "1")
+    division := op == "/" || op == "%"
+    if division && right == zero { return partial_operator(k, op) }
+    a := term(k, left.clone())
+    b := term(k, right.clone())
+    if (a.1 == "int" && too_wide(a.2.clone())) || (b.1 == "int" && too_wide(b.2.clone())) {
+        return fail(k, "E203", "integer exceeds the proof arithmetic budget", "factor the law into smaller arithmetic steps")
+    }
+    if op == "+" && a.1 == "op" && a.2 == "+" {
+        push(k, "op-assoc", depth.clone(), [a.3[0].clone(), facts.clone()], "", "")
+        operator(k, "+", a.3[1].clone(), right, facts, depth + 1)
+        return noerr
+    }
+    if a.1 == "int" && b.1 == "int" {
+        number := ""
+        if op == "+" { number = big_add(a.2.clone(), b.2.clone()) }
+        if op == "-" { number = big_add(a.2.clone(), big_neg(b.2.clone())) }
+        if op == "*" { number = big_mul(a.2.clone(), b.2.clone()) }
+        if division {
+            quotient, remainder := big_divrem(a.2.clone(), b.2.clone())
+            number = if op == "/" { quotient } else { remainder }
+        }
+        result := int_term(k, number)
+        value(k, result)
+        return noerr
+    }
+    if division && b.1 != "int" {
+        relation := op_term(k, "bool", "==", [right.clone(), zero.clone()])
+        known, holds := truth(k, relation, facts)
+        if !(known && !holds) { return partial_operator(k, op) }
+    }
+    if (op == "+" || op == "-") && right == zero {
+        value(k, left)
+    } else if op == "+" && left == zero {
+        value(k, right)
+    } else if op == "-" && left == right {
+        value(k, zero)
+    } else if op == "*" && (left == zero || right == zero) {
+        value(k, zero)
+    } else if op == "*" && right == one {
+        value(k, left)
+    } else if op == "*" && left == one {
+        value(k, right)
+    } else {
+        hoisted24 := op_term(k, "int", op, [left, right])
+        value(k, hoisted24)
+    }
+    return noerr
+}
+
+func append_terms(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    slots := task.2.clone()
+    left := slot(&slots, 0)
+    right := slot(&slots, 1)
+    problem := tick(k, depth.clone())
+    if problem != noerr { return problem }
+    a := term(k, left.clone())
+    if a.1 == "if" {
+        push(k, "append-if-no", depth.clone(), [a.3[0].clone(), a.3[2].clone(), right.clone()], "", "")
+        push(k, "append", depth + 1, [a.3[1].clone(), right], "", "")
+        return noerr
+    }
+    if a.1 == "nil" {
+        value(k, right)
+        return noerr
+    }
+    if a.1 == "cons" {
+        push(k, "append-cons", 0, [a.3[0].clone()], a.0.clone(), "")
+        push(k, "append", depth + 1, [a.3[1].clone(), right], "", "")
+        return noerr
+    }
+    if term(k, right.clone()).1 == "nil" {
+        value(k, left)
+        return noerr
+    }
+    hoisted25 := op_term(k, a.0, "append", [left, right])
+    value(k, hoisted25)
+    return noerr
+}
+
+# ---------------------------------------------------------------------------
+# List primitives
+
+func filter_predicate(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    slots := task.2.clone()
+    input := slot(&slots, 0)
+    facts := slot(&slots, 1)
+    name := task.3.clone()
+    index := function_index(k, name)
+    if index < 0 {
+        return fail(k, "E202", "filter predicate has no loop-free definition",
+                "use a named predicate defined in the same module")
+    }
+    function := function_at(k, index)
+    params := function_params(function.2.clone())
+    result := function_result(function.2.clone())
+    input_type := term_type(k, input.clone())
+    if params.len() != 1 || params[0] != input_type || result != "bool" {
+        return fail(k, "E206", "invalid filter predicate", "supply a function that takes the element type and returns bool")
+    }
+    local := 0
+    found := function.1.get(0)
+    if found.is_some { local = env_insert(k, 0, found.value, input) }
+    flow_start(k, function.3, 2, local, facts, "bool", depth + 1)
+    return noerr
+}
+
+func filter_terms(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    slots := task.2.clone()
+    values := slot(&slots, 0)
+    facts := slot(&slots, 1)
+    name := task.3.clone()
+    problem := tick(k, depth.clone())
+    if problem != noerr { return problem }
+    row := term(k, values.clone())
+    if row.1 == "nil" {
+        value(k, values)
+        return noerr
+    }
+    if row.1 == "cons" {
+        head := row.3[0].clone()
+        push(k, "filter-tail", depth.clone(), [head.clone(), row.3[1].clone(), facts.clone(), values], name.clone(), "")
+        push(k, "filter-pred", depth, [head, facts], name, "")
+        return noerr
+    }
+    hoisted26 := op_term(k, row.0, "filter:" + name, [values])
+    value(k, hoisted26)
+    return noerr
+}
+
+func sort_ints(k: &mut Kernel, list: int, depth: int) err {
+    integers: list<str>
+    remaining := list.clone()
+    for step := 0; step < 10000000; step = step + 1 {
+        problem := tick(k, depth.clone())
+        if problem != noerr { return problem }
+        row := term(k, remaining.clone())
+        if row.1 == "nil" {
+            for i := 1; i < integers.len(); i = i + 1 {
+                for j := i.clone(); j > 0; j = j - 1 {
+                    if big_cmp(integers[j - 1].clone(), integers[j.clone()].clone()) <= 0 { break }
+                    swap := integers[j - 1].clone()
+                    integers[j - 1] = integers[j.clone()].clone()
+                    integers[j.clone()] = swap
+                }
+            }
+            ty := term_type(k, list)
+            result := remaining
+            for index := integers.len() - 1; index >= 0; index = index - 1 {
+                head := int_term(k, integers[index.clone()].clone())
+                result = cons_term(k, ty.clone(), head, result)
+            }
+            value(k, result)
+            return noerr
+        }
+        if row.1 != "cons" { break }
+        head := term(k, row.3[0].clone())
+        if head.1 != "int" { break }
+        integers.push(head.2)
+        remaining = row.3[1].clone()
+    }
+    row := term(k, list.clone())
+    if row.1 == "op" && row.2 == sort_name {
+        value(k, list)
+        return noerr
+    }
+    hoisted27 := op_term(k, row.0, sort_name, [list])
+    value(k, hoisted27)
+    return noerr
+}
+
+func list_fold(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    slots := task.2.clone()
+    values := slot(&slots, 0)
+    facts := slot(&slots, 1)
+    fold := task.3.clone()
+    problem := tick(k, depth.clone())
+    if problem != noerr { return problem }
+    row := term(k, values.clone())
+    if container(row.0.clone()) != "list" || (fold != "len" && container_args(row.0.clone()) != ["int"]) {
+        return fail(k, "E206", fold + " expects a supported list type",
+                "call the list primitive on an appropriately typed list")
+    }
+    if row.1 == "nil" {
+        hoisted28 := int_term(k, "0")
+        value(k, hoisted28)
+        return noerr
+    }
+    if row.1 == "cons" {
+        item := if fold == "len" { int_term(k, "1") } else { row.3[0].clone() }
+        push(k, "fold-add", depth.clone(), [item, facts.clone()], "", "")
+        push(k, "fold", depth + 1, [row.3[1].clone(), facts], fold, "")
+        return noerr
+    }
+    hoisted29 := op_term(k, "int", fold, [values])
+    value(k, hoisted29)
+    return noerr
+}
+
+# ---------------------------------------------------------------------------
+# Proofs
+
+func prove(k: &mut Kernel, node: int, first: int, context: int, depth: int) {
+    push(k, "prove", depth, [node, first, context], "", "")
+}
+
+# Run a proof block's steps from cursor.
+func prove_loop(k: &mut Kernel, node: int, first: int, cursor: int, context: int, depth: int) err {
+    steps := children(k, node.clone())
+    for position := cursor; position < steps.len(); position = position + 1 {
+        current := steps[position.clone()].clone()
+        kind := node_of(k, current.clone()).0
+        if kind == "done" {
+            if position + 1 != steps.len() {
+                return fail(k, "E204", "steps follow a closed goal", "remove steps after done")
+            }
+            push(k, "close", depth + 1, [context], "", "")
+            return noerr
+        }
+        if kind == "case" {
+            for later := position.clone(); later < steps.len(); later = later + 1 {
+                if node_of(k, steps[later.clone()].clone()).0 != "case" {
+                    return fail(k, "E204", "case split has steps outside its branches", "put remaining steps inside a branch")
+                }
+            }
+            push(k, "bool-cases", depth + 1, [node, position, context], "", "")
+            return noerr
+        }
+        if kind == "cases" || kind == "induct" {
+            if position + 1 != steps.len() {
+                return fail(k, "E204", "steps follow a case split", "put remaining steps inside a branch")
+            }
+            push(k, "data-cases", depth + 1, [current, context], "", "")
+            return noerr
+        }
+        push(k, "prove-resume", depth.clone(), [node, first, position + 1], "", "")
+        hoisted30 := child(k, current, 0)
+        push(k, "step", depth + 1, [hoisted30, context], "", "")
+        return noerr
+    }
+    if steps.len() == first {
+        return fail(k, "E204", "proof branch has no closing step", "add done or a proof of the goal")
+    }
+    push(k, "close", depth + 1, [context], "", "")
+    return noerr
+}
+
+func close_goal(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    context := slot(&task.2, 0)
+    ctx := context_of(k, context.clone())
+    hoisted31 := k.current.clone()
+    goal := law_at(k, hoisted31).3
+    push(k, "close-proves", depth.clone(), [context], "", "")
+    expr(k, goal, ctx.0, ctx.1, "bool", depth)
+    return noerr
+}
+
+func proves(k: &mut Kernel, goal: int, facts: int, equations: int, depth: int) {
+    push(k, "proves", depth, [goal, facts, equations], "", "")
+}
+
+func equal(k: &mut Kernel, a: int, b: int, facts: int, equations: int, depth: int) {
+    push(k, "equal", depth, [a, b, facts, equations], "", "")
+}
+
+func proves_term(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    slots := task.2.clone()
+    goal := slot(&slots, 0)
+    facts := slot(&slots, 1)
+    equations := slot(&slots, 2)
+    problem := tick(k, depth.clone())
+    if problem != noerr { return problem }
+    known, holds := truth(k, goal.clone(), facts.clone())
+    if known {
+        value(k, if holds { 1 } else { 0 })
+        return noerr
+    }
+    row := term(k, goal)
+    if row.1 == "op" && row.2 == "==" {
+        equal(k, row.3[0].clone(), row.3[1].clone(), facts, equations, depth + 1)
+        return noerr
+    }
+    if row.1 == "op" && row.2 == "&&" {
+        push(k, "proves-and", depth.clone(), [row.3[1].clone(), facts.clone(), equations.clone()], "", "")
+        proves(k, row.3[0].clone(), facts, equations, depth + 1)
+        return noerr
+    }
+    if row.1 == "if" {
+        return branch_split(k, "proves", row.3[0].clone(), row.3[1].clone(), row.3[2].clone(), -1, facts, equations, depth)
+    }
+    value(k, 0)
+    return noerr
+}
+
+# Both branches of a conditional term must prove (or equal b): the first
+# under its condition, unless the condition is known false.
+func branch_split(k: &mut Kernel, mode: str, condition: int, yes: int, no: int, other: int, facts: int,
+        equations: int, depth: int) err {
+    push(k, "branch-second", depth.clone(), [condition.clone(), no, facts.clone(), equations.clone(), other.clone()], mode.clone(), "")
+    known, holds := truth(k, condition.clone(), facts.clone())
+    if known && !holds {
+        value(k, 1)
+        return noerr
+    }
+    yes_facts := with_fact(k, facts, condition, true)
+    if mode == "proves" {
+        proves(k, yes, yes_facts, equations, depth + 1)
+    } else {
+        equal(k, yes, other, yes_facts, equations, depth + 1)
+    }
+    return noerr
+}
+
+func branch_second(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    slots := task.2.clone()
+    condition := slot(&slots, 0)
+    no := slot(&slots, 1)
+    facts := slot(&slots, 2)
+    equations := slot(&slots, 3)
+    other := slot(&slots, 4)
+    first := take(k)
+    if first == 0 {
+        value(k, 0)
+        return noerr
+    }
+    known, holds := truth(k, condition.clone(), facts.clone())
+    if known && holds {
+        value(k, 1)
+        return noerr
+    }
+    no_facts := with_fact(k, facts, condition, false)
+    if task.3 == "proves" {
+        proves(k, no, no_facts, equations, depth + 1)
+    } else {
+        equal(k, no, other, no_facts, equations, depth + 1)
+    }
+    return noerr
+}
+
+func equal_terms(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    slots := task.2.clone()
+    a := slot(&slots, 0)
+    b := slot(&slots, 1)
+    facts := slot(&slots, 2)
+    equations := slot(&slots, 3)
+    problem := tick(k, depth.clone())
+    if problem != noerr { return problem }
+    left := term(k, a.clone())
+    right := term(k, b.clone())
+    if left.0 != right.0 {
+        value(k, 0)
+        return noerr
+    }
+    if a == b {
+        value(k, 1)
+        return noerr
+    }
+    relation := op_term(k, "bool", "==", [a.clone(), b.clone()])
+    known, holds := truth(k, relation, facts.clone())
+    if known {
+        value(k, if holds { 1 } else { 0 })
+        return noerr
+    }
+    reversed := op_term(k, "bool", "==", [b.clone(), a.clone()])
+    for fact in facts_of(k, facts.clone()) {
+        if fact.1 && fact.0 == reversed {
+            value(k, 1)
+            return noerr
+        }
+    }
+    pairs := equations_of(k, equations.clone())
+    seen: list<int>
+    search: list<int> = [a.clone()]
+    for step := 0; step < 10000000; step = step + 1 {
+        popped := search.pop()
+        if !popped.is_some { break }
+        current := if popped.is_some { popped.value } else { 0 }
+        search_problem := tick(k, depth.clone())
+        if search_problem != noerr { return search_problem }
+        if current == b {
+            value(k, 1)
+            return noerr
+        }
+        if seen.contains(current.clone()) { continue }
+        seen.push(current.clone())
+        for pair in pairs.clone() {
+            if current == pair.0 { search.push(pair.1.clone()) }
+            if current == pair.1 { search.push(pair.0.clone()) }
+        }
+    }
+    if left.1 == "if" {
+        return branch_split(k, "equal", left.3[0].clone(), left.3[1].clone(), left.3[2].clone(), b, facts, equations, depth)
+    }
+    if right.1 == "if" {
+        equal(k, b, a, facts, equations, depth + 1)
+        return noerr
+    }
+    left_known, left_holds := truth(k, a.clone(), facts.clone())
+    right_known, right_holds := truth(k, b.clone(), facts.clone())
+    if left_known && right_known {
+        value(k, if left_holds == right_holds { 1 } else { 0 })
+        return noerr
+    }
+    same := (left.1 == "tuple" && right.1 == "tuple") || (left.1 == "cons" && right.1 == "cons") ||
+            (left.1 == "choice" && right.1 == "choice" && left.2 == right.2) ||
+            (left.1 == "op" && right.1 == "op" && left.2 == right.2)
+    if !same {
+        value(k, 0)
+        return noerr
+    }
+    commutative := left.1 == "op" && left.0 == "int" && (left.2 == "+" || left.2 == "*")
+    if left.3.len() != right.3.len() {
+        if commutative {
+            push(k, "equal-seq", depth, [facts, equations, 0, 0, slot(&left.3, 0), slot(&right.3, 1),
+                    slot(&left.3, 1), slot(&right.3, 0)], "", "")
+        } else {
+            value(k, 0)
+        }
+        return noerr
+    }
+    seq: list<int> = [facts, equations, if commutative { 1 } else { 0 }, 0]
+    for kid, index in left.3 {
+        seq.push(kid)
+        seq.push(right.3[index].clone())
+    }
+    push(k, "equal-seq", depth, seq, "", "")
+    return noerr
+}
+
+# Compare pairs in order; slots are facts, equations, a commutative
+# fallback flag, the next pair and the pairs.
+func equal_seq(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    slots := task.2.clone()
+    facts := slot(&slots, 0)
+    equations := slot(&slots, 1)
+    fallback := slot(&slots, 2)
+    index := slot(&slots, 3)
+    if index > 0 {
+        result := take(k)
+        if result == 0 {
+            if fallback == 1 {
+                push(k, "equal-seq", depth, [facts, equations, 0, 0, slot(&slots, 4), slot(&slots, 7),
+                        slot(&slots, 6), slot(&slots, 5)], "", "")
+            } else {
+                value(k, 0)
+            }
+            return noerr
+        }
+    }
+    count := (slots.len() - 4) / 2
+    if index >= count {
+        value(k, 1)
+        return noerr
+    }
+    next := slots.clone()
+    next[3] = index + 1
+    first := slot(&slots, 4 + index * 2)
+    second := slot(&slots, 5 + index * 2)
+    push(k, "equal-seq", depth.clone(), next, "", "")
+    equal(k, first, second, facts, equations, depth + 1)
+    return noerr
+}
+
+func induction_error(k: &mut Kernel) err {
+    return fail(k, "E201", "induction hypothesis is not structurally smaller",
+            "use the immediate integer predecessor toward zero, the list tail, or a recursive choice field")
+}
+
+func proof_step(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    goal := slot(&task.2, 0)
+    context := slot(&task.2, 1)
+    ctx := context_of(k, context.clone())
+    hoisted32 := stripped(k, goal.clone())
+    row := node_of(k, hoisted32)
+    if row.0 == "call" {
+        hoisted33 := stripped(k, row.4[0].clone())
+        callee := node_of(k, hoisted33)
+        args := row.4.slice(1, row.4.len())
+        if callee.0 == "name" {
+            name := callee.1.clone()
+            if name == "ih" || name == "IH" {
+                if ctx.3 < 0 || args.len() != 1 { return induction_error(k) }
+                found := k.hypotheses.get(ctx.3.clone())
+                hypothesis := if found.is_some { found.value } else { ("", [], 0) }
+                original, present := env_get(k, hypothesis.2.clone(), hypothesis.0.clone())
+                push(k, "ih-check", depth.clone(), [context], "", "")
+                hoisted34 := term_type(k, original)
+                expr(k, args[0].clone(), ctx.0, ctx.1, hoisted34, depth)
+                return noerr
+            }
+            index := law_index(k, name.clone())
+            if index >= 0 {
+                lemma := law_at(k, index.clone())
+                if !k.proved.contains(name.clone()) {
+                    return fail(k, "E207", "law " + name + " has no established proof yet",
+                            "move its proof earlier or remove the circular dependency")
+                }
+                if args.len() != lemma.1.len() {
+                    return fail(k, "E206", name + " takes " + lemma.1.len().to_str() + " arguments",
+                            "instantiate each binder with a value of the declared type")
+                }
+                push(k, "lemma-env", depth.clone(), [context, index, args.len()], "", "")
+                for position := args.len() - 1; position >= 0; position = position - 1 {
+                    expr(k, args[position.clone()].clone(), ctx.0.clone(), ctx.1.clone(), lemma.2[position.clone()].clone(), depth.clone())
+                }
+                return noerr
+            }
+        }
+    }
+    problem := preflight(k, goal.clone())
+    if problem != noerr { return problem }
+    if row.0 != "binary" || row.1 != "==" {
+        return fail(k, "E206", "expected an equality or lemma application",
+                "write an equality or call an earlier established law")
+    }
+    push(k, "step-proves", depth.clone(), [context], "", "")
+    expr(k, goal, ctx.0, ctx.1, "bool", depth)
+    return noerr
+}
+
+func add_equation(k: &mut Kernel, equation: int, context: int, depth: int) err {
+    problem := tick(k, depth)
+    if problem != noerr { return problem }
+    row := term(k, equation)
+    if row.1 == "bool" && row.2 == "true" {
+        value(k, context)
+        return noerr
+    }
+    if row.1 == "op" && row.2 == "==" {
+        ctx := context_of(k, context)
+        pairs := equations_of(k, ctx.2.clone())
+        pairs.push((row.3[0].clone(), row.3[1].clone()))
+        id := k.equations.len()
+        k.equations.push(pairs)
+        hoisted35 := new_context(k, (ctx.0, ctx.1, id, ctx.3))
+        value(k, hoisted35)
+        return noerr
+    }
+    return fail(k, "E206", "the instantiated lemma does not produce an equality",
+            "apply a law stating an equality between total terms")
+}
+
+func bool_cases(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    slots := task.2.clone()
+    node := slot(&slots, 0)
+    index := slot(&slots, 1)
+    context := slot(&slots, 2)
+    ctx := context_of(k, context.clone())
+    steps := children(k, node.clone())
+    if index < steps.len() {
+        condition := child(k, steps[index.clone()].clone(), 0)
+        problem := preflight(k, condition.clone())
+        if problem != noerr { return problem }
+        push(k, "bool-case-mid", depth.clone(), slots, "", "")
+        expr(k, condition, ctx.0, ctx.1, "bool", depth)
+        return noerr
+    }
+    conditions := slots.slice(3, slots.len())
+    for condition in conditions.clone() {
+        known, holds := truth(k, condition.clone(), ctx.1.clone())
+        if known && holds { return noerr }
+        if conditions.contains(negation(k, condition, ctx.1.clone())) { return noerr }
+    }
+    return fail(k, "E204", "case guards do not cover every value", "include the complementary boolean guard")
+}
+
+func bool_case_mid(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    slots := task.2.clone()
+    node := slot(&slots, 0)
+    index := slot(&slots, 1)
+    context := slot(&slots, 2)
+    condition := take(k)
+    ctx := context_of(k, context.clone())
+    next := slots.clone()
+    next[1] = index + 1
+    next.push(condition.clone())
+    push(k, "bool-cases", depth.clone(), next, "", "")
+    known, holds := truth(k, condition.clone(), ctx.1.clone())
+    if !(known && !holds) {
+        facts := with_fact(k, ctx.1.clone(), condition, true)
+        branch := new_context(k, (ctx.0, facts, ctx.2, ctx.3))
+        hoisted36 := child(k, node, index)
+        prove(k, hoisted36, 1, branch, depth + 1)
+    }
+    return noerr
+}
+
+func constructors(k: &mut Kernel, ty: str, induction: bool) (list<Variant>, err) {
+    rows: list<Variant>
+    none: list<str>
+    if ty == "int" {
+        rows.push(("zero", none.clone()))
+        rows.push(("positive", [ty.clone()]))
+        rows.push(("negative", [ty]))
+        return rows, noerr
+    }
+    if ty == "bool" && !induction {
+        rows.push(("true", none.clone()))
+        rows.push(("false", none))
+        return rows, noerr
+    }
+    variants, is_choice := choice_variants(k, ty.clone())
+    if is_choice { return variants, noerr }
+    name := container(ty.clone())
+    if name == "list" {
+        rows.push(("nil", none))
+        rows.push(("cons", [first_arg(ty.clone()), ty]))
+        return rows, noerr
+    }
+    if name == "opt" && !induction {
+        rows.push(("none", none))
+        rows.push(("some", container_args(ty)))
+        return rows, noerr
+    }
+    return rows, fail(k, "E206", ty + " has no supported case split", "split on bool, int, list, opt, or a declared choice")
+}
+
+func data_cases(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    node := slot(&task.2, 0)
+    context := slot(&task.2, 1)
+    ctx := context_of(k, context.clone())
+    split := node_of(k, node.clone())
+    hoisted37 := child(k, node.clone(), 0)
+    name := node_of(k, hoisted37).1
+    induction := split.0 == "induct"
+    variable, found := env_get(k, ctx.0.clone(), name.clone())
+    if !found {
+        return fail(k, "E202", name + " is not a proof binder", "split on a named law binder")
+    }
+    hoisted38 := k.current.clone()
+    binders := law_at(k, hoisted38).1
+    if term(k, variable.clone()).1 != "var" || (induction && (ctx.3 >= 0 || !binders.contains(name))) {
+        return induction_error(k)
+    }
+    hoisted39 := term_type(k, variable.clone())
+    rows, problem := constructors(k, hoisted39, induction)
+    if problem != noerr { return problem }
+    push(k, "data-case", depth, [node, 1, context, variable], "", "")
+    return noerr
+}
+
+func data_case(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    slots := task.2.clone()
+    node := slot(&slots, 0)
+    index := slot(&slots, 1)
+    context := slot(&slots, 2)
+    variable := slot(&slots, 3)
+    seen: list<str>
+    if task.3 != "" { seen = task.3.split("|") }
+    split := node_of(k, node.clone())
+    induction := split.0 == "induct"
+    ty := term_type(k, variable.clone())
+    rows, problem := constructors(k, ty.clone(), induction.clone())
+    if problem != noerr { return problem }
+    cases := split.4
+    if index >= cases.len() {
+        for row in rows {
+            if !seen.contains(row.0.clone()) {
+                return fail(k, "E204", "case split is missing " + row.0, "add a closing proof for every constructor")
+            }
+        }
+        return noerr
+    }
+    branch := cases[index.clone()].clone()
+    if node_of(k, branch.clone()).0 != "case" {
+        return fail(k, "E204", "expected constructor branch", "write case constructor(fields) followed by a proof block")
+    }
+    hoisted40 := child(k, branch, 0)
+    tag, names, valid := pattern_parts(k, hoisted40)
+    if !valid {
+        return fail(k, "E206", "invalid constructor pattern", "use constructor names with a binder for each field")
+    }
+    fields: list<str>
+    known := false
+    for row in rows {
+        if !known && row.0 == tag {
+            fields = row.1
+            known = true
+        }
+    }
+    if !known {
+        return fail(k, "E206", "unknown constructor " + tag + " for " + ty, "use a constructor of the matched type")
+    }
+    if seen.contains(tag.clone()) || fields.len() != names.len() {
+        return fail(k, "E206", "duplicate branch or misplaced fields for " + tag,
+                "write one branch per constructor with the declared number of fields")
+    }
+    ctx := context_of(k, context.clone())
+    env := ctx.0.clone()
+    parts: list<int>
+    for field_name, position in names {
+        if env_has(k, env.clone(), field_name.clone()) {
+            return fail(k, "E206", "case binder " + field_name + " shadows an existing variable",
+                    "use a fresh name for the constructor field")
+        }
+        # The goal is reduced in this environment, so a field named like a
+        # constant would replace the constant in the goal.
+        if constant_of(k, field_name.clone()) >= 0 {
+            return fail(k, "E206", "case binder " + field_name + " shadows a constant",
+                    "use a fresh name for the constructor field")
+        }
+        part := fresh(k, fields[position].clone())
+        parts.push(part.clone())
+        env = env_insert(k, env, field_name, part)
+    }
+    seen.push(tag.clone())
+    joined := ""
+    for item, position in seen {
+        if position > 0 { joined = joined + "|" }
+        joined = joined + item
+    }
+    continuation := [node, index, context, variable, env.clone()] + parts.clone()
+    if ty == "int" && (tag == "positive" || tag == "negative") {
+        predecessor := slot(&parts, 0)
+        zero := int_term(k, "0")
+        arguments := if tag == "positive" { [predecessor.clone(), zero.clone()] } else { [zero, predecessor.clone()] }
+        fact := op_term(k, "bool", "<", arguments)
+        facts := facts_of(k, ctx.1.clone())
+        facts.push((fact, false))
+        facts_id := k.facts.len()
+        k.facts.push(facts)
+        continuation.push(facts_id.clone())
+        push(k, "data-case-cont", depth.clone(), continuation, joined, "")
+        hoisted41 := int_term(k, "1")
+        operator(k, if tag == "positive" { "+" } else { "-" }, predecessor, hoisted41, facts_id, depth)
+        return noerr
+    }
+    replacement := -1
+    if ty == "int" && tag == "zero" {
+        replacement = int_term(k, "0")
+    } else if ty == "bool" && (tag == "true" || tag == "false") {
+        replacement = bool_term(k, tag == "true")
+    } else if container(ty.clone()) == "list" && tag == "nil" {
+        replacement = nil_term(k, ty.clone())
+    } else if container(ty.clone()) == "list" && tag == "cons" {
+        replacement = cons_term(k, ty.clone(), slot(&parts, 0), slot(&parts, 1))
+    } else {
+        replacement = intern(k, ty.clone(), "choice", tag, parts)
+    }
+    continuation.push(ctx.1)
+    value(k, replacement)
+    push(k, "data-case-cont", depth, continuation, joined, "")
+    return noerr
+}
+
+# Bind the split variable to its constructor and prove the branch. Slots are
+# the split, branch index, context, variable, branch environment, the field
+# variables and the branch facts.
+func data_case_cont(k: &mut Kernel, task: Task) err {
+    depth := task.1.clone()
+    slots := task.2.clone()
+    node := slot(&slots, 0)
+    index := slot(&slots, 1)
+    context := slot(&slots, 2)
+    variable := slot(&slots, 3)
+    env := slot(&slots, 4)
+    parts := slots.slice(5, slots.len() - 1)
+    facts := slot(&slots, slots.len() - 1)
+    replacement := take(k)
+    ctx := context_of(k, context.clone())
+    split := node_of(k, node.clone())
+    hoisted42 := child(k, node.clone(), 0)
+    name := node_of(k, hoisted42).1
+    env = env_insert(k, env, name.clone(), replacement)
+    hypothesis := ctx.3.clone()
+    if split.0 == "induct" {
+        ty := term_type(k, variable.clone())
+        smaller: list<int>
+        for part in parts {
+            if term_type(k, part.clone()) == ty { smaller.push(part) }
+        }
+        hypothesis = k.hypotheses.len()
+        k.hypotheses.push((name, smaller, ctx.0.clone()))
+    }
+    branch := new_context(k, (env, facts, ctx.2.clone(), hypothesis))
+    push(k, "data-case", depth.clone(), [node.clone(), index + 1, context, variable], task.3.clone(), "")
+    hoisted43 := child(k, node, index)
+    prove(k, hoisted43, 1, branch, depth + 1)
+    return noerr
+}
+
+# Reject a definition reachable from root that contains a loop.
+func preflight(k: &mut Kernel, root: int) err {
+    pending: list<(bool, int)> = [(false, root)]
+    seen: list<str>
+    for step := 0; step < 10000000; step = step + 1 {
+        popped := pending.pop()
+        if !popped.is_some { break }
+        item := if popped.is_some { popped.value } else { (false, -1) }
+        problem := tick(k, 0)
+        if problem != noerr { return problem }
+        row := node_of(k, item.1.clone())
+        kids := row.4.clone()
+        kind := row.0.clone()
+        if item.0 {
+            if kind == "for" { return loop_error(k) }
+            if kind == "if" {
+                no := child(k, item.1.clone(), 2)
+                yes := child(k, item.1.clone(), 1)
+                no_statements := children(k, no)
+                for index := no_statements.len() - 1; index >= 0; index = index - 1 {
+                    pending.push((true, no_statements[index.clone()].clone()))
+                }
+                yes_statements := children(k, yes)
+                for index := yes_statements.len() - 1; index >= 0; index = index - 1 {
+                    pending.push((true, yes_statements[index.clone()].clone()))
+                }
+                pending.push((false, slot(&kids, 0)))
+            } else if kind == "expression-statement" {
+                pending.push((false, slot(&kids, 0)))
+            } else if kind == "bind" || kind == "typed-binding" || kind == "binding-group" {
+                names, bound := binding_parts(k, item.1.clone())
+                if bound >= 0 { pending.push((false, bound)) }
+            } else if kind == "assign" {
+                pending.push((false, slot(&kids, 1)))
+                pending.push((false, slot(&kids, 0)))
+            } else if kind == "return" {
+                for index := kids.len() - 1; index >= 0; index = index - 1 { pending.push((false, kids[index.clone()].clone())) }
+            }
+            continue
+        }
+        if kind == "name" {
+            if !seen.contains(row.1.clone()) {
+                seen.push(row.1.clone())
+                index := function_index(k, row.1.clone())
+                if index >= 0 {
+                    hoisted44 := function_at(k, index)
+                    body := children(k, hoisted44.3)
+                    for position := body.len() - 1; position >= 2; position = position - 1 {
+                        pending.push((true, body[position.clone()].clone()))
+                    }
+                }
+                constant := constant_of(k, row.1)
+                if constant >= 0 { pending.push((false, constant)) }
+            }
+        } else if kind == "list" || kind == "tuple" || kind == "binding-values" {
+            for index := kids.len() - 1; index >= 0; index = index - 1 { pending.push((false, kids[index.clone()].clone())) }
+        } else if kind == "struct" || kind == "map" {
+            for index := kids.len() - 1; index >= 0; index = index - 1 {
+                entry := node_of(k, kids[index.clone()].clone())
+                if entry.0 == "record-entry" && entry.4.len() == 2 {
+                    pending.push((false, entry.4[1].clone()))
+                    if kind == "map" { pending.push((false, entry.4[0].clone())) }
+                }
+            }
+        } else if kind == "case" {
+            for index := kids.len() - 1; index >= 1; index = index - 1 {
+                arm := children(k, kids[index.clone()].clone())
+                if arm.len() == 2 {
+                    pending.push((false, arm[1].clone()))
+                    pending.push((false, arm[0].clone()))
+                }
+            }
+            pending.push((false, slot(&kids, 0)))
+        } else if kind == "unary" || kind == "projection" {
+            pending.push((false, slot(&kids, 0)))
+        } else if kind == "binary" || kind == "index" {
+            pending.push((false, slot(&kids, 1)))
+            pending.push((false, slot(&kids, 0)))
+        } else if kind == "call" {
+            for index := kids.len() - 1; index >= 1; index = index - 1 { pending.push((false, kids[index.clone()].clone())) }
+            pending.push((false, slot(&kids, 0)))
+        } else if kind == "if-expression" {
+            pending.push((false, slot(&kids, 2)))
+            pending.push((false, slot(&kids, 1)))
+            pending.push((false, slot(&kids, 0)))
+        } else if kind == "anonymous-function" {
+            for index := 2; index < kids.len(); index = index + 1 {
+                pending.push((true, kids[index.clone()].clone()))
+            }
+        }
+    }
+    return noerr
+}
+
+# ---------------------------------------------------------------------------
+# The task loop
+
+func step(k: &mut Kernel, task: Task) err {
+    action := task.0.clone()
+    depth := task.1.clone()
+    slots := task.2.clone()
+    if action == "expr" { return expr_start(k, task) }
+    if action == "expr-finish" {
+        finished := take(k)
+        return expr_finish(k, finished, task.4.clone())
+    }
+    if action == "list-item" { return list_item(k, task) }
+    if action == "tuple-build" || action == "tuple-typed" {
+        items := take_many(k, slot(&slots, 0))
+        types: list<str>
+        for item in items.clone() { types.push(term_type(k, item)) }
+        ty := if action == "tuple-typed" { task.4.clone() } else { tuple_text(types) }
+        hoisted45 := intern(k, ty, "tuple", "", items)
+        value(k, hoisted45)
+        return noerr
+    }
+    if action == "choice-build" {
+        items := take_many(k, slot(&slots, 0))
+        hoisted46 := intern(k, task.4.clone(), "choice", task.3.clone(), items)
+        value(k, hoisted46)
+        return noerr
+    }
+    if action == "unary-end" {
+        operand := take(k)
+        facts := slot(&slots, 0)
+        if task.3 == "!" {
+            hoisted47 := negation(k, operand, facts)
+            value(k, hoisted47)
+            return noerr
+        }
+        if task.3 == "-" {
+            hoisted48 := int_term(k, "0")
+            operator(k, "-", hoisted48, operand, facts, depth)
+            return noerr
+        }
+        return fail(k, "E208", "ownership operations are outside the proof fragment", "state the law over owned data")
+    }
+    if action == "logic-mid" {
+        left := take(k)
+        right_node := slot(&slots, 0)
+        env := slot(&slots, 1)
+        facts := slot(&slots, 2)
+        conjunction := task.3 == "&&"
+        known, holds := truth(k, left.clone(), facts.clone())
+        if known && holds != conjunction {
+            hoisted49 := bool_term(k, holds)
+            value(k, hoisted49)
+            return noerr
+        }
+        if known {
+            expr(k, right_node, env, facts, "bool", depth)
+            return noerr
+        }
+        right_facts := with_fact(k, facts.clone(), left.clone(), conjunction)
+        push(k, "binary-end", depth.clone(), [left, facts], task.3.clone(), "")
+        expr(k, right_node, env, right_facts, "bool", depth)
+        return noerr
+    }
+    if action == "binary-mid" {
+        left := take(k)
+        ty := term_type(k, left.clone())
+        push(k, "binary-end", depth.clone(), [left, slot(&slots, 2)], task.3.clone(), "")
+        expr(k, slot(&slots, 0), slot(&slots, 1), slot(&slots, 2), ty, depth)
+        return noerr
+    }
+    if action == "binary-end" {
+        right := take(k)
+        operator(k, task.3.clone(), slot(&slots, 0), right, slot(&slots, 1), depth)
+        return noerr
+    }
+    if action == "ifx-mid" {
+        condition := take(k)
+        node := slot(&slots, 0)
+        env := slot(&slots, 1)
+        facts := slot(&slots, 2)
+        known, holds := truth(k, condition.clone(), facts.clone())
+        if known {
+            hoisted50 := child(k, node, if holds { 1 } else { 2 })
+            expr(k, hoisted50, env, facts, task.4.clone(), depth)
+            return noerr
+        }
+        yes_facts := with_fact(k, facts.clone(), condition.clone(), true)
+        no_facts := with_fact(k, facts, condition.clone(), false)
+        hoisted51 := child(k, node.clone(), 2)
+        push(k, "ifx-no", depth.clone(), [condition, hoisted51, env.clone(), no_facts], "", "")
+        hoisted52 := child(k, node, 1)
+        expr(k, hoisted52, env, yes_facts, task.4.clone(), depth)
+        return noerr
+    }
+    if action == "ifx-no" {
+        yes := take(k)
+        ty := term_type(k, yes.clone())
+        push(k, "ifx-end", 0, [slot(&slots, 0), yes], "", "")
+        expr(k, slot(&slots, 1), slot(&slots, 2), slot(&slots, 3), ty, depth)
+        return noerr
+    }
+    if action == "ifx-end" || action == "append-if-end" || action == "flow-if-end" {
+        no := take(k)
+        hoisted53 := conditional(k, slot(&slots, 0), slot(&slots, 1), no)
+        value(k, hoisted53)
+        return noerr
+    }
+    if action == "field-end" {
+        base := take(k)
+        row := term(k, base)
+        text := if task.3.starts_with(".") { task.3.slice(1, task.3.len()) } else { "" }
+        index := text.to_int()
+        position := if index.is_some { index.value } else { -1 }
+        if row.1 == "tuple" && position >= 0 {
+            found := row.3.get(position)
+            if found.is_some {
+                value(k, found.value)
+                return noerr
+            }
+        }
+        return fail(k, "E208", "field is outside the proof fragment",
+                "match on the data constructor or bind a tuple component explicitly")
+    }
+    if action == "case-mid" {
+        subject := take(k)
+        node := slot(&slots, 0)
+        env := slot(&slots, 1)
+        facts := slot(&slots, 2)
+        row := term(k, subject)
+        tag := row.2.clone()
+        fields := row.3.clone()
+        if row.1 != "choice" && row.1 != "bool" {
+            return fail(k, "E204", "case subject has an unknown constructor",
+                    "split on the proof binder's constructors before applying the definition")
+        }
+        if row.1 == "bool" {
+            empty: list<int>
+            fields = empty
+        }
+        arms := children(k, node)
+        for position := 1; position < arms.len(); position = position + 1 {
+            arm := children(k, arms[position.clone()].clone())
+            if arm.len() == 2 {
+                head, names, valid := pattern_parts(k, arm[0].clone())
+                if valid && head == tag {
+                    locals := env.clone()
+                    for name, index in names {
+                        found := fields.get(index)
+                        if found.is_some { locals = env_insert(k, locals, name, found.value) }
+                    }
+                    expr(k, arm[1].clone(), locals, facts, task.4.clone(), depth)
+                    return noerr
+                }
+            }
+        }
+        return fail(k, "E204", "no matching constructor branch", "add a branch for the constructor")
+    }
+    if action == "call-body" { return call_body(k, task) }
+    if action == "fold-go" {
+        base := take(k)
+        if task.3 == "clone" {
+            value(k, base)
+            return noerr
+        }
+        push(k, "fold", depth, [base, slot(&slots, 0)], task.3.clone(), "")
+        return noerr
+    }
+    if action == "sort-go" {
+        sorted := take(k)
+        return sort_ints(k, sorted, depth)
+    }
+    if action == "filter-mid" {
+        list := take(k)
+        ty := term_type(k, list.clone())
+        if container(ty.clone()) != "list" { return fail(k, "E206", "filter expects a list", "call filter on a list") }
+        head := fresh(k, first_arg(ty))
+        push(k, "filter-go", depth.clone(), [list, slot(&slots, 0)], task.3.clone(), "")
+        push(k, "filter-pred", depth, [head, 0], task.3.clone(), "")
+        return noerr
+    }
+    if action == "filter-go" {
+        take(k)
+        push(k, "filter", depth, slots, task.3.clone(), "")
+        return noerr
+    }
+    if action == "filter-pred" { return filter_predicate(k, task) }
+    if action == "filter" { return filter_terms(k, task) }
+    if action == "filter-tail" {
+        push(k, "filter-end", 0, [slot(&slots, 0), slot(&slots, 2), slot(&slots, 3)], "", "")
+        push(k, "filter", depth + 1, [slot(&slots, 1), slot(&slots, 2)], task.3.clone(), "")
+        return noerr
+    }
+    if action == "filter-end" {
+        tail := take(k)
+        condition := take(k)
+        head := slot(&slots, 0)
+        facts := slot(&slots, 1)
+        ty := term_type(k, slot(&slots, 2))
+        included := cons_term(k, ty, head, tail.clone())
+        known, holds := truth(k, condition.clone(), facts)
+        if known {
+            value(k, if holds { included } else { tail })
+        } else {
+            hoisted54 := conditional(k, condition, included, tail)
+            value(k, hoisted54)
+        }
+        return noerr
+    }
+    if action == "fold" { return list_fold(k, task) }
+    if action == "fold-add" {
+        total := take(k)
+        operator(k, "+", slot(&slots, 0), total, slot(&slots, 1), depth + 1)
+        return noerr
+    }
+    if action == "flow" {
+        problem := tick(k, depth.clone())
+        if problem != noerr { return problem }
+        return flow_loop(k, slot(&slots, 0), slot(&slots, 1), task.4.clone(), depth)
+    }
+    if action == "flow-bind" { return flow_bind(k, task) }
+    if action == "flow-assign" { return flow_assign(k, task) }
+    if action == "flow-if" { return flow_if(k, task) }
+    if action == "flow-if-no" {
+        yes := take(k)
+        push(k, "flow-if-end", 0, [slot(&slots, 2), yes], "", "")
+        push(k, "flow", depth + 1, [slot(&slots, 0), slot(&slots, 1)], "", task.4.clone())
+        return noerr
+    }
+    if action == "op" { return apply_operator(k, task) }
+    if action == "op-assoc" {
+        tail := take(k)
+        operator(k, "+", slot(&slots, 0), tail, slot(&slots, 1), depth + 1)
+        return noerr
+    }
+    if action == "append" { return append_terms(k, task) }
+    if action == "append-if-no" {
+        yes := take(k)
+        push(k, "append-if-end", 0, [slot(&slots, 0), yes], "", "")
+        push(k, "append", depth + 1, [slot(&slots, 1), slot(&slots, 2)], "", "")
+        return noerr
+    }
+    if action == "append-cons" {
+        tail := take(k)
+        hoisted55 := cons_term(k, task.3.clone(), slot(&slots, 0), tail)
+        value(k, hoisted55)
+        return noerr
+    }
+    if action == "prove" {
+        problem := tick(k, depth.clone())
+        if problem != noerr { return problem }
+        first := slot(&slots, 1)
+        return prove_loop(k, slot(&slots, 0), first.clone(), first, slot(&slots, 2), depth)
+    }
+    if action == "prove-resume" {
+        context := take(k)
+        return prove_loop(k, slot(&slots, 0), slot(&slots, 1), slot(&slots, 2), context, depth)
+    }
+    if action == "close" { return close_goal(k, task) }
+    if action == "close-proves" {
+        predicate := take(k)
+        ctx := context_of(k, slot(&slots, 0))
+        push(k, "close-check", 0, [], "", "")
+        proves(k, predicate, ctx.1, ctx.2, depth)
+        return noerr
+    }
+    if action == "close-check" {
+        if take(k) == 0 {
+            hoisted56 := k.current.clone()
+            name := law_at(k, hoisted56).0
+            return fail(k, "E205", "could not establish law " + name,
+                    "supply an equality, an exhaustive case split, or a decreasing induction hypothesis")
+        }
+        return noerr
+    }
+    if action == "proves" { return proves_term(k, task) }
+    if action == "proves-and" {
+        if take(k) == 0 {
+            value(k, 0)
+            return noerr
+        }
+        proves(k, slot(&slots, 0), slot(&slots, 1), slot(&slots, 2), depth + 1)
+        return noerr
+    }
+    if action == "branch-second" { return branch_second(k, task) }
+    if action == "equal" { return equal_terms(k, task) }
+    if action == "equal-seq" { return equal_seq(k, task) }
+    if action == "step" { return proof_step(k, task) }
+    if action == "ih-check" {
+        candidate := take(k)
+        context := slot(&slots, 0)
+        ctx := context_of(k, context.clone())
+        found := k.hypotheses.get(ctx.3.clone())
+        hypothesis := if found.is_some { found.value } else { ("", [], 0) }
+        if !hypothesis.1.contains(candidate.clone()) { return induction_error(k) }
+        env := env_insert(k, hypothesis.2, hypothesis.0, candidate)
+        push(k, "add-eq", depth.clone(), [context], "", "")
+        hoisted57 := k.current.clone()
+        hoisted58 := law_at(k, hoisted57)
+        expr(k, hoisted58.3, env, ctx.1, "bool", depth)
+        return noerr
+    }
+    if action == "lemma-env" {
+        context := slot(&slots, 0)
+        lemma := law_at(k, slot(&slots, 1))
+        arguments := take_many(k, slot(&slots, 2))
+        ctx := context_of(k, context.clone())
+        env := 0
+        for name, position in lemma.1 {
+            found := arguments.get(position)
+            if found.is_some { env = env_insert(k, env, name, found.value) }
+        }
+        push(k, "add-eq", depth.clone(), [context], "", "")
+        expr(k, lemma.3, env, ctx.1, "bool", depth)
+        return noerr
+    }
+    if action == "add-eq" {
+        equation := take(k)
+        return add_equation(k, equation, slot(&slots, 0), depth)
+    }
+    if action == "step-proves" {
+        predicate := take(k)
+        context := slot(&slots, 0)
+        ctx := context_of(k, context.clone())
+        push(k, "step-check", depth.clone(), [predicate.clone(), context], "", "")
+        proves(k, predicate, ctx.1, ctx.2, depth)
+        return noerr
+    }
+    if action == "step-check" {
+        if take(k) == 0 {
+            return fail(k, "E205", "proof equality does not reduce",
+                    "prove both expressions equal using a case split or an earlier law")
+        }
+        return add_equation(k, slot(&slots, 0), slot(&slots, 1), depth)
+    }
+    if action == "bool-cases" { return bool_cases(k, task) }
+    if action == "bool-case-mid" { return bool_case_mid(k, task) }
+    if action == "data-cases" { return data_cases(k, task) }
+    if action == "data-case" { return data_case(k, task) }
+    if action == "data-case-cont" { return data_case_cont(k, task) }
+    return fail(k, "E208", "unknown proof task " + action, "report this as a compiler bug")
+}
+
+# Run tasks until the stack drains. A proof closes only when every task has
+# run; a stack still holding tasks when the step budget ends is rejected
+# (E203), never accepted.
+func run(k: &mut Kernel) err {
+    for count := 0; count < 1000000000 && k.tasks.len() != 0; count = count + 1 {
+        popped := k.tasks.pop()
+        task := if popped.is_some { popped.value } else { ("", 0, [], "", "") }
+        problem := step(k, task)
+        if problem != noerr { return problem }
+    }
+    if k.tasks.len() != 0 {
+        return fail(k, "E203", "proof reduction exceeded its finite budget",
+                "split the proof into smaller laws or provide a smaller structurally decreasing case")
+    }
+    return noerr
+}
+
+# ---------------------------------------------------------------------------
+# Bounded `auto` proof synthesis (emits explicit elementary AST proof nodes
+# so KernelCheck.lean replays every synthesized proof with zero kernel growth)
+
+func auto_has_node(nodes: &list<Node>, root: int) bool {
+    stack: list<int> = [root]
+    for step := 0; step < 4096 && stack.len() != 0; step = step + 1 {
+        popped := stack.pop()
+        if !popped.is_some { break }
+        id := if popped.is_some { popped.value } else { -1 }
+        if id < 0 || id >= nodes.len() { continue }
+        row := nodes[id.clone()].clone()
+        if row.0 == "auto" { return true }
+        for kid in row.4 { stack.push(kid) }
+    }
+    return false
+}
+
+func has_auto_step(nodes: &list<Node>, proof_id: int) bool {
+    if proof_id < 0 { return false }
+    return auto_has_node(nodes, proof_id)
+}
+
+func auto_node(nodes: &mut list<Node>, types: &mut list<str>, bindings: &mut list<str>,
+        kind: str, text: str, children: list<int>) int {
+    id := nodes.len()
+    nodes.push((kind, text, 0, 0, children))
+    types.push("")
+    bindings.push("")
+    return id
+}
+
+func auto_strip(nodes: &list<Node>, id: int) int {
+    cur := id
+    for step := 0; step < 64; step = step + 1 {
+        if cur < 0 || cur >= nodes.len() { break }
+        row := nodes[cur.clone()].clone()
+        if (row.0 == "tuple" || row.0 == "located") && row.4.len() == 1 {
+            cur = row.4[0].clone()
+        } else {
+            break
+        }
+    }
+    return cur
+}
+
+func auto_strip_mut(nodes: &mut list<Node>, id: int) int {
+    cur := id
+    for step := 0; step < 64; step = step + 1 {
+        if cur < 0 || cur >= nodes.len() { break }
+        row := nodes[cur.clone()].clone()
+        if (row.0 == "tuple" || row.0 == "located") && row.4.len() == 1 {
+            cur = row.4[0].clone()
+        } else {
+            break
+        }
+    }
+    return cur
+}
+
+func auto_clone_subst(nodes: &mut list<Node>, types: &mut list<str>, bindings: &mut list<str>,
+        src_id: int, pnames: &list<str>, pargs: &list<int>, depth: int) (int, bool) {
+    # Iterative post-order AST substitution (zero recursion, S3-bounded).
+    if src_id < 0 || src_id >= nodes.len() { return -1, false }
+    # Parallel stacks: task = (mode, src_node, kid_count, depth)
+    # mode 0 = visit, mode 1 = assemble after kids pushed onto results.
+    tasks: list<(int, int, int, int)> = [(0, src_id, 0, depth)]
+    results: list<int>
+    for step := 0; step < 512 && tasks.len() != 0; step = step + 1 {
+        popped := tasks.pop()
+        if !popped.is_some { break }
+        task := if popped.is_some { popped.value } else { (0, -1, 0, 0) }
+        mode := task.0
+        nid  := auto_strip_mut(nodes, task.1)
+        if mode == 0 {
+            if task.3 > 12 || nid < 0 || nid >= nodes.len() { return -1, false }
+            row := nodes[nid.clone()].clone()
+            if row.0 == "name" {
+                found_id := -1
+                for pi := 0; pi < pnames.len(); pi = pi + 1 {
+                    if pnames[pi.clone()] == row.1 {
+                        if pi < pargs.len() {
+                            found_id = pargs[pi.clone()].clone()
+                        } else {
+                            return -1, false
+                        }
+                        break
+                    }
+                }
+                if found_id >= 0 {
+                    results.push(found_id)
+                } else {
+                    results.push(auto_node(nodes, types, bindings, "name", row.1, []))
+                }
+            } else if row.0 == "literal" {
+                results.push(auto_node(nodes, types, bindings, "literal", row.1, []))
+            } else if (row.0 == "unary" && row.4.len() == 1) ||
+                    (row.0 == "binary" && row.4.len() == 2) ||
+                    (row.0 == "call" && row.4.len() >= 1) ||
+                    (row.0 == "projection" && row.4.len() == 1) ||
+                    (row.0 == "tuple" && row.4.len() >= 1) {
+                klen := row.4.len()
+                tasks.push((1, nid.clone(), klen.clone(), task.3.clone()))
+                for ki := klen - 1; ki >= 0; ki = ki - 1 {
+                    tasks.push((0, row.4[ki.clone()].clone(), 0, task.3.clone() + 1))
+                }
+            } else {
+                return -1, false
+            }
+        } else {
+            klen := task.2
+            if results.len() < klen { return -1, false }
+            rev: list<int>
+            for ki := 0; ki < klen; ki = ki + 1 {
+                rp := results.pop()
+                rev.push(if rp.is_some { rp.value } else { -1 })
+            }
+            new_kids: list<int>
+            for ki := rev.len() - 1; ki >= 0; ki = ki - 1 {
+                new_kids.push(rev[ki.clone()].clone())
+            }
+            row := nodes[nid.clone()].clone()
+            results.push(auto_node(nodes, types, bindings, row.0, row.1, new_kids))
+        }
+    }
+    if tasks.len() != 0 { return -1, false }
+    if results.len() != 1 { return -1, false }
+    return results[0].clone(), true
+}
+
+func auto_expr_key(nodes: &mut list<Node>, id: int) str {
+    # Iterative pre-order AST serialization (zero recursion, S3-bounded).
+    out := ""
+    stack: list<(int, int)> = [(0, id)]
+    for step := 0; step < 512 && stack.len() != 0; step = step + 1 {
+        popped := stack.pop()
+        if !popped.is_some { break }
+        item := if popped.is_some { popped.value } else { (1, -1) }
+        if item.0 == 1 {
+            out = out + ")"
+            continue
+        }
+        if item.0 == 2 {
+            out = out + ","
+            continue
+        }
+        if item.1 < 0 || item.1 >= nodes.len() { continue }
+        clean := auto_strip_mut(nodes, item.1)
+        row := nodes[clean].clone()
+        if row.0 == "name" {
+            out = out + "n:" + row.1
+        } else if row.0 == "literal" {
+            out = out + "l:" + row.1
+        } else if row.0 == "unary" || row.0 == "binary" || row.0 == "projection" ||
+                row.0 == "call" || row.0 == "tuple" {
+            out = out + row.0.slice(0, 1) + ":" + row.1 + "("
+            stack.push((1, 0))
+            for ki := row.4.len() - 1; ki >= 0; ki = ki - 1 {
+                stack.push((0, row.4[ki.clone()].clone()))
+                if ki > 0 { stack.push((2, 0)) }
+            }
+        } else {
+            out = out + row.0 + ":" + row.1
+        }
+    }
+    return out
+}
+
+func auto_expr_has_only_binders(nodes: &mut list<Node>, id: int, allowed: &list<str>) bool {
+    stack: list<int> = [id]
+    for step := 0; step < 256 && stack.len() != 0; step = step + 1 {
+        popped := stack.pop()
+        if !popped.is_some { break }
+        cur := auto_strip_mut(nodes, if popped.is_some { popped.value } else { -1 })
+        if cur < 0 || cur >= nodes.len() { return false }
+        row := nodes[cur.clone()].clone()
+        if row.0 == "name" {
+            if !allowed.contains(row.1.clone()) { return false }
+        } else if row.0 == "literal" {
+        } else if row.0 == "call" && row.4.len() >= 1 {
+            for ki := 1; ki < row.4.len(); ki = ki + 1 { stack.push(row.4[ki.clone()].clone()) }
+        } else if row.0 == "unary" || row.0 == "binary" || row.0 == "tuple" ||
+                row.0 == "projection" {
+            for kid in row.4 { stack.push(kid) }
+        } else {
+            return false
+        }
+    }
+    return stack.len() == 0
+}
+
+func auto_invert_pred(nodes: &mut list<Node>, types: &mut list<str>, bindings: &mut list<str>,
+        pred: int) int {
+    clean := auto_strip_mut(nodes, pred)
+    row := nodes[clean.clone()].clone()
+    if row.0 == "unary" && row.1 == "!" && row.4.len() == 1 {
+        return row.4[0].clone()
+    }
+    if row.0 == "binary" && row.4.len() == 2 {
+        inv := ""
+        if row.1 == "<" { inv = ">=" }
+        else if row.1 == ">=" { inv = "<" }
+        else if row.1 == "<=" { inv = ">" }
+        else if row.1 == ">" { inv = "<=" }
+        else if row.1 == "==" { inv = "!=" }
+        else if row.1 == "!=" { inv = "==" }
+        if inv != "" {
+            return auto_node(nodes, types, bindings, "binary", inv,
+                    [row.4[0].clone(), row.4[1].clone()])
+        }
+    }
+    return auto_node(nodes, types, bindings, "unary", "!", [clean])
+}
+
+func auto_is_trivial_pred(nodes: &mut list<Node>, pred: int) bool {
+    clean := auto_strip_mut(nodes, pred)
+    if clean < 0 || clean >= nodes.len() { return true }
+    row := nodes[clean].clone()
+    if row.0 == "literal" && (row.1 == "true" || row.1 == "false") { return true }
+    if row.0 == "binary" && (row.1 == "&&" || row.1 == "||") { return true }
+    return false
+}
+
+func auto_fn_lookup(functions: &list<Function>, name: str) int {
+    for i := 0; i < functions.len(); i = i + 1 {
+        if functions[i.clone()].0 == name { return i }
+    }
+    return -1
+}
+
+func auto_add_guard(nodes: &mut list<Node>, types: &mut list<str>, bindings: &mut list<str>,
+        guards: &mut list<int>, keys: &mut list<str>, allowed: &list<str>,
+        src_cond: int, pnames: &list<str>, pargs: &list<int>) {
+    if guards.len() >= 16 { return }
+    # Split conjunctions/disjunctions into atomic guards so `if a && b` exposes both `a` and `b`.
+    work: list<int> = [src_cond]
+    for step := 0; step < 32 && work.len() != 0; step = step + 1 {
+        popped := work.pop()
+        if !popped.is_some { break }
+        cur := auto_strip_mut(nodes, if popped.is_some { popped.value } else { -1 })
+        if cur < 0 || cur >= nodes.len() { continue }
+        row := nodes[cur.clone()].clone()
+        if row.0 == "binary" && (row.1 == "&&" || row.1 == "||") && row.4.len() == 2 {
+            work.push(row.4[1].clone())
+            work.push(row.4[0].clone())
+            continue
+        }
+        cand, ok := auto_clone_subst(nodes, types, bindings, cur, pnames, pargs, 0)
+        if !ok { continue }
+        if auto_is_trivial_pred(nodes, cand.clone()) { continue }
+        if !auto_expr_has_only_binders(nodes, cand.clone(), allowed) { continue }
+        key := auto_expr_key(nodes, cand.clone())
+        if key == "" || keys.contains(key.clone()) { continue }
+        # Skip exact negation of an already-collected guard.
+        inv_tmp := auto_invert_pred(nodes, types, bindings, cand.clone())
+        inv_key := auto_expr_key(nodes, inv_tmp)
+        if keys.contains(inv_key) { continue }
+        keys.push(key)
+        guards.push(cand)
+        if guards.len() >= 16 { return }
+    }
+}
+
+func auto_collect_guards(nodes: &mut list<Node>, types: &mut list<str>, bindings: &mut list<str>,
+        functions: &list<Function>, entry: &Law) list<int> {
+    guards: list<int>
+    keys: list<str>
+    empty_pn: list<str>
+    empty_pa: list<int>
+    allowed := entry.1.clone()
+    # Explicit stack items: (node_id, call_depth, formal_names, formal_args)
+    work: list<(int, int, list<str>, list<int>)> = [(entry.3.clone(), 0, empty_pn.clone(), empty_pa.clone())]
+    for step := 0; step < 256 && work.len() != 0; step = step + 1 {
+        popped := work.pop()
+        if !popped.is_some { break }
+        empty_s: list<str>
+        empty_i: list<int>
+        item := if popped.is_some { popped.value } else { (-1, 0, empty_s, empty_i) }
+        nid := auto_strip_mut(nodes, item.0)
+        if nid < 0 || nid >= nodes.len() { continue }
+        row := nodes[nid.clone()].clone()
+        if (row.0 == "if" || row.0 == "if-expression") && row.4.len() >= 1 {
+            auto_add_guard(nodes, types, bindings, &mut guards, &mut keys, &allowed,
+                    row.4[0].clone(), &item.2, &item.3)
+        }
+        if row.0 == "call" && row.4.len() >= 1 && item.1 < 3 {
+            callee := auto_strip_mut(nodes, row.4[0].clone())
+            crow := nodes[callee].clone()
+            if crow.0 == "name" {
+                fi := auto_fn_lookup(functions, crow.1.clone())
+                if fi >= 0 {
+                    fn := functions[fi].clone()
+                    mapped_args: list<int>
+                    ok_all := true
+                    for ai := 1; ai < row.4.len(); ai = ai + 1 {
+                        ma, ok := auto_clone_subst(nodes, types, bindings, row.4[ai.clone()].clone(),
+                                &item.2, &item.3, 0)
+                        if !ok {
+                            ok_all = false
+                            break
+                        }
+                        mapped_args.push(ma)
+                    }
+                    if ok_all && fn.3 >= 0 && fn.3 < nodes.len() {
+                        fn_node := nodes[fn.3.clone()].clone()
+                        for bi := fn_node.4.len() - 1; bi >= 1; bi = bi - 1 {
+                            stmt_id := fn_node.4[bi.clone()].clone()
+                            if stmt_id >= 0 && stmt_id < nodes.len() {
+                                st_kind := nodes[stmt_id.clone()].0.clone()
+                                if st_kind != "type-name" && st_kind != "type" {
+                                    work.push((stmt_id, item.1.clone() + 1, fn.1.clone(),
+                                            mapped_args.clone()))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        # Push children in reverse so guards are collected in natural top-to-bottom source order.
+        for ki := row.4.len() - 1; ki >= 0; ki = ki - 1 {
+            if row.0 == "call" && ki == 0 { continue }
+            work.push((row.4[ki.clone()].clone(), item.1.clone(), item.2.clone(), item.3.clone()))
+        }
+    }
+    return guards
+}
+
+func auto_build_choice_split(nodes: &mut list<Node>, types: &mut list<str>,
+        bindings: &mut list<str>, bname: str, variants: &list<Variant>) int {
+    branches: list<int>
+    binder_id := auto_node(nodes, types, bindings, "proof-binder", bname, [])
+    branches.push(binder_id)
+    for v in variants.clone() {
+        done_id := auto_node(nodes, types, bindings, "done", "done", [])
+        if v.1.len() == 0 {
+            pat_id := auto_node(nodes, types, bindings, "name", v.0.clone(), [])
+            branches.push(auto_node(nodes, types, bindings, "case", "case", [pat_id, done_id]))
+        } else {
+            head_id := auto_node(nodes, types, bindings, "name", v.0.clone(), [])
+            pat_kids: list<int> = [head_id]
+            for fi := 0; fi < v.1.len(); fi = fi + 1 {
+                pat_kids.push(auto_node(nodes, types, bindings, "name",
+                        "__auto_" + fi.to_str(), []))
+            }
+            pat_id := auto_node(nodes, types, bindings, "call", "(", pat_kids)
+            branches.push(auto_node(nodes, types, bindings, "case", "case", [pat_id, done_id]))
+        }
+    }
+    return auto_node(nodes, types, bindings, "cases", "cases", branches)
+}
+
+func auto_check_candidate(nodes: &mut list<Node>, types: &mut list<str>, bindings: &mut list<str>,
+        functions: &list<Function>, constants: &list<(str, int)>,
+        choices: &list<(str, list<Variant>)>, type_map: &list<(str, str)>,
+        proved_laws: &list<Law>, entry: Law, proof_id: int) bool {
+    cand: Law = (entry.0, entry.1, entry.2, entry.3, proof_id, entry.5)
+    outcome := check_with_types(nodes.clone(), types.clone(), bindings.clone(), functions.clone(),
+            constants.clone(), choices.clone(), type_map.clone(), [cand])
+    return outcome.0 == ""
+}
+
+func auto_split_steps(nodes: &mut list<Node>, types: &mut list<str>, bindings: &mut list<str>,
+        pred: int, yes_steps: list<int>, no_steps: list<int>) list<int> {
+    inv := auto_invert_pred(nodes, types, bindings, pred.clone())
+    yes_kids: list<int> = [pred]
+    for s in yes_steps { yes_kids.push(s) }
+    no_kids: list<int> = [inv]
+    for s in no_steps { no_kids.push(s) }
+    yes_case := auto_node(nodes, types, bindings, "case", "case", yes_kids)
+    no_case := auto_node(nodes, types, bindings, "case", "case", no_kids)
+    return [yes_case, no_case]
+}
+
+func auto_build_split_tree(nodes: &mut list<Node>, types: &mut list<str>, bindings: &mut list<str>,
+        guards: &list<int>, start_idx: int, depth: int) int {
+    # Iterative bottom-up binary decision tree builder (max 2^5 = 32 leaves, zero recursion).
+    if depth <= 0 || start_idx >= guards.len() {
+        return auto_make_proof_done(nodes, types, bindings)
+    }
+    end_idx := start_idx.clone() + depth.clone()
+    if end_idx > guards.len() { end_idx = guards.len() }
+    level := end_idx - start_idx
+    count := 1
+    for l := 0; l < level; l = l + 1 { count = count * 2 }
+    nodes_lvl: list<list<int>>
+    for l := 0; l < count; l = l + 1 {
+        nodes_lvl.push([auto_node(nodes, types, bindings, "done", "done", [])])
+    }
+    for li := end_idx - 1; li >= start_idx; li = li - 1 {
+        pred := guards[li.clone()].clone()
+        next_lvl: list<list<int>>
+        half := nodes_lvl.len() / 2
+        for hi := 0; hi < half; hi = hi + 1 {
+            yes_n := nodes_lvl[hi.clone() * 2].clone()
+            no_n  := nodes_lvl[hi.clone() * 2 + 1].clone()
+            next_lvl.push(auto_split_steps(nodes, types, bindings, pred.clone(), yes_n, no_n))
+        }
+        nodes_lvl = next_lvl
+    }
+    return auto_node(nodes, types, bindings, "proof", "proof", nodes_lvl[0].clone())
+}
+
+func auto_make_proof_done(nodes: &mut list<Node>, types: &mut list<str>,
+        bindings: &mut list<str>) int {
+    d_id := auto_node(nodes, types, bindings, "done", "done", [])
+    return auto_node(nodes, types, bindings, "proof", "proof", [d_id])
+}
+
+func auto_resolve_choice(choices: &list<(str, list<Variant>)>, type_map: &list<(str, str)>,
+        ty: str) (list<Variant>, bool) {
+    empty: list<Variant>
+    target := ty
+    for m in type_map.clone() {
+        if m.0 == target { target = m.1.clone() }
+    }
+    for c in choices.clone() {
+        if c.0 == target { return c.1, true }
+    }
+    return empty, false
+}
+
+func auto_make_choice_proof(nodes: &mut list<Node>, types: &mut list<str>, bindings: &mut list<str>,
+        bname: str, variants: &list<Variant>, guards: &list<int>, guard_depth: int) int {
+    binder_id := auto_node(nodes, types, bindings, "proof-binder", bname, [])
+    branches: list<int> = [binder_id]
+    for v in variants.clone() {
+        done_id := auto_node(nodes, types, bindings, "done", "done", [])
+        if v.1.len() == 0 {
+            pat_id := auto_node(nodes, types, bindings, "name", v.0.clone(), [])
+            branches.push(auto_node(nodes, types, bindings, "case", "case", [pat_id, done_id]))
+        } else {
+            head_id := auto_node(nodes, types, bindings, "name", v.0.clone(), [])
+            pat_kids: list<int> = [head_id]
+            for fi := 0; fi < v.1.len(); fi = fi + 1 {
+                pat_kids.push(auto_node(nodes, types, bindings, "name",
+                        "__auto_" + fi.to_str(), []))
+            }
+            pat_id := auto_node(nodes, types, bindings, "call", "(", pat_kids)
+            branches.push(auto_node(nodes, types, bindings, "case", "case", [pat_id, done_id]))
+        }
+    }
+    cases_id := auto_node(nodes, types, bindings, "cases", "cases", branches)
+    return auto_node(nodes, types, bindings, "proof", "proof", [cases_id])
+}
+
+func synthesize_law_proof(nodes: &mut list<Node>, types: &mut list<str>, bindings: &mut list<str>,
+        functions: &list<Function>, constants: &list<(str, int)>,
+        choices: &list<(str, list<Variant>)>, type_map: &list<(str, str)>,
+        proved_laws: &list<Law>, entry: Law) (int, bool) {
+    # Fast path 1: plain `done`.
+    done_pid := auto_make_proof_done(nodes, types, bindings)
+    if auto_check_candidate(nodes, types, bindings, functions, constants, choices, type_map,
+            proved_laws, entry.clone(), done_pid.clone()) {
+        return done_pid, true
+    }
+
+    guards := auto_collect_guards(nodes, types, bindings, functions, &entry)
+
+    # Fast path 2: single choice/bool `cases` split.
+    for bi := 0; bi < entry.1.len(); bi = bi + 1 {
+        bname := entry.1[bi.clone()].clone()
+        bty := entry.2[bi.clone()].clone()
+        if bty == "bool" {
+            t_id := auto_node(nodes, types, bindings, "literal", "true", [])
+            t_done := auto_node(nodes, types, bindings, "done", "done", [])
+            f_id := auto_node(nodes, types, bindings, "literal", "false", [])
+            f_done := auto_node(nodes, types, bindings, "done", "done", [])
+            t_case := auto_node(nodes, types, bindings, "case", "case", [t_id, t_done])
+            f_case := auto_node(nodes, types, bindings, "case", "case", [f_id, f_done])
+            pb_id := auto_node(nodes, types, bindings, "proof-binder", bname.clone(), [])
+            cases_id := auto_node(nodes, types, bindings, "cases", "cases",
+                    [pb_id, t_case, f_case])
+            pid := auto_node(nodes, types, bindings, "proof", "proof", [cases_id])
+            if auto_check_candidate(nodes, types, bindings, functions, constants, choices,
+                    type_map, proved_laws, entry.clone(), pid.clone()) {
+                return pid, true
+            }
+        } else {
+            variants, ok_c := auto_resolve_choice(choices, type_map, bty)
+            if ok_c && variants.len() > 0 && variants.len() <= 8 {
+                pid := auto_make_choice_proof(nodes, types, bindings, bname, &variants, &guards, 0)
+                if auto_check_candidate(nodes, types, bindings, functions, constants, choices,
+                        type_map, proved_laws, entry.clone(), pid.clone()) {
+                    return pid, true
+                }
+            }
+        }
+    }
+
+    if guards.len() == 0 { return -1, false }
+
+    # Path 3: try each single guard split.
+    for gi := 0; gi < guards.len(); gi = gi + 1 {
+        g := guards[gi.clone()].clone()
+        y_done := auto_node(nodes, types, bindings, "done", "done", [])
+        n_done := auto_node(nodes, types, bindings, "done", "done", [])
+        steps := auto_split_steps(nodes, types, bindings, g, [y_done], [n_done])
+        pid := auto_node(nodes, types, bindings, "proof", "proof", steps)
+        if auto_check_candidate(nodes, types, bindings, functions, constants, choices, type_map,
+                proved_laws, entry.clone(), pid.clone()) {
+            return pid, true
+        }
+    }
+
+    # Path 4: bounded iterative binary decision tree over collected guards (max 32 leaves).
+    max_g := if guards.len() < 5 { guards.len() } else { 5 }
+    for depth := 2; depth <= max_g; depth = depth + 1 {
+        pid := auto_build_split_tree(nodes, types, bindings, &guards, 0, depth.clone())
+        if auto_check_candidate(nodes, types, bindings, functions, constants, choices, type_map,
+                proved_laws, entry.clone(), pid.clone()) {
+            return pid, true
+        }
+    }
+
+    # Path 5: pair of guards (for laws with >= 6 guards where the right pair sits deeper).
+    trials := 0
+    for gi := 0; gi < guards.len() && trials < 40; gi = gi + 1 {
+        for gj := gi + 1; gj < guards.len() && trials < 40; gj = gj + 1 {
+            trials = trials + 1
+            ga := guards[gi.clone()].clone()
+            gb := guards[gj.clone()].clone()
+            yd1 := auto_node(nodes, types, bindings, "done", "done", [])
+            yd2 := auto_node(nodes, types, bindings, "done", "done", [])
+            y_sub := auto_split_steps(nodes, types, bindings, gb.clone(), [yd1], [yd2])
+            nd1 := auto_node(nodes, types, bindings, "done", "done", [])
+            nd2 := auto_node(nodes, types, bindings, "done", "done", [])
+            n_sub := auto_split_steps(nodes, types, bindings, gb, [nd1], [nd2])
+            steps := auto_split_steps(nodes, types, bindings, ga, y_sub, n_sub)
+            pid := auto_node(nodes, types, bindings, "proof", "proof", steps)
+            if auto_check_candidate(nodes, types, bindings, functions, constants, choices, type_map,
+                    proved_laws, entry.clone(), pid.clone()) {
+                return pid, true
+            }
+        }
+    }
+    return -1, false
+}
+
+# ---------------------------------------------------------------------------
+# Entry
+
+# Prove every law of a module, in order. Returns the first problem.
+func check(nodes: list<Node>, types: list<str>, bindings: list<str>, functions: list<Function>,
+        constants: list<(str, int)>, choices: list<(str, list<Variant>)>, laws: list<Law>) Problem {
+    empty_map: list<(str, str)>
+    return check_with_types(nodes, types, bindings, functions, constants, choices, empty_map, laws)
+}
+
+func check_with_types(nodes: list<Node>, types: list<str>, bindings: list<str>,
+        functions: list<Function>, constants: list<(str, int)>,
+        choices: list<(str, list<Variant>)>, type_map: list<(str, str)>, laws: list<Law>) Problem {
+    empty_env: list<(str, int)>
+    empty_facts: list<(int, bool)>
+    empty_equations: list<(int, int)>
+    buckets: list<list<(str, int)>>
+    for index := 0; index < 4096; index = index + 1 {
+        bucket: list<(str, int)>
+        buckets.push(bucket)
+    }
+    k := Kernel{
+        nodes: nodes,
+        types: types,
+        bindings: bindings,
+        functions: functions,
+        constants: constants,
+        choices: choices,
+        type_map: type_map,
+        laws: laws.clone(),
+        proved: [],
+        current: 0,
+        span: (0, 0),
+        fuel: 0,
+        next_variable: 0,
+        terms: [],
+        buckets: buckets,
+        envs: [empty_env],
+        facts: [empty_facts],
+        equations: [empty_equations],
+        contexts: [],
+        hypotheses: [],
+        flows: [],
+        tasks: [],
+        values: [],
+        problem: passed(),
+    }
+    for entry, index in laws {
+        k.current = index
+        k.span = entry.5.clone()
+        k.fuel = 120000
+        env := 0
+        for name, position in entry.1.clone() {
+            ty := entry.2[position].clone()
+            problem := require_sort(&mut k, ty.clone())
+            if problem != noerr { return k.problem.clone() }
+            variable := fresh(&mut k, ty)
+            env = env_insert(&mut k, env, name, variable)
+        }
+        if entry.4 < 0 {
+            missing := fail(&mut k, "E204", "law " + entry.0 + " has no proof", "add a proof block following this law")
+            if missing != noerr { return k.problem.clone() }
+        }
+        problem := preflight(&mut k, entry.3.clone())
+        if problem != noerr { return k.problem.clone() }
+        context := new_context(&mut k, (env, 0, 0, -1))
+        prove(&mut k, entry.4.clone(), 0, context, 0)
+        proof_error := run(&mut k)
+        if proof_error != noerr { return k.problem.clone() }
+        k.proved.push(entry.0)
+    }
+    return passed()
+}
+
+# ---------------------------------------------------------------------------
+# Certificates
+
+# One field of a certificate line: printable bytes other than `%` and space
+# stand for themselves, every other byte is `%` and two hex digits, and an
+# empty field is a lone `%`.
+func certificate_field(text: str) str {
+    if text == "" { return "%" }
+    digits := "0123456789abcdef"
+    bytes := text.bytes()
+    result := ""
+    for index := 0; index < bytes.len(); index = index + 1 {
+        decimal := bytes[index.clone()].to_str().to_int()
+        value := if decimal.is_some { decimal.value } else { 0 }
+        if value > 32 && value < 127 && value != 37 {
+            result = result + text.slice(index.clone(), index + 1)
+        } else {
+            high := value / 16
+            low := value % 16
+            result = result + "%" + digits.slice(high.clone(), high + 1) + digits.slice(low.clone(), low + 1)
+        }
+    }
+    return result
+}
+
+# The kernel's input for one module whose laws it accepted, one record per
+# line, for the Lean checker in hardening/proofs/KernelCheck.lean to replay.
+# Records: node (id, kind, text, children), type and binding (id, text),
+# function (name, signature, node, parameters), constant (name, node),
+# choice (name), variant (choice, tag, field types) and law (name, goal,
+# proof, binder names and types). Writing it changes nothing the kernel does.
+func certificate(nodes: &list<Node>, types: &list<str>, bindings: &list<str>, functions: &list<Function>,
+        constants: &list<(str, int)>, choices: &list<(str, list<Variant>)>, laws: &list<Law>) list<str> {
+    empty_map: list<(str, str)>
+    return certificate_with_types(nodes, types, bindings, functions, constants, choices, &empty_map, laws)
+}
+
+func certificate_with_types(nodes: &list<Node>, types: &list<str>, bindings: &list<str>,
+        functions: &list<Function>, constants: &list<(str, int)>,
+        choices: &list<(str, list<Variant>)>, type_map: &list<(str, str)>, laws: &list<Law>) list<str> {
+    lines: list<str> = ["certificate begin"]
+    for row, id in nodes.clone() {
+        line := "certificate node " + id.to_str() + " " + certificate_field(row.0.clone()) + " " +
+                certificate_field(row.1.clone()) + " " + row.4.len().to_str()
+        for kid in row.4 { line = line + " " + kid.to_str() }
+        lines.push(line)
+    }
+    for ty, id in types.clone() {
+        if ty != "" { lines.push("certificate type " + id.to_str() + " " + certificate_field(ty)) }
+    }
+    for text, id in bindings.clone() {
+        if text != "" { lines.push("certificate binding " + id.to_str() + " " + certificate_field(text)) }
+    }
+    for function in functions.clone() {
+        line := "certificate function " + certificate_field(function.0.clone()) + " " +
+                certificate_field(function.2.clone()) + " " + function.3.to_str() + " " + function.1.len().to_str()
+        for name in function.1 { line = line + " " + certificate_field(name) }
+        lines.push(line)
+    }
+    for constant in constants.clone() {
+        lines.push("certificate constant " + certificate_field(constant.0.clone()) + " " + constant.1.to_str())
+    }
+    for declared in choices.clone() {
+        lines.push("certificate choice " + certificate_field(declared.0.clone()))
+        for variant in declared.1.clone() {
+            line := "certificate variant " + certificate_field(declared.0.clone()) + " " +
+                    certificate_field(variant.0.clone()) + " " + variant.1.len().to_str()
+            for field in variant.1 { line = line + " " + certificate_field(field) }
+            lines.push(line)
+        }
+    }
+    for mapping in type_map.clone() {
+        lines.push("certificate type-map " + certificate_field(mapping.0) + " " +
+                certificate_field(mapping.1))
+    }
+    for entry in laws.clone() {
+        line := "certificate law " + certificate_field(entry.0.clone()) + " " + entry.3.to_str() + " " +
+                entry.4.to_str() + " " + entry.1.len().to_str()
+        for name, position in entry.1.clone() {
+            line = line + " " + certificate_field(name) + " " + certificate_field(entry.2[position].clone())
+        }
+        lines.push(line)
+    }
+    lines.push("certificate end")
+    return lines
+}

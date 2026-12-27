@@ -1,0 +1,1742 @@
+# Windows OS backend for the per-function runtime (windows-x86_64).
+# Concatenated directly after compiler/runtime/core_common.pleb by embed.py
+# (shares `import raw` and core constants/helpers from core_common.pleb).
+#
+# Uses Win32 APIs imported via PE32+ IAT (no raw NT syscalls) and UTF-16LE *W
+# wide-character calls so Unicode paths, args, and env vars work natively.
+
+func win_u32(value: int) int {
+    rem := value % 4294967296
+    if rem < 0 { return rem + 4294967296 }
+    return rem
+}
+
+func load_u16(address: int, offset: int) int {
+    return raw::load_byte(address.clone(), offset.clone()) +
+            256 * raw::load_byte(address, offset + 1)
+}
+
+func store_u16(address: int, offset: int, value: int) {
+    raw::store_byte(address.clone(), offset.clone(), value.clone() % 256)
+    raw::store_byte(address, offset + 1, (value / 256) % 256)
+}
+
+func store_u32(address: int, offset: int, value: int) {
+    v := win_u32(value)
+    raw::store_byte(address.clone(), offset.clone(), v.clone() % 256)
+    raw::store_byte(address.clone(), offset + 1, (v.clone() / 256) % 256)
+    raw::store_byte(address.clone(), offset + 2, (v.clone() / 65536) % 256)
+    raw::store_byte(address, offset + 3, (v / 16777216) % 256)
+}
+
+func win_last_error() int {
+    return win_u32(raw::ext("GetLastError"))
+}
+
+func errno_text(code: int) str {
+    if code == 2 { return "No such file or directory" }
+    if code == 3 { return "No such file or directory" }
+    if code == 5 { return "Permission denied" }
+    if code == 6 { return "Bad file descriptor" }
+    if code == 8 { return "Cannot allocate memory" }
+    if code == 13 { return "Permission denied" }
+    if code == 17 { return "File exists" }
+    if code == 20 { return "Not a directory" }
+    if code == 21 { return "Is a directory" }
+    if code == 22 { return "Invalid argument" }
+    if code == 32 { return "Permission denied" }
+    if code == 80 { return "File exists" }
+    if code == 87 { return "Invalid argument" }
+    if code == 112 { return "No space left on device" }
+    if code == 123 { return "Invalid argument" }
+    if code == 145 { return "Directory not empty" }
+    if code == 183 { return "File exists" }
+    if code == 206 { return "File name too long" }
+    if code == 267 { return "Not a directory" }
+    return ""
+}
+
+# The message object of a failed call's negative error code.
+func os_error(result: int) int {
+    code  := 0 - result
+    block := builder()
+    text  := errno_text(code.clone())
+    if text == "" {
+        add_text(block.clone(), "Unknown error ")
+        add_int(block.clone(), code.clone())
+    } else {
+        add_text(block.clone(), text)
+    }
+    add_text(block.clone(), " (os error ")
+    add_int(block.clone(), code)
+    add_text(block.clone(), ")")
+    return finish(block)
+}
+
+func win_err_now() int {
+    code := win_last_error()
+    if code == 0 { code = 1 }
+    return os_error(0 - code)
+}
+
+# ---------------------------------------------------------------------------
+# UTF-8 <-> UTF-16LE codec for Win32 *W APIs.
+
+func wstr_byte_size(text: int) int {
+    return (str_len(text) + 1) * 2
+}
+
+# Allocate a NUL-terminated UTF-16LE buffer for a Pleb str object.
+# Returns (ptr, alloc_bytes), or (0, 0) when the string contains an embedded NUL.
+func wstr(text: int) (int, int) {
+    len        := str_len(text.clone())
+    alloc_size := (len.clone() + 1) * 2
+    buf        := raw::alloc(alloc_size.clone())
+    src        := 0
+    dst        := 0
+    for src < len {
+        b0 := str_byte(text.clone(), src.clone())
+        if b0 == 0 {
+            raw::free(buf, alloc_size)
+            return 0, 0
+        }
+        cp := b0.clone()
+        if b0 < 128 {
+            src = src + 1
+        } else if b0 < 224 && src + 1 < len {
+            b1 := str_byte(text.clone(), src + 1)
+            cp = (b0 - 192) * 64 + (b1 - 128)
+            src = src + 2
+        } else if b0 < 240 && src + 2 < len {
+            b1 := str_byte(text.clone(), src + 1)
+            b2 := str_byte(text.clone(), src + 2)
+            cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+            src = src + 3
+        } else if src + 3 < len {
+            b1 := str_byte(text.clone(), src + 1)
+            b2 := str_byte(text.clone(), src + 2)
+            b3 := str_byte(text.clone(), src + 3)
+            cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
+            src = src + 4
+        } else {
+            cp = 65533
+            src = src + 1
+        }
+        if cp <= 65535 {
+            store_u16(buf.clone(), dst.clone(), cp)
+            dst = dst + 2
+        } else {
+            adj := cp - 65536
+            hi  := 55296 + (adj.clone() / 1024)
+            lo  := 56320 + (adj % 1024)
+            store_u16(buf.clone(), dst.clone(), hi)
+            store_u16(buf.clone(), dst + 2, lo)
+            dst = dst + 4
+        }
+    }
+    store_u16(buf.clone(), dst, 0)
+    return buf, alloc_size
+}
+
+func wstr_units(address: int) int {
+    index := 0
+    for load_u16(address.clone(), index.clone() * 2) != 0 {
+        index = index + 1
+    }
+    return index
+}
+
+func add_codepoint_utf8(block: int, cp: int) {
+    if cp < 128 {
+        add_byte(block, cp)
+    } else if cp < 2048 {
+        add_byte(block.clone(), 192 + (cp.clone() / 64))
+        add_byte(block, 128 + (cp % 64))
+    } else if cp < 65536 {
+        add_byte(block.clone(), 224 + (cp.clone() / 4096))
+        add_byte(block.clone(), 128 + ((cp.clone() / 64) % 64))
+        add_byte(block, 128 + (cp % 64))
+    } else {
+        add_byte(block.clone(), 240 + (cp.clone() / 262144))
+        add_byte(block.clone(), 128 + ((cp.clone() / 4096) % 64))
+        add_byte(block.clone(), 128 + ((cp.clone() / 64) % 64))
+        add_byte(block, 128 + (cp % 64))
+    }
+}
+
+func str_from_wstr(address: int, units: int) (int, bool) {
+    block := builder()
+    valid := true
+    index := 0
+    for index < units {
+        u0 := load_u16(address.clone(), index.clone() * 2)
+        index = index + 1
+        if u0 >= 55296 && u0 <= 56319 {
+            if index >= units {
+                valid = false
+                break
+            }
+            u1 := load_u16(address.clone(), index.clone() * 2)
+            if u1 < 56320 || u1 > 57343 {
+                valid = false
+                break
+            }
+            index = index + 1
+            cp := 65536 + (u0 - 55296) * 1024 + (u1 - 56320)
+            add_codepoint_utf8(block.clone(), cp)
+        } else if u0 >= 56320 && u0 <= 57343 {
+            valid = false
+            break
+        } else {
+            add_codepoint_utf8(block.clone(), u0)
+        }
+    }
+    if !valid {
+        raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        return new_str(0), false
+    }
+    return finish(block), true
+}
+
+func str_from_wstr_lossy(address: int, units: int) int {
+    block := builder()
+    index := 0
+    for index < units {
+        u0 := load_u16(address.clone(), index.clone() * 2)
+        index = index + 1
+        if u0 >= 55296 && u0 <= 56319 && index < units {
+            u1 := load_u16(address.clone(), index.clone() * 2)
+            if u1 >= 56320 && u1 <= 57343 {
+                index = index + 1
+                cp := 65536 + (u0 - 55296) * 1024 + (u1 - 56320)
+                add_codepoint_utf8(block.clone(), cp)
+                continue
+            }
+            add_codepoint_utf8(block.clone(), 65533)
+        } else if u0 >= 55296 && u0 <= 57343 {
+            add_codepoint_utf8(block.clone(), 65533)
+        } else {
+            add_codepoint_utf8(block.clone(), u0)
+        }
+    }
+    return finish(block)
+}
+
+# ---------------------------------------------------------------------------
+# File and directory operations.
+
+func win_attrs(wpath: int) (bool, int) {
+    info := raw::alloc(40)
+    ok   := win_u32(raw::ext("GetFileAttributesExW", wpath, 0, info.clone()))
+    attr := load_u32(info.clone(), 0)
+    raw::free(info, 40)
+    if ok == 0 { return false, 0 }
+    return true, attr
+}
+
+func win_is_dir_attr(attr: int) bool {
+    return (attr / 16) % 2 == 1
+}
+
+func win_is_reparse_attr(attr: int) bool {
+    return (attr / 1024) % 2 == 1
+}
+
+func win_write_all_handle(handle: int, address: int, length: int) int {
+    written := 0
+    got_buf := raw::alloc(8)
+    for written < length {
+        chunk := length - written.clone()
+        if chunk > 1073741824 { chunk = 1073741824 }
+        raw::store(got_buf.clone(), 0, 0)
+        ok := win_u32(raw::ext("WriteFile", handle.clone(), address.clone() + written.clone(),
+                chunk, got_buf.clone(), 0))
+        if ok == 0 {
+            err_code := win_last_error()
+            raw::free(got_buf, 8)
+            if err_code == 0 { err_code = 1 }
+            return os_error(0 - err_code)
+        }
+        count := load_u32(got_buf.clone(), 0)
+        if count == 0 {
+            raw::free(got_buf, 8)
+            return message("failed to write whole buffer")
+        }
+        written = written + count
+    }
+    raw::free(got_buf, 8)
+    return 0
+}
+
+func read_file(path_tag: int, path: int) (int, int, int, int) {
+    wp, wsize := wstr(path)
+    if wp == 0 { return tag_str, new_str(0), tag_err, message("file name contained an unexpected NUL byte") }
+    exists_ok, attrs := win_attrs(wp.clone())
+    if exists_ok && win_is_dir_attr(attrs) {
+        raw::free(wp, wsize)
+        return tag_str, new_str(0), tag_err, os_error(-21)
+    }
+    # GENERIC_READ = 2147483648, FILE_SHARE_ALL = 7, OPEN_EXISTING = 3, FILE_ATTRIBUTE_NORMAL = 128
+    handle := raw::ext("CreateFileW", wp.clone(), 2147483648, 7, 0, 3, 128, 0)
+    raw::free(wp, wsize)
+    if handle == -1 { return tag_str, new_str(0), tag_err, win_err_now() }
+    block   := builder()
+    got_buf := raw::alloc(8)
+    reserve(block.clone(), 65536)
+    problem := 0
+    for {
+        length   := raw::load(block.clone(), 8)
+        capacity := raw::load(block.clone(), 16)
+        if capacity - length < 4096 {
+            reserve(block.clone(), capacity.clone())
+            capacity = raw::load(block.clone(), 16)
+        }
+        raw::store(got_buf.clone(), 0, 0)
+        ok := win_u32(raw::ext("ReadFile", handle.clone(), raw::load(block.clone(), 0) + length,
+                capacity - length, got_buf.clone(), 0))
+        if ok == 0 {
+            err_code := win_last_error()
+            if err_code == 109 { break }
+            problem = os_error(0 - (if err_code == 0 { 1 } else { err_code }))
+            break
+        }
+        count := load_u32(got_buf.clone(), 0)
+        if count == 0 { break }
+        raw::store(block.clone(), 8, length + count)
+    }
+    raw::free(got_buf, 8)
+    raw::ext("CloseHandle", handle)
+    if problem != 0 {
+        raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        return tag_str, new_str(0), tag_err, problem
+    }
+    if !valid_utf8(raw::load(block.clone(), 0), raw::load(block.clone(), 8)) {
+        raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        return tag_str, new_str(0), tag_err, message("stream did not contain valid UTF-8")
+    }
+    return tag_str, finish(block), tag_err, 0
+}
+
+func read_bytes(path_tag: int, path: int) (int, int, int, int) {
+    wp, wsize := wstr(path)
+    if wp == 0 { return tag_list, new_list(0), tag_err, message("file name contained an unexpected NUL byte") }
+    exists_ok, attrs := win_attrs(wp.clone())
+    if exists_ok && win_is_dir_attr(attrs) {
+        raw::free(wp, wsize)
+        return tag_list, new_list(0), tag_err, os_error(-21)
+    }
+    handle := raw::ext("CreateFileW", wp.clone(), 2147483648, 7, 0, 3, 128, 0)
+    raw::free(wp, wsize)
+    if handle == -1 { return tag_list, new_list(0), tag_err, win_err_now() }
+    block   := builder()
+    got_buf := raw::alloc(8)
+    reserve(block.clone(), 65536)
+    problem := 0
+    for {
+        length   := raw::load(block.clone(), 8)
+        capacity := raw::load(block.clone(), 16)
+        if capacity - length < 4096 {
+            reserve(block.clone(), capacity.clone())
+            capacity = raw::load(block.clone(), 16)
+        }
+        raw::store(got_buf.clone(), 0, 0)
+        ok := win_u32(raw::ext("ReadFile", handle.clone(), raw::load(block.clone(), 0) + length,
+                capacity - length, got_buf.clone(), 0))
+        if ok == 0 {
+            err_code := win_last_error()
+            if err_code == 109 { break }
+            problem = os_error(0 - (if err_code == 0 { 1 } else { err_code }))
+            break
+        }
+        count := load_u32(got_buf.clone(), 0)
+        if count == 0 { break }
+        raw::store(block.clone(), 8, length + count)
+    }
+    raw::free(got_buf, 8)
+    raw::ext("CloseHandle", handle)
+    if problem != 0 {
+        raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        return tag_list, new_byte_list(0), tag_err, problem
+    }
+    length := raw::load(block.clone(), 8)
+    buffer := raw::load(block.clone(), 0)
+    cap    := raw::load(block.clone(), 16)
+    out    := byte_list_from_raw(buffer.clone(), length)
+    raw::free(buffer, cap)
+    raw::free(block, 24)
+    return tag_list, out, tag_err, 0
+}
+
+func strip_win_prefix(text: int) int {
+    len := str_len(text.clone())
+    if len >= 8 && str_byte(text.clone(), 0) == 92 && str_byte(text.clone(), 1) == 92 &&
+            str_byte(text.clone(), 2) == 63 && str_byte(text.clone(), 3) == 92 &&
+            str_byte(text.clone(), 4) == 85 && str_byte(text.clone(), 5) == 78 &&
+            str_byte(text.clone(), 6) == 67 && str_byte(text.clone(), 7) == 92 {
+        out := new_str(len.clone() - 6)
+        raw::store_byte(out.clone(), 16, 92)
+        raw::store_byte(out.clone(), 17, 92)
+        raw::copy(out.clone() + 18, text.clone() + 24, len - 8)
+        raw::release(tag_str, text)
+        return out
+    }
+    if len >= 4 && str_byte(text.clone(), 0) == 92 && str_byte(text.clone(), 1) == 92 &&
+            str_byte(text.clone(), 2) == 63 && str_byte(text.clone(), 3) == 92 {
+        out := str_from(text.clone() + 20, len - 4)
+        raw::release(tag_str, text)
+        return out
+    }
+    return text
+}
+
+func canonical_file(path_tag: int, path: int) (int, int, int, int) {
+    wp, wsize := wstr(path)
+    if wp == 0 { return tag_opt, 0, tag_err, message("file name contained an unexpected NUL byte") }
+    # FILE_FLAG_BACKUP_SEMANTICS = 33554432
+    handle := raw::ext("CreateFileW", wp.clone(), 0, 7, 0, 3, 33554432, 0)
+    raw::free(wp, wsize)
+    if handle == -1 {
+        err_code := win_last_error()
+        if err_code == 2 || err_code == 3 || err_code == 123 || err_code == 161 || err_code == 267 {
+            return tag_opt, 0, tag_err, 0
+        }
+        return tag_opt, 0, tag_err, os_error(0 - (if err_code == 0 { 1 } else { err_code }))
+    }
+    info := raw::alloc(56)
+    ok   := win_u32(raw::ext("GetFileInformationByHandle", handle.clone(), info.clone()))
+    attr := load_u32(info.clone(), 0)
+    raw::free(info, 56)
+    if ok == 0 {
+        problem := win_err_now()
+        raw::ext("CloseHandle", handle)
+        return tag_opt, 0, tag_err, problem
+    }
+    if win_is_dir_attr(attr) {
+        raw::ext("CloseHandle", handle)
+        return tag_opt, 0, tag_err, 0
+    }
+    buf_units := 4096
+    wbuf      := raw::alloc(buf_units.clone() * 2)
+    units     := win_u32(raw::ext("GetFinalPathNameByHandleW", handle.clone(), wbuf.clone(),
+            buf_units.clone(), 0))
+    if units >= buf_units {
+        raw::free(wbuf, buf_units.clone() * 2)
+        buf_units = units + 2
+        wbuf = raw::alloc(buf_units.clone() * 2)
+        units = win_u32(raw::ext("GetFinalPathNameByHandleW", handle.clone(), wbuf.clone(),
+                buf_units.clone(), 0))
+    }
+    if units == 0 {
+        problem := win_err_now()
+        raw::free(wbuf, buf_units * 2)
+        raw::ext("CloseHandle", handle)
+        return tag_opt, 0, tag_err, problem
+    }
+    raw::ext("CloseHandle", handle)
+    text, valid := str_from_wstr(wbuf.clone(), units)
+    raw::free(wbuf, buf_units * 2)
+    if !valid { return tag_opt, 0, tag_err, message("canonical path is not valid UTF-8") }
+    clean := strip_win_prefix(text)
+    return tag_opt, new_opt(tag_str, clean), tag_err, 0
+}
+
+func exists(path_tag: int, path: int) (int, int) {
+    wp, wsize := wstr(path)
+    if wp == 0 { return tag_bool, 0 }
+    ok, attr := win_attrs(wp.clone())
+    raw::free(wp, wsize)
+    return tag_bool, if ok { 1 } else { 0 }
+}
+
+func create(path: int, list: int, executable: bool) (int, int) {
+    length := raw::load(list.clone(), 8)
+    buffer := raw::alloc(length + 1)
+    if is_packed_list(list.clone()) {
+        if length > 0 { raw::copy(buffer.clone(), list + 32, length.clone()) }
+    } else {
+        for index := 0; index < length; index = index + 1 {
+            if value_tag(list.clone(), 32 + 16 * index) != tag_byte {
+                raw::free(buffer, length + 1)
+                raw::fault("create_bytes requires byte elements")
+            }
+            raw::store_byte(buffer.clone(), index.clone(), value_payload(list.clone(), 32 + 16 *
+                    index))
+        }
+    }
+    wp, wsize := wstr(path)
+    if wp == 0 {
+        raw::free(buffer, length + 1)
+        return tag_err, message("file name contained an unexpected NUL byte")
+    }
+    # GENERIC_WRITE = 1073741824, CREATE_NEW = 1
+    handle := raw::ext("CreateFileW", wp.clone(), 1073741824, 7, 0, 1, 128, 0)
+    raw::free(wp, wsize)
+    if handle == -1 {
+        raw::free(buffer, length + 1)
+        err_code := win_last_error()
+        if err_code == 80 || err_code == 183 { return tag_err, os_error(-17) }
+        return tag_err, os_error(0 - (if err_code == 0 { 1 } else { err_code }))
+    }
+    problem := win_write_all_handle(handle.clone(), buffer.clone(), length.clone())
+    raw::free(buffer, length + 1)
+    raw::ext("CloseHandle", handle)
+    return tag_err, problem
+}
+
+func create_bytes(path_tag: int, path: int, list_tag: int, list: int) (int, int) {
+    return create(path, list, false)
+}
+
+func create_executable(path_tag: int, path: int, list_tag: int, list: int) (int, int) {
+    return create(path, list, true)
+}
+
+func write_file_mode(path: int, content: int, disposition: int, seek_end: bool) (int, int) {
+    wp, wsize := wstr(path)
+    if wp == 0 { return tag_err, message("file name contained an unexpected NUL byte") }
+    handle := raw::ext("CreateFileW", wp.clone(), 1073741824, 7, 0, disposition, 128, 0)
+    raw::free(wp, wsize)
+    if handle == -1 { return tag_err, win_err_now() }
+    if seek_end { raw::ext("SetFilePointerEx", handle.clone(), 0, 0, 2) }
+    problem := win_write_all_handle(handle.clone(), content.clone() + 16, str_len(content))
+    raw::ext("CloseHandle", handle)
+    return tag_err, problem
+}
+
+func write_file(path_tag: int, path: int, content_tag: int, content: int) (int, int) {
+    # CREATE_ALWAYS = 2
+    return write_file_mode(path, content, 2, false)
+}
+
+func append_file(path_tag: int, path: int, content_tag: int, content: int) (int, int) {
+    # OPEN_ALWAYS = 4, seek to FILE_END
+    return write_file_mode(path, content, 4, true)
+}
+
+func remove(path_tag: int, path: int) (int, int) {
+    wp, wsize := wstr(path)
+    if wp == 0 { return tag_err, message("file name contained an unexpected NUL byte") }
+    ok := win_u32(raw::ext("DeleteFileW", wp.clone()))
+    raw::free(wp, wsize)
+    if ok == 0 { return tag_err, win_err_now() }
+    return tag_err, 0
+}
+
+func rename(from_tag: int, from: int, to_tag: int, to: int) (int, int) {
+    wf, wf_size := wstr(from)
+    if wf == 0 { return tag_err, message("file name contained an unexpected NUL byte") }
+    wt, wt_size := wstr(to)
+    if wt == 0 {
+        raw::free(wf, wf_size)
+        return tag_err, message("file name contained an unexpected NUL byte")
+    }
+    # MOVEFILE_REPLACE_EXISTING = 1
+    ok := win_u32(raw::ext("MoveFileExW", wf.clone(), wt.clone(), 1))
+    raw::free(wf, wf_size)
+    raw::free(wt, wt_size)
+    if ok == 0 { return tag_err, win_err_now() }
+    return tag_err, 0
+}
+
+func create_dir(path_tag: int, path: int) (int, int) {
+    wp, wsize := wstr(path)
+    if wp == 0 { return tag_err, message("file name contained an unexpected NUL byte") }
+    ok := win_u32(raw::ext("CreateDirectoryW", wp.clone(), 0))
+    raw::free(wp, wsize)
+    if ok == 0 {
+        err_code := win_last_error()
+        if err_code == 183 { return tag_err, os_error(-17) }
+        return tag_err, os_error(0 - (if err_code == 0 { 1 } else { err_code }))
+    }
+    return tag_err, 0
+}
+
+func remove_dir(path_tag: int, path: int) (int, int) {
+    wp, wsize := wstr(path)
+    if wp == 0 { return tag_err, message("file name contained an unexpected NUL byte") }
+    ok := win_u32(raw::ext("RemoveDirectoryW", wp.clone()))
+    raw::free(wp, wsize)
+    if ok == 0 { return tag_err, win_err_now() }
+    return tag_err, 0
+}
+
+func kind(path_tag: int, path: int, follow_tag: int, follow: int) (int, int) {
+    wp, wsize := wstr(path)
+    if wp == 0 { return tag_str, new_str(0) }
+    ok, attr := win_attrs(wp.clone())
+    if !ok {
+        raw::free(wp, wsize)
+        return tag_str, new_str(0)
+    }
+    if follow == 0 && win_is_reparse_attr(attr.clone()) {
+        raw::free(wp, wsize)
+        return tag_str, message("link")
+    }
+    if follow == 1 && win_is_reparse_attr(attr.clone()) {
+        handle := raw::ext("CreateFileW", wp.clone(), 0, 7, 0, 3, 33554432, 0)
+        raw::free(wp, wsize)
+        if handle == -1 { return tag_str, message("other") }
+        info  := raw::alloc(56)
+        iok   := win_u32(raw::ext("GetFileInformationByHandle", handle.clone(), info.clone()))
+        hattr := load_u32(info.clone(), 0)
+        raw::free(info, 56)
+        raw::ext("CloseHandle", handle)
+        if iok == 0 { return tag_str, message("other") }
+        if win_is_dir_attr(hattr) { return tag_str, message("dir") }
+        return tag_str, message("file")
+    }
+    raw::free(wp, wsize)
+    if win_is_dir_attr(attr) { return tag_str, message("dir") }
+    return tag_str, message("file")
+}
+
+func list_dir(path_tag: int, path: int) (int, int, int, int) {
+    wp, wsize := wstr(path.clone())
+    if wp == 0 { return tag_list, new_list(0), tag_err, message("file name contained an unexpected NUL byte") }
+    ok, attr := win_attrs(wp.clone())
+    raw::free(wp, wsize)
+    if !ok { return tag_list, new_list(0), tag_err, os_error(-2) }
+    if !win_is_dir_attr(attr) { return tag_list, new_list(0), tag_err, os_error(-20) }
+    block := builder()
+    add_str(block.clone(), path.clone())
+    plen := str_len(path.clone())
+    if plen > 0 {
+        last := str_byte(path, plen - 1)
+        if last != 47 && last != 92 { add_byte(block.clone(), 92) }
+    }
+    add_byte(block.clone(), 42)
+    pattern := finish(block)
+    wpat, ps := wstr(pattern.clone())
+    raw::release(tag_str, pattern)
+    if wpat == 0 { return tag_list, new_list(0), tag_err, message("file name contained an unexpected NUL byte") }
+    data   := raw::alloc(600)
+    handle := raw::ext("FindFirstFileW", wpat.clone(), data.clone())
+    raw::free(wpat, ps)
+    if handle == -1 {
+        problem := win_err_now()
+        raw::free(data, 600)
+        return tag_list, new_list(0), tag_err, problem
+    }
+    result  := new_list(8)
+    problem := 0
+    for problem == 0 {
+        name_addr := data.clone() + 44
+        units     := wstr_units(name_addr.clone())
+        is_dot    := units == 1 && load_u16(name_addr.clone(), 0) == 46
+        is_dotdot := units == 2 && load_u16(name_addr.clone(), 0) == 46 &&
+                load_u16(name_addr.clone(), 2) == 46
+        if !is_dot && !is_dotdot {
+            entry, valid := str_from_wstr(name_addr, units)
+            if !valid {
+                problem = message("file name is not valid UTF-8")
+                break
+            }
+            result = list_add(result, tag_str, entry)
+        }
+        next := win_u32(raw::ext("FindNextFileW", handle.clone(), data.clone()))
+        if next == 0 { break }
+    }
+    raw::ext("FindClose", handle)
+    raw::free(data, 600)
+    if problem != 0 {
+        raw::release(tag_list, result)
+        return tag_list, new_list(0), tag_err, problem
+    }
+    length := raw::load(result.clone(), 8)
+    for index := 1; index < length; index = index + 1 {
+        for position := index.clone(); position > 0; position = position - 1 {
+            left  := raw::load(result.clone(), 24 + 16 * position)
+            right := raw::load(result.clone(), 40 + 16 * position)
+            if str_order(left.clone(), right.clone()) <= 0 { break }
+            raw::store(result.clone(), 24 + 16 * position, right)
+            raw::store(result.clone(), 40 + 16 * position, left)
+        }
+    }
+    return tag_list, result, tag_err, 0
+}
+
+func input() (int, int, int, int) {
+    handle := raw::ext("GetStdHandle", -10)
+    if handle == 0 || handle == -1 { return tag_str, new_str(0), tag_err, message("end of input") }
+    block    := builder()
+    byte_buf := raw::alloc(8)
+    got_buf  := raw::alloc(8)
+    saw_any  := false
+    problem  := 0
+    for {
+        raw::store(got_buf.clone(), 0, 0)
+        ok := win_u32(raw::ext("ReadFile", handle.clone(), byte_buf.clone(), 1, got_buf.clone(), 0))
+        if ok == 0 {
+            err_code := win_last_error()
+            if err_code == 109 { break }
+            problem = os_error(0 - (if err_code == 0 { 1 } else { err_code }))
+            break
+        }
+        count := load_u32(got_buf.clone(), 0)
+        if count == 0 { break }
+        saw_any = true
+        b := raw::load_byte(byte_buf.clone(), 0)
+        if b == 10 { break }
+        add_byte(block.clone(), b)
+    }
+    raw::free(byte_buf, 8)
+    raw::free(got_buf, 8)
+    if problem != 0 {
+        raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        return tag_str, new_str(0), tag_err, problem
+    }
+    if !saw_any {
+        raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        return tag_str, new_str(0), tag_err, message("end of input")
+    }
+    length := raw::load(block.clone(), 8)
+    buffer := raw::load(block.clone(), 0)
+    if length > 0 && raw::load_byte(buffer.clone(), length - 1) == 13 {
+        raw::store(block.clone(), 8, length - 1)
+    }
+    length = raw::load(block.clone(), 8)
+    if !valid_utf8(buffer.clone(), length) {
+        raw::free(buffer, raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        return tag_str, new_str(0), tag_err, message("stream did not contain valid UTF-8")
+    }
+    return tag_str, finish(block), tag_err, 0
+}
+
+# ---------------------------------------------------------------------------
+# Process, environment, arguments, and executable fingerprint.
+
+func current_dir() (int, int, int, int) {
+    buf_units := 4096
+    wbuf      := raw::alloc(buf_units.clone() * 2)
+    units     := win_u32(raw::ext("GetCurrentDirectoryW", buf_units.clone(), wbuf.clone()))
+    if units >= buf_units {
+        raw::free(wbuf, buf_units.clone() * 2)
+        buf_units = units + 2
+        wbuf = raw::alloc(buf_units.clone() * 2)
+        units = win_u32(raw::ext("GetCurrentDirectoryW", buf_units.clone(), wbuf.clone()))
+    }
+    if units == 0 {
+        problem := win_err_now()
+        raw::free(wbuf, buf_units * 2)
+        return tag_str, new_str(0), tag_err, problem
+    }
+    text, valid := str_from_wstr(wbuf.clone(), units)
+    raw::free(wbuf, buf_units * 2)
+    if !valid { return tag_str, new_str(0), tag_err, message("current directory is not valid UTF-8") }
+    return tag_str, text, tag_err, 0
+}
+
+func exit(code_tag: int, code: int) (int, int) {
+    if code_tag == tag_big || code < 0 || code > 255 { return tag_err, message("exit status must be between 0 and 255") }
+    raw::ext("ExitProcess", code)
+    return tag_err, 0
+}
+
+func has_path_sep(text: int) bool {
+    len := str_len(text.clone())
+    for i := 0; i < len; i = i + 1 {
+        b := str_byte(text.clone(), i)
+        if b == 47 || b == 92 { return true }
+    }
+    return false
+}
+
+func has_dot_in_base(text: int) bool {
+    len := str_len(text.clone())
+    for i := len - 1; i >= 0; i = i - 1 {
+        b := str_byte(text.clone(), i)
+        if b == 47 || b == 92 { return false }
+        if b == 46 { return true }
+    }
+    return false
+}
+
+func probe_win_exe(path: int) bool {
+    wp, wsize := wstr(path)
+    if wp == 0 { return false }
+    ok, attr := win_attrs(wp.clone())
+    raw::free(wp, wsize)
+    return ok && !win_is_dir_attr(attr)
+}
+
+func resolve_win_exe(path: int) int {
+    if has_path_sep(path.clone()) {
+        if probe_win_exe(path.clone()) {
+            raw::retain(tag_str, path.clone())
+            return path
+        }
+        if !has_dot_in_base(path.clone()) {
+            block := builder()
+            add_str(block.clone(), path.clone())
+            add_text(block.clone(), ".exe")
+            with_exe := finish(block)
+            if probe_win_exe(with_exe.clone()) { return with_exe }
+            raw::release(tag_str, with_exe)
+        }
+        raw::retain(tag_str, path.clone())
+        return path
+    }
+    variable := message("PATH")
+    tag, directories, err_tag, problem := paths(tag_str, variable.clone())
+    raw::release(tag_str, variable)
+    if problem != 0 { raw::release(tag_str, problem) }
+    count := raw::load(directories.clone(), 8)
+    for i := 0; i < count; i = i + 1 {
+        dir   := raw::load(directories.clone(), 40 + 16 * i)
+        block := builder()
+        add_str(block.clone(), dir.clone())
+        dlen := str_len(dir.clone())
+        if dlen > 0 {
+            last := str_byte(dir, dlen - 1)
+            if last != 47 && last != 92 { add_byte(block.clone(), 92) }
+        }
+        add_str(block.clone(), path.clone())
+        cand := finish(block)
+        if probe_win_exe(cand.clone()) {
+            raw::release(tag_list, directories)
+            return cand
+        }
+        if !has_dot_in_base(path.clone()) {
+            b2 := builder()
+            add_str(b2.clone(), cand.clone())
+            add_text(b2.clone(), ".exe")
+            cand_exe := finish(b2)
+            raw::release(tag_str, cand)
+            if probe_win_exe(cand_exe.clone()) {
+                raw::release(tag_list, directories)
+                return cand_exe
+            }
+            raw::release(tag_str, cand_exe)
+        } else {
+            raw::release(tag_str, cand)
+        }
+    }
+    raw::release(tag_list, directories)
+    raw::retain(tag_str, path.clone())
+    return path
+}
+
+func append_win_quoted(block: int, arg: int) {
+    len   := str_len(arg.clone())
+    quote := len == 0
+    for i := 0; i < len; i = i + 1 {
+        b := str_byte(arg.clone(), i)
+        if b == 32 || b == 9 || b == 34 { quote = true }
+    }
+    if !quote {
+        add_str(block, arg)
+        return
+    }
+    add_byte(block.clone(), 34)
+    slashes := 0
+    for i := 0; i < len; i = i + 1 {
+        b := str_byte(arg.clone(), i)
+        if b == 92 {
+            slashes = slashes + 1
+        } else if b == 34 {
+            for j := 0; j < slashes * 2 + 1; j = j + 1 { add_byte(block.clone(), 92) }
+            add_byte(block.clone(), 34)
+            slashes = 0
+        } else {
+            for j := 0; j < slashes; j = j + 1 { add_byte(block.clone(), 92) }
+            add_byte(block.clone(), b)
+            slashes = 0
+        }
+    }
+    for j := 0; j < slashes * 2; j = j + 1 { add_byte(block.clone(), 92) }
+    add_byte(block, 34)
+}
+
+func build_win_cmdline(exe: int, list: int) int {
+    block := builder()
+    append_win_quoted(block.clone(), exe)
+    count := raw::load(list.clone(), 8)
+    for i := 0; i < count; i = i + 1 {
+        add_byte(block.clone(), 32)
+        append_win_quoted(block.clone(), raw::load(list.clone(), 40 + 16 * i))
+    }
+    return finish(block)
+}
+
+# Returns 4-word block: (hProcess, problem_msg, out_read, err_read).
+func win_spawn(path: int, list: int, capture: bool) int {
+    result := raw::alloc(32)
+    raw::store(result.clone(), 0, 0)
+    raw::store(result.clone(), 8, 0)
+    raw::store(result.clone(), 16, -1)
+    raw::store(result.clone(), 24, -1)
+    exe := resolve_win_exe(path)
+    cmd := build_win_cmdline(exe.clone(), list)
+    wexe, wes := wstr(exe.clone())
+    raw::release(tag_str, exe)
+    if wexe == 0 {
+        raw::release(tag_str, cmd)
+        raw::store(result.clone(), 8, message("file name contained an unexpected NUL byte"))
+        return result
+    }
+    wcmd, wcs := wstr(cmd.clone())
+    raw::release(tag_str, cmd)
+    if wcmd == 0 {
+        raw::free(wexe, wes)
+        raw::store(result.clone(), 8, message("argument contained an unexpected NUL byte"))
+        return result
+    }
+    sa := raw::alloc(24)
+    store_u32(sa.clone(), 0, 24)
+    raw::store(sa.clone(), 8, 0)
+    store_u32(sa.clone(), 16, 1)
+    store_u32(sa.clone(), 20, 0)
+    si := raw::alloc(104)
+    for i := 0; i < 13; i = i + 1 { raw::store(si.clone(), i * 8, 0) }
+    store_u32(si.clone(), 0, 104)
+    pi := raw::alloc(24)
+    raw::store(pi.clone(), 0, 0)
+    raw::store(pi.clone(), 8, 0)
+    raw::store(pi.clone(), 16, 0)
+    raw::store(pi.clone(), 20, 0)
+    out_r   := -1
+    out_w   := -1
+    err_r   := -1
+    err_w   := -1
+    nul_h   := -1
+    inherit := 0
+    if capture {
+        pair := raw::alloc(16)
+        raw::ext("CreatePipe", pair.clone(), pair.clone() + 8, sa.clone(), 0)
+        out_r = raw::load(pair.clone(), 0)
+        out_w = raw::load(pair.clone(), 8)
+        raw::ext("SetHandleInformation", out_r.clone(), 1, 0)
+        raw::ext("CreatePipe", pair.clone(), pair.clone() + 8, sa.clone(), 0)
+        err_r = raw::load(pair.clone(), 0)
+        err_w = raw::load(pair.clone(), 8)
+        raw::ext("SetHandleInformation", err_r.clone(), 1, 0)
+        raw::free(pair, 16)
+        nul_s := message("NUL")
+        wnul, wns := wstr(nul_s.clone())
+        raw::release(tag_str, nul_s)
+        nul_h = raw::ext("CreateFileW", wnul.clone(), 2147483648, 7, sa.clone(), 3, 128, 0)
+        raw::free(wnul, wns)
+        store_u32(si.clone(), 60, 256)
+        raw::store(si.clone(), 80, nul_h.clone())
+        raw::store(si.clone(), 88, out_w.clone())
+        raw::store(si.clone(), 96, err_w.clone())
+        inherit = 1
+    }
+    ok := win_u32(raw::ext("CreateProcessW", wexe.clone(), wcmd.clone(), 0, 0, inherit, 0, 0, 0,
+            si.clone(), pi.clone()))
+    err_code := if ok == 0 { win_last_error() } else { 0 }
+    raw::free(wexe, wes)
+    raw::free(wcmd, wcs)
+    raw::free(sa, 24)
+    raw::free(si, 104)
+    if capture {
+        if out_w != -1 { raw::ext("CloseHandle", out_w) }
+        if err_w != -1 { raw::ext("CloseHandle", err_w) }
+        if nul_h != -1 { raw::ext("CloseHandle", nul_h) }
+    }
+    if ok == 0 {
+        if capture {
+            if out_r != -1 { raw::ext("CloseHandle", out_r) }
+            if err_r != -1 { raw::ext("CloseHandle", err_r) }
+        }
+        raw::free(pi, 24)
+        raw::store(result.clone(), 8, os_error(0 - (if err_code == 0 { 1 } else { err_code })))
+        return result
+    }
+    hproc   := raw::load(pi.clone(), 0)
+    hthread := raw::load(pi.clone(), 8)
+    raw::free(pi, 24)
+    if hthread != 0 && hthread != -1 { raw::ext("CloseHandle", hthread) }
+    raw::store(result.clone(), 0, hproc)
+    raw::store(result.clone(), 16, out_r)
+    raw::store(result.clone(), 24, err_r)
+    return result
+}
+
+func win_wait_status(hproc: int) int {
+    raw::ext("WaitForSingleObject", hproc.clone(), 4294967295)
+    code_buf := raw::alloc(8)
+    raw::store(code_buf.clone(), 0, 0)
+    raw::ext("GetExitCodeProcess", hproc.clone(), code_buf.clone())
+    status := load_u32(code_buf.clone(), 0)
+    raw::free(code_buf, 8)
+    raw::ext("CloseHandle", hproc)
+    return status
+}
+
+func run(path_tag: int, path: int, list_tag: int, list: int) (int, int, int, int) {
+    proc    := win_spawn(path, list, false)
+    hproc   := raw::load(proc.clone(), 0)
+    problem := raw::load(proc.clone(), 8)
+    raw::free(proc, 32)
+    if problem != 0 { return tag_int, 0, tag_err, problem }
+    return tag_int, win_wait_status(hproc), tag_err, 0
+}
+
+func win_drain_pipe_avail(handle: int, block: int, avail_buf: int, got_buf: int) (bool, bool) {
+    raw::store(avail_buf.clone(), 0, 0)
+    pok := win_u32(raw::ext("PeekNamedPipe", handle.clone(), 0, 0, 0, avail_buf.clone(), 0))
+    if pok == 0 { return false, false }
+    avail := load_u32(avail_buf.clone(), 0)
+    if avail == 0 { return true, false }
+    chunk := if avail > 65536 { 65536 } else { avail }
+    reserve(block.clone(), chunk.clone())
+    length := raw::load(block.clone(), 8)
+    raw::store(got_buf.clone(), 0, 0)
+    rok := win_u32(raw::ext("ReadFile", handle, raw::load(block.clone(), 0) + length, chunk,
+            got_buf.clone(), 0))
+    if rok == 0 { return false, false }
+    count := load_u32(got_buf.clone(), 0)
+    if count == 0 { return false, false }
+    raw::store(block, 8, length + count)
+    return true, true
+}
+
+func drain(block: int) int {
+    text := lossy(raw::load(block.clone(), 0), raw::load(block.clone(), 8))
+    raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+    raw::free(block, 24)
+    return text
+}
+
+func output(
+    path_tag: int,
+    path:     int,
+    list_tag: int,
+    list:     int
+) (int, int, int, int, int, int, int, int) {
+    proc    := win_spawn(path, list, true)
+    hproc   := raw::load(proc.clone(), 0)
+    problem := raw::load(proc.clone(), 8)
+    out_r   := raw::load(proc.clone(), 16)
+    err_r   := raw::load(proc.clone(), 24)
+    raw::free(proc, 32)
+    if problem != 0 { return tag_int, 0, tag_str, new_str(0), tag_str, new_str(0), tag_err, problem }
+    out_block := builder()
+    err_block := builder()
+    avail_buf := raw::alloc(8)
+    got_buf   := raw::alloc(8)
+    out_open  := true
+    err_open  := true
+    for out_open || err_open {
+        did_any := false
+        if out_open {
+            still_open, moved := win_drain_pipe_avail(out_r.clone(), out_block.clone(),
+                    avail_buf.clone(), got_buf.clone())
+            if !still_open {
+                raw::ext("CloseHandle", out_r.clone())
+                out_open = false
+            } else if moved {
+                did_any = true
+            }
+        }
+        if err_open {
+            still_open, moved := win_drain_pipe_avail(err_r.clone(), err_block.clone(),
+                    avail_buf.clone(), got_buf.clone())
+            if !still_open {
+                raw::ext("CloseHandle", err_r.clone())
+                err_open = false
+            } else if moved {
+                did_any = true
+            }
+        }
+        if !did_any && (out_open || err_open) {
+            raw::ext("WaitForSingleObject", hproc.clone(), 1)
+        }
+    }
+    raw::free(avail_buf, 8)
+    raw::free(got_buf, 8)
+    status := win_wait_status(hproc)
+    return tag_int, status, tag_str, drain(out_block), tag_str, drain(err_block), tag_err, 0
+}
+
+# Pure-Pleb CommandLineToArgvW-compatible parser, skipping argv[0].
+func args() (int, int, int, int) {
+    cmd_ptr := raw::ext("GetCommandLineW")
+    units   := wstr_units(cmd_ptr.clone())
+    result  := new_list(8)
+    index   := 0
+    first   := true
+    for index < units {
+        for index < units {
+            ch := load_u16(cmd_ptr.clone(), index.clone() * 2)
+            if ch != 32 && ch != 9 { break }
+            index = index + 1
+        }
+        if index >= units { break }
+        block := builder()
+        if first {
+            in_q := false
+            for index < units {
+                ch := load_u16(cmd_ptr.clone(), index.clone() * 2)
+                index = index + 1
+                if ch == 34 {
+                    in_q = !in_q
+                } else if !in_q && (ch == 32 || ch == 9) {
+                    break
+                }
+            }
+            raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+            raw::free(block, 24)
+            first = false
+            continue
+        }
+        in_quotes := false
+        for index < units {
+            ch := load_u16(cmd_ptr.clone(), index.clone() * 2)
+            if ch == 92 {
+                slashes := 0
+                for index < units && load_u16(cmd_ptr.clone(), index.clone() * 2) == 92 {
+                    slashes = slashes + 1
+                    index = index + 1
+                }
+                if index < units && load_u16(cmd_ptr.clone(), index.clone() * 2) == 34 {
+                    pairs := slashes.clone() / 2
+                    for j := 0; j < pairs; j = j + 1 { add_codepoint_utf8(block.clone(), 92) }
+                    if slashes % 2 == 1 {
+                        add_codepoint_utf8(block.clone(), 34)
+                        index = index + 1
+                    } else {
+                        if in_quotes && index + 1 < units &&
+                                load_u16(cmd_ptr.clone(), (index + 1) * 2) == 34 {
+                            add_codepoint_utf8(block.clone(), 34)
+                            index = index + 2
+                        } else {
+                            in_quotes = !in_quotes
+                            index = index + 1
+                        }
+                    }
+                } else {
+                    for j := 0; j < slashes; j = j + 1 { add_codepoint_utf8(block.clone(), 92) }
+                }
+                continue
+            }
+            if ch == 34 {
+                if in_quotes && index + 1 < units &&
+                        load_u16(cmd_ptr.clone(), (index + 1) * 2) == 34 {
+                    add_codepoint_utf8(block.clone(), 34)
+                    index = index + 2
+                } else {
+                    in_quotes = !in_quotes
+                    index = index + 1
+                }
+                continue
+            }
+            if !in_quotes && (ch == 32 || ch == 9) { break }
+            index = index + 1
+            if ch >= 55296 && ch <= 56319 && index < units {
+                lo := load_u16(cmd_ptr.clone(), index.clone() * 2)
+                if lo >= 56320 && lo <= 57343 {
+                    index = index + 1
+                    cp := 65536 + (ch - 55296) * 1024 + (lo - 56320)
+                    add_codepoint_utf8(block.clone(), cp)
+                    continue
+                }
+            }
+            add_codepoint_utf8(block.clone(), ch)
+        }
+        result = list_add(result, tag_str, finish(block))
+    }
+    return tag_list, result, tag_err, 0
+}
+
+# Non-empty components of a semicolon-separated Windows environment variable.
+func paths(name_tag: int, name: int) (int, int, int, int) {
+    wname, wns := wstr(name)
+    if wname == 0 { return tag_list, new_list(0), tag_err, 0 }
+    buf_units := 4096
+    wbuf      := raw::alloc(buf_units.clone() * 2)
+    units     := win_u32(raw::ext("GetEnvironmentVariableW", wname.clone(), wbuf.clone(),
+            buf_units.clone()))
+    if units == 0 {
+        raw::free(wname, wns)
+        raw::free(wbuf, buf_units * 2)
+        return tag_list, new_list(0), tag_err, 0
+    }
+    if units >= buf_units {
+        raw::free(wbuf, buf_units.clone() * 2)
+        buf_units = units + 2
+        wbuf = raw::alloc(buf_units.clone() * 2)
+        units = win_u32(raw::ext("GetEnvironmentVariableW", wname.clone(), wbuf.clone(),
+                buf_units.clone()))
+    }
+    raw::free(wname, wns)
+    text, valid := str_from_wstr(wbuf.clone(), units)
+    raw::free(wbuf, buf_units * 2)
+    if !valid { return tag_list, new_list(0), tag_err, message("search path is not valid UTF-8") }
+    result := new_list(4)
+    length := str_len(text.clone())
+    start  := 0
+    for pos := 0; pos <= length; pos = pos + 1 {
+        if pos < length && str_byte(text.clone(), pos.clone()) != 59 { continue }
+        if pos > start {
+            result = list_add(result, tag_str, str_from(text.clone() + 16 + start.clone(),
+                    pos - start))
+        }
+        start = pos + 1
+    }
+    raw::release(tag_str, text)
+    return tag_list, result, tag_err, 0
+}
+
+func executable_hash() (int, int) {
+    buf_units := 4096
+    wbuf      := raw::alloc(buf_units.clone() * 2)
+    units     := win_u32(raw::ext("GetModuleFileNameW", 0, wbuf.clone(), buf_units.clone()))
+    if units == 0 || units >= buf_units {
+        raw::free(wbuf, buf_units * 2)
+        return tag_str, new_str(0)
+    }
+    handle := raw::ext("CreateFileW", wbuf.clone(), 2147483648, 7, 0, 3, 128, 0)
+    raw::free(wbuf, buf_units * 2)
+    if handle == -1 { return tag_str, new_str(0) }
+    buf     := raw::alloc(65536)
+    got_buf := raw::alloc(8)
+    h0      := 1732584193
+    h1      := 4023233417
+    h2      := 2562383102
+    h3      := 271733878
+    h4      := 3285377520
+    h5      := 1013904242
+    h6      := 1664525
+    h7      := 2246822519
+    total   := 0
+    for {
+        raw::store(got_buf.clone(), 0, 0)
+        ok := win_u32(raw::ext("ReadFile", handle.clone(), buf.clone(), 65536, got_buf.clone(), 0))
+        if ok == 0 { break }
+        count := load_u32(got_buf.clone(), 0)
+        if count == 0 { break }
+        total = total + count.clone()
+        pos := 0
+        for pos + 4 <= count {
+            w := load_u32(buf.clone(), pos.clone())
+            h0 = (h0 * 1000003 + w.clone() + 1) % 4294967291
+            h1 = (h1 * 1000033 + w.clone() + 3) % 4294967279
+            h2 = (h2 * 1000037 + w.clone() + 5) % 4294967231
+            h3 = (h3 * 1000039 + w.clone() + 7) % 4294967197
+            h4 = (h4 * 1000081 + w.clone() + 11) % 4294967189
+            h5 = (h5 * 1000099 + w.clone() + 13) % 4294967161
+            h6 = (h6 * 1000117 + w.clone() + 17) % 4294967143
+            h7 = (h7 * 1000121 + w + 19) % 4294967111
+            pos = pos + 4
+        }
+        for pos < count {
+            b := raw::load_byte(buf.clone(), pos.clone())
+            h0 = (h0 * 257 + b.clone() + 1) % 4294967291
+            h1 = (h1 * 263 + b.clone() + 3) % 4294967279
+            h2 = (h2 * 269 + b.clone() + 5) % 4294967231
+            h3 = (h3 * 271 + b.clone() + 7) % 4294967197
+            h4 = (h4 * 277 + b.clone() + 11) % 4294967189
+            h5 = (h5 * 281 + b.clone() + 13) % 4294967161
+            h6 = (h6 * 283 + b.clone() + 17) % 4294967143
+            h7 = (h7 * 293 + b + 19) % 4294967111
+            pos = pos + 1
+        }
+    }
+    raw::free(got_buf, 8)
+    raw::free(buf, 65536)
+    raw::ext("CloseHandle", handle)
+    h0 = (h0 * 1000003 + total.clone()) % 4294967291
+    h1 = (h1 * 1000033 + total.clone()) % 4294967279
+    h2 = (h2 * 1000037 + total.clone()) % 4294967231
+    h3 = (h3 * 1000039 + total.clone()) % 4294967197
+    h4 = (h4 * 1000081 + total.clone()) % 4294967189
+    h5 = (h5 * 1000099 + total.clone()) % 4294967161
+    h6 = (h6 * 1000117 + total.clone()) % 4294967143
+    h7 = (h7 * 1000121 + total) % 4294967111
+    block := builder()
+    add_hex_u32(block.clone(), h0)
+    add_hex_u32(block.clone(), h1)
+    add_hex_u32(block.clone(), h2)
+    add_hex_u32(block.clone(), h3)
+    add_hex_u32(block.clone(), h4)
+    add_hex_u32(block.clone(), h5)
+    add_hex_u32(block.clone(), h6)
+    add_hex_u32(block.clone(), h7)
+    return tag_str, finish(block)
+}
+
+# ---------------------------------------------------------------------------
+# Time, entropy, and synchronization.
+
+func win_unix_100ns() int {
+    ft_buf := raw::alloc(8)
+    raw::ext("GetSystemTimePreciseAsFileTime", ft_buf.clone())
+    ticks := raw::load(ft_buf.clone(), 0)
+    raw::free(ft_buf, 8)
+    return ticks - 116444736000000000
+}
+
+func now() (int, int, int, int) {
+    return tag_int, win_unix_100ns() / 10000000, tag_err, 0
+}
+
+func now_ns() (int, int, int, int) {
+    ticks := win_unix_100ns()
+    secs  := ticks.clone() / 10000000
+    rem   := (ticks % 10000000) * 100
+    t1, v1 := big_mul(tag_int, secs, tag_int, 1000000000)
+    t2, v2 := big_add(t1, v1, tag_int, rem)
+    return t2, v2, tag_err, 0
+}
+
+func sleep(dur_tag: int, dur: int) (int, int) {
+    ns_tag := value_tag(dur.clone(), 32)
+    ns_val := value_payload(dur, 32)
+    if ns_tag == tag_int && ns_val < 0 {
+        return tag_err, message("duration must be nonnegative and fit in the host timer")
+    }
+    if ns_tag == tag_big && negative_big(ns_val.clone()) {
+        return tag_err, message("duration must be nonnegative and fit in the host timer")
+    }
+    ms := 0
+    if ns_tag == tag_int {
+        ms = (ns_val + 999999) / 1000000
+    } else {
+        q, r := big_divide(ns_tag, ns_val, tag_int, 1000000)
+        qt, qv := big_result(q)
+        rt, rv := big_result(r)
+        if qt != tag_int || qv < 0 {
+            return tag_err, message("duration must be nonnegative and fit in the host timer")
+        }
+        ms = qv + if rv > 0 { 1 } else { 0 }
+    }
+    if ms > 4294967294 {
+        return tag_err, message("duration must be nonnegative and fit in the host timer")
+    }
+    raw::ext("Sleep", ms)
+    return tag_err, 0
+}
+
+func hash_seed() (int, int) {
+    g := raw::globals()
+    if raw::load(g.clone(), 48) == 0 {
+        # BCRYPT_USE_SYSTEM_PREFERRED_RNG = 2
+        raw::ext("BCryptGenRandom", 0, g.clone() + 32, 16, 2)
+        raw::store(g.clone(), 48, 1)
+    }
+    s0 := raw::load(g.clone(), 32)
+    s1 := raw::load(g, 40)
+    if s0 < 0 { s0 = 0 - (s0 + 1) }
+    if s1 < 0 { s1 = 0 - (s1 + 1) }
+    return s0 % 4294967291, s1 % 4294967279
+}
+
+func futex_wait(address: int, expected: int) {
+    cmp_buf := raw::alloc(8)
+    raw::store(cmp_buf.clone(), 0, expected)
+    raw::ext("WaitOnAddress", address, cmp_buf.clone(), 8, 4294967295)
+    raw::free(cmp_buf, 8)
+}
+
+func futex_wake_all(address: int) {
+    raw::ext("WakeByAddressAll", address)
+}
+
+func os_alloc_stack(size: int) int {
+    return 0
+}
+
+func os_free_stack(address: int, size: int) {
+}
+
+func slice_str(
+    data_tag:  int,
+    data:      int,
+    start_tag: int,
+    start:     int,
+    len_tag:   int,
+    length:    int
+) (int, int, int, int) {
+    list := data
+    if data_tag == tag_ref { list = raw::load(list, 8) }
+    total := raw::load(list.clone(), 8)
+    if start < 0 || length < 0 || start + length > total {
+        return tag_str, new_str(0), tag_bool, 0
+    }
+    if is_packed_list(list.clone()) {
+        if !valid_utf8(list.clone() + 32 + start.clone(), length.clone()) {
+            return tag_str, new_str(0), tag_bool, 0
+        }
+        return tag_str, str_from(list + 32 + start, length), tag_bool, 1
+    }
+    out := new_str(length.clone())
+    off := 40 + 16 * start
+    for i := 0; i < length; i = i + 1 {
+        raw::store_byte(out.clone(), 16 + i.clone(), raw::load(list.clone(), off.clone()))
+        off = off + 16
+    }
+    if !valid_utf8(out.clone() + 16, length) {
+        raw::release(tag_str, out)
+        return tag_str, new_str(0), tag_bool, 0
+    }
+    return tag_str, out, tag_bool, 1
+}
+
+func emit_patched_elf(
+    prefix_tag:  int,
+    prefix_path: int,
+    hdr_tag:     int,
+    hdr_list:    int,
+    entry_tag:   int,
+    entry_list:  int,
+    offs_tag:    int,
+    offs_list:   int,
+    words_tag:   int,
+    words_list:  int,
+    out_tag:     int,
+    out_path:    int
+) (int, int) {
+    return tag_err, message("emit_patched_elf unsupported on windows")
+}
+
+# ---------------------------------------------------------------------------
+# Phase 5: monotonic clock, host/rand, host/math, and clean S4 stubs for
+# Linux-primary host/os & host/net hooks so cross-target compilation stays green.
+
+func monotonic_ns() (int, int, int, int) {
+    return now_ns()
+}
+
+func env_get(name_tag: int, name: int) (int, int, int, int) {
+    return tag_opt, 0, tag_err, message("host/os::env_get unsupported on windows")
+}
+
+func env_list() (int, int, int, int) {
+    return tag_list, new_list(0), tag_err, message("host/os::env_list unsupported on windows")
+}
+
+func fd_open(
+    path_tag:  int,
+    path:      int,
+    flags_tag: int,
+    flags:     int,
+    mode_tag:  int,
+    mode:      int
+) (int, int, int, int) {
+    return tag_int, -1, tag_err, message("host/os::fd_open unsupported on windows")
+}
+
+func fd_read(fd_tag: int, fd: int, max_tag: int, max_len: int) (int, int, int, int) {
+    return tag_list, new_list(0), tag_err, message("host/os::fd_read unsupported on windows")
+}
+
+func fd_write(fd_tag: int, fd: int, data_tag: int, data: int) (int, int, int, int) {
+    return tag_int, 0, tag_err, message("host/os::fd_write unsupported on windows")
+}
+
+func fd_seek(
+    fd_tag:  int,
+    fd:      int,
+    off_tag: int,
+    off:     int,
+    wh_tag:  int,
+    whence:  int
+) (int, int, int, int) {
+    return tag_int, 0, tag_err, message("host/os::fd_seek unsupported on windows")
+}
+
+func fd_close(fd_tag: int, fd: int) (int, int) {
+    return tag_err, message("host/os::fd_close unsupported on windows")
+}
+
+func fd_stat_size(fd_tag: int, fd: int) (int, int, int, int) {
+    return tag_int, 0, tag_err, message("host/os::fd_stat_size unsupported on windows")
+}
+
+func file_size(path_tag: int, path: int) (int, int, int, int) {
+    return tag_int, 0, tag_err, message("host/os::file_size unsupported on windows")
+}
+
+func chdir(path_tag: int, path: int) (int, int) {
+    return tag_err, message("host/os::chdir unsupported on windows")
+}
+
+func pid() (int, int) {
+    return tag_int, 0
+}
+
+func write_bytes(path_tag: int, path: int, data_tag: int, data: int) (int, int) {
+    return tag_err, message("host/os::write_bytes unsupported on windows")
+}
+
+func tcp_listen(
+    ip_tag:   int,
+    ip:       int,
+    port_tag: int,
+    port:     int,
+    back_tag: int,
+    backlog:  int
+) (int, int, int, int, int, int) {
+    return tag_int, -1, tag_int, 0, tag_err, message("host/net::tcp_listen unsupported on windows")
+}
+
+func tcp_accept(fd_tag: int, fd: int) (int, int, int, int, int, int, int, int) {
+    return tag_int, -1, tag_str, new_str(0), tag_int, 0, tag_err,
+            message("host/net::tcp_accept unsupported on windows")
+}
+
+func tcp_connect(ip_tag: int, ip: int, port_tag: int, port: int) (int, int, int, int) {
+    return tag_int, -1, tag_err, message("host/net::tcp_connect unsupported on windows")
+}
+
+func udp_bind(ip_tag: int, ip: int, port_tag: int, port: int) (int, int, int, int, int, int) {
+    return tag_int, -1, tag_int, 0, tag_err, message("host/net::udp_bind unsupported on windows")
+}
+
+func udp_send_to(
+    fd_tag:   int,
+    fd:       int,
+    ip_tag:   int,
+    ip:       int,
+    port_tag: int,
+    port:     int,
+    data_tag: int,
+    data:     int
+) (int, int, int, int) {
+    return tag_int, 0, tag_err, message("host/net::udp_send_to unsupported on windows")
+}
+
+func udp_recv_from(
+    fd_tag:  int,
+    fd:      int,
+    max_tag: int,
+    max_len: int
+) (int, int, int, int, int, int, int, int) {
+    return tag_list, new_list(0), tag_str, new_str(0), tag_int, 0, tag_err,
+            message("host/net::udp_recv_from unsupported on windows")
+}
+
+func unix_connect(path_tag: int, path: int) (int, int, int, int) {
+    return tag_int, -1, tag_err, message("host/net::unix_connect unsupported on windows")
+}
+
+func sock_read(fd_tag: int, fd: int, max_tag: int, max_len: int) (int, int, int, int) {
+    return tag_list, new_list(0), tag_err, message("host/net::sock_read unsupported on windows")
+}
+
+func sock_write(fd_tag: int, fd: int, data_tag: int, data: int) (int, int, int, int) {
+    return tag_int, 0, tag_err, message("host/net::sock_write unsupported on windows")
+}
+
+func sock_poll(
+    fd_tag:  int,
+    fd:      int,
+    ev_tag:  int,
+    events:  int,
+    to_tag:  int,
+    timeout: int
+) (int, int, int, int) {
+    return tag_int, 0, tag_err, message("host/net::sock_poll unsupported on windows")
+}
+
+func sock_poll_many(
+    fds_tag: int,
+    fds:     int,
+    evs_tag: int,
+    evs:     int,
+    to_tag:  int,
+    timeout: int
+) (int, int, int, int) {
+    return tag_list, new_list(0), tag_err,
+            message("host/net::sock_poll_many unsupported on windows")
+}
+
+func sock_close(fd_tag: int, fd: int) (int, int) {
+    return tag_err, message("host/net::sock_close unsupported on windows")
+}
+
+func sock_shutdown(fd_tag: int, fd: int, how_tag: int, how: int) (int, int) {
+    return tag_err, message("host/net::sock_shutdown unsupported on windows")
+}
+
+func sock_set_nonblock(fd_tag: int, fd: int, nb_tag: int, nb: int) (int, int) {
+    return tag_err, message("host/net::sock_set_nonblock unsupported on windows")
+}
+
+func epoll_create() (int, int, int, int) {
+    return tag_int, -1, tag_err, message("host/net::epoll_create unsupported on windows")
+}
+
+func epoll_ctl(
+    ep_tag:  int,
+    epfd:    int,
+    op_tag:  int,
+    op:      int,
+    fd_tag:  int,
+    fd:      int,
+    ev_tag:  int,
+    events:  int,
+    tok_tag: int,
+    token:   int
+) (int, int) {
+    return tag_err, message("host/net::epoll_ctl unsupported on windows")
+}
+
+func epoll_wait(
+    ep_tag:     int,
+    epfd:       int,
+    max_tag:    int,
+    max_events: int,
+    to_tag:     int,
+    timeout_ms: int
+) (int, int, int, int, int, int) {
+    return tag_list, new_list(0), tag_list, new_list(0), tag_err,
+            message("host/net::epoll_wait unsupported on windows")
+}
+
+func tcp_accept_nb(fd_tag: int, fd: int) (int, int, int, int, int, int, int, int, int, int) {
+    return tag_int, -1, tag_str, new_str(0), tag_int, 0, tag_bool, 0, tag_err,
+            message("host/net::tcp_accept_nb unsupported on windows")
+}
+
+func sock_read_nb(fd_tag: int, fd: int, max_tag: int, max_len: int) (int, int, int, int, int, int) {
+    return tag_list, new_byte_list(0), tag_bool, 0, tag_err,
+            message("host/net::sock_read_nb unsupported on windows")
+}
+
+func sock_write_nb(fd_tag: int, fd: int, data_tag: int, data: int) (int, int, int, int, int, int) {
+    return tag_int, 0, tag_bool, 0, tag_err,
+            message("host/net::sock_write_nb unsupported on windows")
+}
+
+func fill_bytes(count_tag: int, count: int) (int, int, int, int) {
+    if count_tag == tag_big || count < 0 || count > 1048576 {
+        return tag_list, new_byte_list(0), tag_err, message("random byte count out of range")
+    }
+    if count == 0 { return tag_list, new_byte_list(0), tag_err, 0 }
+    buf := raw::alloc(count.clone() + 1)
+    res := win_u32(raw::ext("BCryptGenRandom", 0, buf.clone(), count.clone(), 2))
+    if res != 0 {
+        raw::free(buf, count + 1)
+        return tag_list, new_byte_list(0), tag_err, message("BCryptGenRandom failed")
+    }
+    out := byte_list_from_raw(buf.clone(), count)
+    raw::free(buf, count + 1)
+    return tag_list, out, tag_err, 0
+}
+
+func float_to_bits(x_tag: int, x: int) (int, int) {
+    lo := raw::bit_and(x.clone(), 4294967295)
+    hi := raw::bit_and(raw::bit_shr(x, 32), 4294967295)
+    return u64_result(hi, lo)
+}
+
+func from_utf8(data_tag: int, data: int) (int, int, int, int) {
+    length := raw::load(data.clone(), 8)
+    st, sv, bt, ok := slice_str(data_tag, data, tag_int, 0, tag_int, length)
+    if ok == 0 {
+        raw::release(st, sv)
+        return tag_str, new_str(0), tag_err, message("stream did not contain valid UTF-8")
+    }
+    return st, sv, tag_err, 0
+}
+
+func bits_to_float(b_tag: int, b: int) (int, int) {
+    if b_tag == tag_int { return tag_float, b }
+    if b_tag != tag_big { return tag_float, 0 }
+    l0  := limb(b.clone(), 0)
+    l1  := limb(b.clone(), 1)
+    l2  := raw::bit_and(limb(b.clone(), 2), 15)
+    mag := raw::bit_or(l0, raw::bit_or(raw::bit_shl(l1, 30), raw::bit_shl(l2, 60)))
+    if negative_big(b) { mag = 0 - mag }
+    return tag_float, mag
+}
+
+func int_to_float(n_tag: int, n: int) (int, int) {
+    if n_tag == tag_big {
+        block := builder()
+        render_into(block.clone(), n_tag, n)
+        bits, ok := parse_float_bytes(raw::load(block.clone(), 0), raw::load(block.clone(), 8))
+        raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        if !ok { return tag_float, 0 }
+        return tag_float, bits
+    }
+    if n == 0 { return tag_float, 0 }
+    min_i64 := raw::bit_shl(1, 63)
+    if n == min_i64 {
+        return tag_float, raw::bit_or(min_i64, raw::bit_shl(1086, 52))
+    }
+    neg := n < 0
+    mag := if neg { 0 - n } else { n }
+    msb := 0
+    for bit := 62; bit >= 0; bit = bit - 1 {
+        if raw::bit_and(raw::bit_shr(mag.clone(), bit.clone()), 1) != 0 {
+            msb = bit
+            break
+        }
+    }
+    exp  := 1023 + msb.clone()
+    frac := 0
+    if msb <= 52 {
+        frac = raw::bit_shl(mag - raw::bit_shl(1, msb.clone()), 52 - msb)
+    } else {
+        shift   := msb - 52
+        shifted := raw::bit_shr(mag.clone(), shift.clone())
+        rem     := raw::bit_and(mag, raw::bit_shl(1, shift.clone()) - 1)
+        half    := raw::bit_shl(1, shift - 1)
+        if rem > half || (rem == half && raw::bit_and(shifted.clone(), 1) == 1) {
+            shifted = shifted + 1
+        }
+        if shifted >= 9007199254740992 {
+            shifted = raw::bit_shr(shifted, 1)
+            exp = exp + 1
+        }
+        frac = shifted - 4503599627370496
+    }
+    bits := raw::bit_or(raw::bit_shl(exp, 52), frac)
+    if neg { bits = raw::bit_or(bits, min_i64) }
+    return tag_float, bits
+}
+
+func float_to_int(x_tag: int, x: int) (int, int, int, int) {
+    sign     := raw::bit_and(raw::bit_shr(x.clone(), 63), 1)
+    exp_bits := raw::bit_and(raw::bit_shr(x.clone(), 52), 2047)
+    frac     := raw::bit_and(x, 4503599627370495)
+    if exp_bits == 2047 {
+        return tag_int, 0, tag_err, message("cannot convert NaN or infinity to int")
+    }
+    exp := exp_bits - 1023
+    if exp < 0 { return tag_int, 0, tag_err, 0 }
+    sig := raw::bit_or(4503599627370496, frac.clone())
+    if exp <= 52 {
+        mag := raw::bit_shr(sig, 52 - exp)
+        val := if sign == 1 { 0 - mag } else { mag }
+        return tag_int, val, tag_err, 0
+    }
+    if exp <= 62 {
+        mag := raw::bit_shl(sig, exp - 52)
+        val := if sign == 1 { 0 - mag } else { mag }
+        return tag_int, val, tag_err, 0
+    }
+    if exp == 63 && sign == 1 && frac == 0 {
+        return tag_int, raw::bit_shl(1, 63), tag_err, 0
+    }
+    cur_t := tag_int
+    cur_v := sig
+    rem   := exp - 52
+    for rem > 0 {
+        step := if rem > 30 { 30 } else { rem.clone() }
+        nt, nv := big_mul(cur_t.clone(), cur_v.clone(), tag_int, raw::bit_shl(1, step.clone()))
+        if cur_t == tag_big { raw::release(tag_big, cur_v) }
+        cur_t = nt
+        cur_v = nv
+        rem = rem - step
+    }
+    if sign == 1 {
+        nt, nv := big_neg(cur_t.clone(), cur_v.clone())
+        if cur_t == tag_big { raw::release(tag_big, cur_v) }
+        cur_t = nt
+        cur_v = nv
+    }
+    return cur_t, cur_v, tag_err, 0
+}

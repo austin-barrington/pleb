@@ -1,0 +1,482 @@
+# RFC 9110 / RFC 9112 HTTP/1.1 client and server with keep-alive, chunked transfer, cookies, gzip, and SSE.
+
+import std/bytes
+import std/compress/gzip
+import std/math/bits
+import std/net
+import std/net/url
+import std/sort
+import std/str
+import std/strconv
+
+# Parsed HTTP/1.1 request.
+struct Request {
+    method:  str,
+    target:  str,
+    path:    str,
+    query:   str,
+    version: str,
+    headers: map<str, str>,
+    body:    list<byte>,
+}
+
+# HTTP/1.1 response.
+struct Response {
+    status:  int,
+    headers: map<str, str>,
+    body:    list<byte>,
+}
+
+# Pure helper: validates HTTP status code range (100..599).
+func valid_status(code: int) bool {
+    return code >= 100 && code <= 599
+}
+
+# Pure helper: returns true for 2xx successful HTTP status codes.
+func is_success_status(code: int) bool {
+    return code >= 200 && code <= 299
+}
+
+# Pure helper: returns true for standard HTTP methods.
+func is_safe_method(method: str) bool {
+    return method == "GET" || method == "HEAD" || method == "OPTIONS"
+}
+
+# Pure helper: returns RFC 9110 reason phrase for common HTTP status codes.
+func status_text(code: int) str {
+    if code == 200 { return "OK" }
+    if code == 201 { return "Created" }
+    if code == 204 { return "No Content" }
+    if code == 301 { return "Moved Permanently" }
+    if code == 302 { return "Found" }
+    if code == 304 { return "Not Modified" }
+    if code == 400 { return "Bad Request" }
+    if code == 401 { return "Unauthorized" }
+    if code == 403 { return "Forbidden" }
+    if code == 404 { return "Not Found" }
+    if code == 405 { return "Method Not Allowed" }
+    if code == 413 { return "Payload Too Large" }
+    if code == 429 { return "Too Many Requests" }
+    if code == 500 { return "Internal Server Error" }
+    if code == 502 { return "Bad Gateway" }
+    if code == 503 { return "Service Unavailable" }
+    return "Status"
+}
+
+func crlf() str {
+    return str::cr() + str::newline()
+}
+
+# Looks up an HTTP header case-insensitively (keys are normalized lowercase).
+func header_get(headers: &map<str, str>, name: str) str {
+    found := headers.get(name.to_lower())
+    if found.is_some { return found.value }
+    return ""
+}
+
+# Sets a normalized lowercase HTTP header.
+func header_set(headers: &mut map<str, str>, name: str, value: str) {
+    headers.put(name.to_lower(), value)
+}
+
+# Constructs a plain-text HTTP Response.
+func text_response(status: int, body: str) Response {
+    h: map<str, str>
+    h.put("content-type", "text/plain; charset=utf-8")
+    return Response{status: status, headers: h, body: body.bytes()}
+}
+
+# Constructs a JSON HTTP Response.
+func json_response(status: int, json_body: str) Response {
+    h: map<str, str>
+    h.put("content-type", "application/json; charset=utf-8")
+    return Response{status: status, headers: h, body: json_body.bytes()}
+}
+
+# Constructs an HTML HTTP Response.
+func html_response(status: int, html_body: str) Response {
+    h: map<str, str>
+    h.put("content-type", "text/html; charset=utf-8")
+    return Response{status: status, headers: h, body: html_body.bytes()}
+}
+
+# Compresses a Response body with gzip and sets Content-Encoding: gzip.
+func gzip_response(resp: Response) Response {
+    comp := gzip::compress(resp.body)
+    hdrs := resp.headers
+    hdrs.put("content-encoding", "gzip")
+    return Response{status: resp.status, headers: hdrs, body: comp}
+}
+
+# Formats a Server-Sent Events (SSE) message frame.
+func format_sse(event_name: str, data: str) str {
+    nl  := str::newline()
+    out := ""
+    if event_name != "" { out = out + "event: " + event_name + nl.clone() }
+    for line in str::split_lines(data) {
+        out = out + "data: " + line + nl.clone()
+    }
+    return out + nl
+}
+
+# Parses an HTTP Cookie header ("a=1; b=2") into a map.
+func parse_cookies(cookie_header: str) map<str, str> {
+    out: map<str, str>
+    if cookie_header == "" { return out }
+    for part in cookie_header.split(";") {
+        trimmed := part.trim()
+        eq      := str::index_of(trimmed.clone(), "=")
+        if eq > 0 {
+            out.put(trimmed.slice(0, eq.clone()).trim(),
+                    trimmed.slice(eq + 1, trimmed.len()).trim())
+        }
+    }
+    return out
+}
+
+func find_header_end(buf: &list<byte>) int {
+    n := buf.len()
+    for i := 0; i + 3 < n; i = i + 1 {
+        if buf[i.clone()] == 0x0d && buf[i.clone() + 1] == 0x0a &&
+                buf[i.clone() + 2] == 0x0d && buf[i.clone() + 3] == 0x0a {
+            return i
+        }
+    }
+    return -1
+}
+
+# Parses a raw HTTP/1.1 request byte buffer into a Request struct.
+func parse_request(raw: &list<byte>) (Request, err) {
+    empty := Request{method: "", target: "", path: "", query: "", version: "",
+            headers: map<str, str>{}, body: []}
+    hend := find_header_end(raw)
+    if hend < 0 { return empty, error("http: incomplete request headers") }
+    head_str, herr := bytes::to_str(bytes::slice(raw, 0, hend.clone()))
+    if herr != noerr { return empty, herr }
+    lines := str::split_lines(head_str)
+    if lines.len() == 0 { return empty, error("http: empty request line") }
+    parts := lines[0].split(" ")
+    if parts.len() < 3 { return empty, error("http: malformed request line") }
+    method  := parts[0].clone()
+    target  := parts[1].clone()
+    version := parts[2].clone()
+    qidx    := str::index_of(target.clone(), "?")
+    path    := if qidx >= 0 { target.slice(0, qidx.clone()) } else { target.clone() }
+    query   := if qidx >= 0 { target.slice(qidx + 1, target.len()) } else { "" }
+    headers: map<str, str>
+    for i := 1; i < lines.len(); i = i + 1 {
+        line  := lines[i.clone()].clone()
+        colon := str::index_of(line.clone(), ":")
+        if colon > 0 {
+            k := line.slice(0, colon.clone()).trim().to_lower()
+            v := line.slice(colon + 1, line.len()).trim()
+            headers.put(k, v)
+        }
+    }
+    body := bytes::slice(raw, hend + 4, raw.len())
+    return Request{
+            method: method,
+            target: target,
+            path: path,
+            query: query,
+            version: version,
+            headers: headers,
+            body: body,
+    }, noerr
+}
+
+# Decodes an HTTP/1.1 chunked transfer-encoded body.
+func decode_chunked(raw: &list<byte>) (list<byte>, err) {
+    out: list<byte>
+    pos := 0
+    n   := raw.len()
+    for pos < n {
+        eol := -1
+        for i := pos.clone(); i + 1 < n; i = i + 1 {
+            if raw[i.clone()] == 0x0d && raw[i.clone() + 1] == 0x0a {
+                eol = i
+                break
+            }
+        }
+        if eol < 0 { return [], error("http: truncated chunk size line") }
+        sz_str, serr := bytes::to_str(bytes::slice(raw, pos, eol.clone()))
+        if serr != noerr { return [], serr }
+        semi  := str::index_of(sz_str.clone(), ";")
+        hex_s := if semi >= 0 { sz_str.slice(0, semi).trim() } else { sz_str.trim() }
+        csize, cerr := strconv::parse_int(hex_s, 16)
+        if cerr != noerr || csize < 0 { return [], error("http: invalid chunk size") }
+        pos = eol + 2
+        if csize == 0 { return out, noerr }
+        if pos + csize + 2 > n { return [], error("http: truncated chunk payload") }
+        for i := 0; i < csize; i = i + 1 { out.push(raw[pos.clone() + i.clone()].clone()) }
+        pos = pos + csize + 2
+    }
+    return [], error("http: missing terminating zero chunk")
+}
+
+# Reads one complete HTTP/1.1 request from a TcpConn (supporting Content-Length and keep-alive buffer).
+func read_request(conn: &net::TcpConn, leftover: &mut list<byte>) (Request, bool, err) {
+    empty := Request{method: "", target: "", path: "", query: "", version: "",
+            headers: map<str, str>{}, body: []}
+    buf := leftover.clone()
+    leftover.reverse()
+    for leftover.len() > 0 { leftover.pop() }
+    hend := find_header_end(&buf)
+    for hend < 0 {
+        if buf.len() > 65536 { return empty, false, error("http: request headers exceed 64 KiB") }
+        chunk, rerr := net::tcp_read(conn, 8192)
+        if rerr != noerr { return empty, false, rerr }
+        if chunk.len() == 0 {
+            if buf.len() == 0 { return empty, false, noerr }
+            return empty, false, error("http: unexpected EOF in request headers")
+        }
+        for b in chunk { buf.push(b) }
+        hend = find_header_end(&buf)
+    }
+    head_only := bytes::slice(&buf, 0, hend.clone() + 4)
+    req, perr := parse_request(&head_only)
+    if perr != noerr { return empty, false, perr }
+    cl_str  := header_get(&req.headers, "content-length")
+    body_at := hend + 4
+    want_cl := 0
+    if cl_str != "" {
+        parsed, cerr := strconv::atoi(cl_str)
+        if cerr != noerr || parsed < 0 || parsed > 16777216 {
+            return empty, false, error("http: invalid Content-Length")
+        }
+        want_cl = parsed
+    }
+    for buf.len() < body_at + want_cl {
+        chunk, rerr := net::tcp_read(conn, 16384)
+        if rerr != noerr { return empty, false, rerr }
+        if chunk.len() == 0 { return empty, false, error("http: unexpected EOF in request body") }
+        for b in chunk { buf.push(b) }
+    }
+    req.body = bytes::slice(&buf, body_at.clone(), body_at.clone() + want_cl.clone())
+    rem_off := body_at + want_cl
+    for i := rem_off; i < buf.len(); i = i + 1 { leftover.push(buf[i.clone()].clone()) }
+    return req, true, noerr
+}
+
+# Serializes an HTTP/1.1 Response into wire bytes with Content-Length and deterministic header order.
+func format_response(resp: &Response, keep_alive: bool) list<byte> {
+    sep := crlf()
+    lines: list<str> = ["HTTP/1.1 " + resp.status.to_str() + " " + status_text(resp.status.clone())]
+    hdrs := resp.headers.clone()
+    hdrs.put("content-length", resp.body.len().to_str())
+    if !hdrs.get("connection").is_some {
+        hdrs.put("connection", if keep_alive { "keep-alive" } else { "close" })
+    }
+    for k in sort::strs(hdrs.keys()) {
+        vopt := hdrs.get(k.clone())
+        if vopt.is_some { lines.push(k + ": " + vopt.value) }
+    }
+    head := str::join(sep.clone(), lines) + sep.clone() + sep
+    out  := head.bytes()
+    for i := 0; i < resp.body.len(); i = i + 1 { out.push(resp.body[i.clone()].clone()) }
+    return out
+}
+
+# Writes a serialized HTTP/1.1 Response to conn.
+func write_response(conn: &net::TcpConn, resp: &Response, keep_alive: bool) err {
+    wire := format_response(resp, keep_alive)
+    return net::tcp_write_all(conn, &wire)
+}
+
+# Returns true when an HTTP/1.1 request allows persistent keep-alive connections.
+func wants_keep_alive(req: &Request) bool {
+    conn_hdr := header_get(&req.headers, "connection").to_lower()
+    if conn_hdr == "close" { return false }
+    if req.version == "HTTP/1.0" { return conn_hdr == "keep-alive" }
+    return true
+}
+
+# Formats an outbound HTTP/1.1 client request.
+func format_request(
+    method:     str,
+    host_hdr:   str,
+    path_query: str,
+    headers:    &map<str, str>,
+    body:       &list<byte>
+) list<byte> {
+    sep := crlf()
+    lines: list<str> = [method + " " + path_query + " HTTP/1.1"]
+    hdrs := headers.clone()
+    if !hdrs.get("host").is_some { hdrs.put("host", host_hdr) }
+    if !hdrs.get("connection").is_some { hdrs.put("connection", "close") }
+    if body.len() > 0 && !hdrs.get("content-length").is_some {
+        hdrs.put("content-length", body.len().to_str())
+    }
+    for k in sort::strs(hdrs.keys()) {
+        vopt := hdrs.get(k.clone())
+        if vopt.is_some { lines.push(k + ": " + vopt.value) }
+    }
+    head := str::join(sep.clone(), lines) + sep.clone() + sep
+    out  := head.bytes()
+    for i := 0; i < body.len(); i = i + 1 { out.push(body[i.clone()].clone()) }
+    return out
+}
+
+# Parses an HTTP/1.1 response from raw wire bytes (handling Content-Length and chunked transfer).
+func parse_response(raw: &list<byte>) (Response, err) {
+    empty := Response{status: 0, headers: map<str, str>{}, body: []}
+    hend  := find_header_end(raw)
+    if hend < 0 { return empty, error("http: incomplete response headers") }
+    head_str, herr := bytes::to_str(bytes::slice(raw, 0, hend.clone()))
+    if herr != noerr { return empty, herr }
+    lines := str::split_lines(head_str)
+    if lines.len() == 0 { return empty, error("http: empty status line") }
+    parts := lines[0].split(" ")
+    if parts.len() < 2 { return empty, error("http: malformed status line") }
+    status, serr := strconv::atoi(parts[1].clone())
+    if serr != noerr || !valid_status(status.clone()) {
+        return empty, error("http: invalid response status code")
+    }
+    headers: map<str, str>
+    for i := 1; i < lines.len(); i = i + 1 {
+        line  := lines[i.clone()].clone()
+        colon := str::index_of(line.clone(), ":")
+        if colon > 0 {
+            headers.put(line.slice(0, colon.clone()).trim().to_lower(),
+                    line.slice(colon + 1, line.len()).trim())
+        }
+    }
+    raw_body := bytes::slice(raw, hend + 4, raw.len())
+    te       := header_get(&headers, "transfer-encoding").to_lower()
+    body     := raw_body
+    if te.contains("chunked") {
+        dec, derr := decode_chunked(&body)
+        if derr != noerr { return empty, derr }
+        body = dec
+    }
+    ce := header_get(&headers, "content-encoding").to_lower()
+    if ce == "gzip" && body.len() > 0 {
+        unz, zerr := gzip::decompress(body)
+        if zerr != noerr { return empty, zerr }
+        body = unz
+    }
+    return Response{status: status, headers: headers, body: body}, noerr
+}
+
+func close_tcp_err(conn: &mut net::TcpConn, problem: err) err {
+    cerr := net::tcp_close(conn)
+    if cerr != noerr { return problem }
+    return problem
+}
+
+# Performs an HTTP/1.1 request to raw_url (http://host:port/path?query) and returns the Response.
+func do_request(
+    method:  str,
+    raw_url: str,
+    headers: map<str, str>,
+    body:    list<byte>
+) (Response, err) {
+    empty := Response{status: 0, headers: map<str, str>{}, body: []}
+    u, uerr := url::parse(raw_url)
+    if uerr != noerr { return empty, uerr }
+    if u.scheme != "http" { return empty, error("http: unsupported scheme %s", u.scheme) }
+    port := if u.port > 0 { u.port } else { 80 }
+    conn, cerr := net::dial_tcp(u.host.clone(), port.clone())
+    if cerr != noerr { return empty, cerr }
+    target := if u.path == "" { "/" } else { u.path }
+    if u.query != "" { target = target + "?" + u.query }
+    host_hdr := if port == 80 { u.host } else { u.host + ":" + port.to_str() }
+    wire     := format_request(method, host_hdr, target, &headers, &body)
+    werr     := net::tcp_write_all(&conn, &wire)
+    if werr != noerr { return empty, close_tcp_err(&mut conn, werr) }
+    resp_buf: list<byte>
+    for {
+        chunk, rerr := net::tcp_read(&conn, 16384)
+        if rerr != noerr { return empty, close_tcp_err(&mut conn, rerr) }
+        if chunk.len() == 0 { break }
+        for b in chunk { resp_buf.push(b) }
+    }
+    clerr := net::tcp_close(&mut conn)
+    if clerr != noerr { return empty, clerr }
+    return parse_response(&resp_buf)
+}
+
+# Performs an HTTP/1.1 GET request.
+func get(raw_url: str) (Response, err) {
+    return do_request("GET", raw_url, map<str, str>{}, [])
+}
+
+# Performs an HTTP/1.1 POST request with Content-Type and body.
+func post(raw_url: str, content_type: str, body: list<byte>) (Response, err) {
+    h: map<str, str>
+    h.put("content-type", content_type)
+    return do_request("POST", raw_url, h, body)
+}
+
+law status_code_bounds {
+    valid_status(100) && valid_status(200) && valid_status(404) && valid_status(599) &&
+            !valid_status(99) && !valid_status(600)
+}
+proof {
+    done
+}
+
+law success_status_range {
+    is_success_status(200) && is_success_status(201) && is_success_status(204) &&
+            is_success_status(299) && !is_success_status(199) && !is_success_status(300)
+}
+proof {
+    done
+}
+
+law success_implies_valid_status {
+    for c: int: if is_success_status(c) {
+        if c >= 100 { if c <= 599 { valid_status(c) } else { true } } else { true }
+    } else { true }
+}
+proof {
+    case c < 200 {
+        done
+    }
+    case c >= 200 {
+        case c > 299 {
+            done
+        }
+        case c <= 299 {
+            case c < 100 {
+                done
+            }
+            case c >= 100 {
+                case c > 599 {
+                    done
+                }
+                case c <= 599 {
+                    done
+                }
+            }
+        }
+    }
+}
+
+law safe_methods_readonly {
+    is_safe_method("GET") && is_safe_method("HEAD") && is_safe_method("OPTIONS") &&
+            !is_safe_method("POST") && !is_safe_method("DELETE")
+}
+proof {
+    done
+}
+
+law status_text_standard {
+    status_text(200) == "OK" && status_text(404) == "Not Found" &&
+            status_text(500) == "Internal Server Error"
+}
+proof {
+    done
+}
+
+law status_invalid_lt_100 {
+    for c: int: if c < 100 { !valid_status(c) } else { true }
+}
+proof {
+    case c < 100 {
+        done
+    }
+    case c >= 100 {
+        done
+    }
+}

@@ -1,0 +1,251 @@
+# This front end returns concrete token tuples for use across RC module boundaries.
+# Spans are half-open UTF-8 byte offsets into the source.
+const keywords = ["break", "case", "choice", "const", "continue", "done", "else", "error", "false",
+        "for", "func", "if", "import", "in", "law", "match", "mut", "noerr", "proof", "return",
+        "struct", "true", "type"]
+const pairs = [":=", "==", "=>", "->", "!=", "<=", ">=", "&&", "||", "::"]
+
+func at(bytes: &list<byte>, cursor: int) byte {
+    next := bytes.get(cursor)
+    if next.is_some { return next.value }
+    return 0x00
+}
+
+func letter(value: byte) bool {
+    return (value >= 0x41 && value <= 0x5a) || (value >= 0x61 && value <= 0x7a)
+}
+
+func digit(value: byte) bool {
+    return value >= 0x30 && value <= 0x39
+}
+
+func word_char(value: byte) bool {
+    return letter(value.clone()) || digit(value.clone()) || value == 0x5f
+}
+
+func digits(bytes: &list<byte>, cursor: int) int {
+    end := cursor
+    for digit(at(bytes, end.clone())) { end = end + 1 }
+    return end
+}
+
+func hex_digit(value: byte) bool {
+    return digit(value.clone()) || (value >= 0x41 && value <= 0x46) || (value >= 0x61 && value <=
+            0x66)
+}
+
+func numeric_end(bytes: &list<byte>, start: int, leading_dot: bool) (int, err) {
+    # The caller has already recognized a decimal digit or the leading dot.
+    end := start + 1
+    if at(bytes, start.clone()) == 0x30 && at(bytes, start + 1) == 0x78 {
+        end = start + 2
+        for hex_digit(at(bytes, end.clone())) { end = end + 1 }
+        if end == start + 2 || word_char(at(bytes, end.clone())) {
+            return end.clone(), error("E305 %d..%d malformed numeric literal ⇒ supply digits in the literal or exponent", start, end)
+        }
+        return end, noerr
+    }
+    end = digits(bytes, end.clone())
+    if !leading_dot && at(bytes, end.clone()) == 0x2e && digit(at(bytes, end + 1)) {
+        end = digits(bytes, end + 1)
+    }
+    exponent := at(bytes, end.clone())
+    if exponent == 0x65 || exponent == 0x45 {
+        end = end + 1
+        sign := at(bytes, end.clone())
+        if sign == 0x2b || sign == 0x2d { end = end + 1 }
+        exponent_start := end.clone()
+        end = digits(bytes, end.clone())
+        if end == exponent_start {
+            return end.clone(), error("E305 %d..%d malformed numeric literal ⇒ supply digits in the literal or exponent", start, end)
+        }
+    }
+    tail := at(bytes, end.clone())
+    if letter(tail.clone()) || tail == 0x5f {
+        return end.clone(), error("E305 %d..%d malformed numeric literal ⇒ supply digits in the literal or exponent", start, end)
+    }
+    return end, noerr
+}
+
+func quoted_stop(bytes: &list<byte>, first: int) int {
+    end := first
+    for end < bytes.len() {
+        value := at(bytes, end.clone())
+        if value == 0x22 || value == 0x0a || value == 0x0d { break }
+        if value == 0x5c {
+            next := at(bytes, end + 1)
+            if next != 0x5c && next != 0x22 { break }
+            end = end + 2
+        } else {
+            end = end + 1
+        }
+    }
+    return end
+}
+
+func string_end(bytes: &list<byte>, start: int) (int, err) {
+    end := quoted_stop(bytes, start + 1)
+    value := at(bytes, end.clone())
+    if value == 0x22 { return end + 1, noerr }
+    if value == 0x5c {
+        return end.clone(), error("E302 %d..%d unsupported string escape ⇒ escape only double quotes and backslashes", end.clone(), end + 1)
+    }
+    return end.clone(), error("E301 %d..%d string literal lacks closing quote ⇒ close the string with a double quote", start, end)
+}
+
+func comment_end(bytes: &list<byte>, first: int) (int, err) {
+    end := first
+    for end < bytes.len() {
+        value := at(bytes, end.clone())
+        if value == 0x09 || value == 0x0a || value == 0x0d { break }
+        end = end + 1
+    }
+    if at(bytes, end.clone()) == 0x09 {
+        return end.clone(), error("E306 %d..%d tab where space expected ⇒ replace the tab with spaces", end.clone(), end + 1)
+    }
+    return end, noerr
+}
+
+func ends_expression(kind: str, text: str) bool {
+    return kind == "word" || kind == "number" || kind == "string" ||
+            [")", "]", "}", "true", "false", "noerr"].contains(text)
+}
+
+func lexeme(
+    source:           str,
+    bytes:            &list<byte>,
+    start:            int,
+    after_expression: bool,
+    after_dot:        bool
+) (str, int, err) {
+    value  := at(bytes, start.clone())
+    end    := start + 1
+    if value == 0x20 { return "space", end, noerr }
+    if value == 0x09 { return "", end.clone(), error("E306 %d..%d tab where space expected ⇒ replace the tab with spaces", start, end) }
+    if value == 0x0a { return "newline", end, noerr }
+    if value == 0x0d && at(bytes, end.clone()) == 0x0a { return "newline", end + 1, noerr }
+    if value == 0x23 {
+        finish, problem := comment_end(bytes, end)
+        return "comment", finish, problem
+    }
+    if value == 0x22 {
+        finish, problem := string_end(bytes, start)
+        return "string", finish, problem
+    }
+    if letter(value.clone()) {
+        for word_char(at(bytes, end.clone())) { end = end + 1 }
+        kind := if keywords.clone().contains(source.slice(start, end.clone())) { "keyword" } else { "word" }
+        return kind, end, noerr
+    }
+    if digit(value.clone()) || (value == 0x2e && digit(at(bytes, end.clone())) &&
+            !after_expression) {
+        if digit(value.clone()) && after_dot { return "number", digits(bytes, end), noerr }
+        finish, problem := numeric_end(bytes, start, value == 0x2e)
+        return "number", finish, problem
+    }
+    if value < 0x80 && "()[]{}.,;+-*/%:=!<>&|".contains(source.slice(start.clone(), end.clone())) {
+        next := at(bytes, end.clone())
+        if next < 0x80 && end < bytes.len() && pairs.clone().contains(source.slice(start.clone(),
+                end + 1)) {
+            return "symbol", end + 1, noerr
+        }
+        if value == 0x7c {
+            return "", end.clone(), error("E302 %d..%d unexpected character '|' ⇒ use || for logical or", start, end)
+        }
+        return "symbol", end, noerr
+    }
+    for at(bytes, end.clone()) >= 0x80 && at(bytes, end.clone()) <= 0xbf { end = end + 1 }
+    return "", end.clone(), error("E302 %d..%d unexpected character %s ⇒ remove the character or put it inside a string",
+            start.clone(), end.clone(), character_debug(source.slice(start, end)))
+}
+
+# A character as Rust's `{:?}` shows it: quoted, with quotes, backslashes and
+# control characters escaped.
+func character_debug(text: str) str {
+    if text == "'" { return "'\\''" }
+    if text == "\\" { return "'\\\\'" }
+    bytes := text.bytes()
+    if bytes.len() == 1 {
+        value := at(&bytes, 0)
+        if value < 0x20 || value == 0x7f {
+            # Bytes have no conversion to int, so count up to the value.
+            code := 0
+            for remaining := value; remaining > 0x00; remaining = remaining - 0x01 { code = code + 1 }
+            return "'\\u{" + hex(code) + "}'"
+        }
+    }
+    return "'" + text + "'"
+}
+
+func hex(value: int) str {
+    digits := "0123456789abcdef"
+    if value < 16 { return digits.slice(value.clone(), value + 1) }
+    high := value / 16
+    low := value % 16
+    return digits.slice(high.clone(), high + 1) + digits.slice(low.clone(), low + 1)
+}
+
+func tokenize(source: str, imports_only: bool) (list<(str, str, int, int)>, err) {
+    bytes := source.bytes()
+    tokens: list<(str, str, int, int)>
+    after_expression := false
+    after_dot        := false
+    cursor           := 0
+    line_start       := true
+    for cursor < bytes.len() {
+        start := cursor.clone()
+        kind, end, problem := lexeme(source.clone(), &bytes, start.clone(), after_expression.clone(),
+                after_dot.clone())
+        if problem != noerr { return [], problem }
+        cursor = end
+        if kind == "space" { continue }
+        text := source.slice(start.clone(), cursor.clone())
+        if imports_only && line_start && kind != "newline" && kind != "comment" && text !=
+                "import" {
+            cursor = start
+            break
+        }
+        line_start = kind == "newline" || (line_start && kind == "comment")
+        tokens.push((kind.clone(), text.clone(), start, cursor.clone()))
+        after_dot = text == "."
+        after_expression = ends_expression(kind, text)
+    }
+    tokens.push(("eof", "", cursor.clone(), cursor))
+    return tokens, noerr
+}
+
+func lex(source: str) (list<(str, str, int, int)>, err) {
+    return tokenize(source, false)
+}
+
+func import_tokens(source: str) (list<(str, str, int, int)>, err) {
+    return tokenize(source, true)
+}
+
+type Token = (str, str, int, int)
+
+func compact_token_at(tokens: &list<Token>, index: int) Token {
+    token := tokens.get(index)
+    if token.is_some { return token.value }
+    return ("eof", "", 0, 0)
+}
+
+func trivia_kind(kind: str) bool {
+    return kind == "newline" || kind == "comment"
+}
+
+# Retain the first trivia token for diagnostics and the last for
+# preceding-token span checks. The parser only needs the run boundary.
+func compact_trivia(tokens: &list<Token>) list<Token> {
+    result: list<Token>
+    for index := 0; index < tokens.len(); index = index + 1 {
+        token := compact_token_at(tokens, index.clone())
+        if index > 0 && trivia_kind(token.0.clone()) {
+            previous := compact_token_at(tokens, index.clone() - 1)
+            following := compact_token_at(tokens, index.clone() + 1)
+            if trivia_kind(previous.0) && trivia_kind(following.0) { continue }
+        }
+        result.push(token)
+    }
+    return result
+}

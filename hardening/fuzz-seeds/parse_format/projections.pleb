@@ -1,0 +1,2 @@
+func first(p: ((int, int), int)) int { return p.0 .1 }
+const selector = 0 .1

@@ -1,0 +1,279 @@
+Portable control-flow cases from the Rust reference suite.
+=== E003@1:1:4 missing integer return
+func f() int {}
+=== E006@1:1:4 missing fallible return
+func f() err {}
+=== E006@1:1:4 bare fallible return
+func f() err { return }
+=== E006@1:1:4 error before value in return tuple
+func f() (err, int) { return noerr, 1 }
+=== E104@1:1:4 break outside loop
+func f() { break }
+=== E104@1:1:4 continue outside loop
+func f() { continue }
+=== E105@1:37:1 conditional value lacks else
+func f() int { return if true { 1 } }
+=== E302@1:18:4 while spelling
+func f() { while true {} }
+=== E302@1:17:1 loop spelling
+func f() { loop {} }
+=== E106@1:23:3 direct recursion
+func f() int { return f() }
+=== E106@2:23:3 mutual recursion
+func f() int { return g() }
+func g() int { return f() }
+=== E106@2:23:11 recursion via function argument
+func identity(g: func() int) int { return g() }
+func f() int { return identity(f) }
+=== E106@1:44:3 recursion in anonymous function
+func f() int { return (func() int { return f() })() }
+=== E106@1:37:1 recursion via list map
+func f(n: int) int { return [n].map(f)[0] }
+=== ok acyclic function argument
+func step() int { return 1 }
+func call(f: func() int) int { return f() }
+func start(x: int) int { return call(step) + x }
+=== E005@15:5:7 ignored fallible call
+import std/io
+
+func step(x: int) (int, err) {
+    if x < 0 {
+        return x, error("negative input")
+    }
+    return x + 1, noerr
+}
+
+func report(x: int) err {
+    return io::print(x.to_str())
+}
+
+func main() err {
+    step(1)
+}
+=== E005@15:13:7 error handled only on unreachable branch
+import std/io
+
+func step(x: int) (int, err) {
+    if x < 0 {
+        return x, error("negative input")
+    }
+    return x + 1, noerr
+}
+
+func report(x: int) err {
+    return io::print(x.to_str())
+}
+
+func main() err {
+    v, e := step(1)
+    if false { return e }
+    return noerr
+}
+=== E005@15:13:7 overwritten error
+import std/io
+
+func step(x: int) (int, err) {
+    if x < 0 {
+        return x, error("negative input")
+    }
+    return x + 1, noerr
+}
+
+func report(x: int) err {
+    return io::print(x.to_str())
+}
+
+func main() err {
+    v, e := step(1)
+    e = noerr
+    return e
+}
+=== E005@15:13:7 compared but unhandled error
+import std/io
+
+func step(x: int) (int, err) {
+    if x < 0 {
+        return x, error("negative input")
+    }
+    return x + 1, noerr
+}
+
+func report(x: int) err {
+    return io::print(x.to_str())
+}
+
+func main() err {
+    v, e := step(1)
+    e != noerr
+    return noerr
+}
+=== E005@15:13:7 error discarded by tuple projection
+import std/io
+
+func step(x: int) (int, err) {
+    if x < 0 {
+        return x, error("negative input")
+    }
+    return x + 1, noerr
+}
+
+func report(x: int) err {
+    return io::print(x.to_str())
+}
+
+func main() err {
+    pair := step(1)
+    return report(pair.0)
+}
+=== E005@14:1:4 error discarded from direct call projection
+import std/io
+
+func step(x: int) (int, err) {
+    if x < 0 {
+        return x, error("negative input")
+    }
+    return x + 1, noerr
+}
+
+func report(x: int) err {
+    return io::print(x.to_str())
+}
+
+func main() err {
+    return report(step(1).0)
+}
+=== E101@16:12:5 statement after unconditional return
+import std/io
+
+func step(x: int) (int, err) {
+    if x < 0 {
+        return x, error("negative input")
+    }
+    return x + 1, noerr
+}
+
+func report(x: int) err {
+    return io::print(x.to_str())
+}
+
+func main() err {
+    return noerr
+    return noerr
+}
+=== ok guarded error propagation
+import std/io
+
+func step(x: int) (int, err) {
+    if x < 0 {
+        return x, error("negative input")
+    }
+    return x + 1, noerr
+}
+
+func report(x: int) err {
+    return io::print(x.to_str())
+}
+
+func main() err {
+    v, e := step(1)
+    if e != noerr { return e }
+    return report(v)
+}
+=== ok direct error return
+import std/io
+
+func step(x: int) (int, err) {
+    if x < 0 {
+        return x, error("negative input")
+    }
+    return x + 1, noerr
+}
+
+func report(x: int) err {
+    return io::print(x.to_str())
+}
+
+func main() err {
+    v, e := step(1)
+    return e
+}
+=== ok tuple field error propagation
+import std/io
+
+func step(x: int) (int, err) {
+    if x < 0 {
+        return x, error("negative input")
+    }
+    return x + 1, noerr
+}
+
+func report(x: int) err {
+    return io::print(x.to_str())
+}
+
+func main() err {
+    pair := step(1)
+    if pair.1 != noerr { return pair.1 }
+    return report(pair.0)
+}
+=== ok handled call in condition
+import std/io
+
+func step(x: int) (int, err) {
+    if x < 0 {
+        return x, error("negative input")
+    }
+    return x + 1, noerr
+}
+
+func report(x: int) err {
+    return io::print(x.to_str())
+}
+
+func main() err {
+    if report(1) != noerr { return error("report failed") }
+    return noerr
+}
+=== ok errors returned in both branches
+import std/io
+
+func step(x: int) (int, err) {
+    if x < 0 {
+        return x, error("negative input")
+    }
+    return x + 1, noerr
+}
+
+func report(x: int) err {
+    return io::print(x.to_str())
+}
+
+func main() err {
+    if true { return noerr } else { return report(1) }
+}
+=== E106@2:29:5 constant initializer call cycle
+const value = compute()
+func compute() int { return value }
+
+=== ok acyclic constant initializer
+const value = compute()
+func compute() int { return 7 }
+
+=== ok error remains live across loop initialization
+
+func fall() err { return error("failed") }
+func sample() err {
+    e := fall()
+    for i := 0; i < 1; i = i + 1 {}
+    return e
+}
+
+=== E005@5:18:6 unhandled error in loop initializer
+
+func fall() err { return error("failed") }
+func sample() err {
+    e := fall()
+    for inner := fall(); false; {}
+    return e
+}
+

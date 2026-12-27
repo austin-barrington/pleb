@@ -1,0 +1,229 @@
+import std/io
+import std/str
+import std/strconv
+
+# Text formatting, padding, indentation, integer radix helpers, and printing shortcuts.
+
+import host/text
+
+# Pure helper: left-padding column count for centering text of length `len` in `width`.
+func center_left_pad(len: int, width: int) int {
+    if width <= len { return 0 }
+    return (width - len) / 2
+}
+
+# Pure helper: right-padding column count for centering text of length `len` in `width`.
+func center_right_pad(len: int, width: int) int {
+    if width <= len { return 0 }
+    return width - len.clone() - center_left_pad(len, width.clone())
+}
+
+# Pure helper: clamped truncation target length.
+func truncate_len(len: int, max_len: int) int {
+    if max_len <= 0 || len <= 0 { return 0 }
+    if len <= max_len { return len }
+    return max_len
+}
+
+# Left-pads text to width bytes using fill (falling back to spaces for remainder).
+func pad(text: str, width: int, fill: str) str {
+    needed     := width - text.len()
+    fill_width := fill.len()
+    if needed <= 0 || fill_width == 0 {
+        return text
+    }
+    prefix    := fill.repeat(needed / fill_width)
+    remaining := needed % fill_width
+    if remaining > 0 {
+        for character in fill.chars() {
+            size := character.len()
+            if size > remaining {
+                break
+            }
+            prefix = prefix + character
+            remaining = remaining - size
+        }
+    }
+    prefix = prefix + " ".repeat(remaining)
+    return prefix + text
+}
+
+# Indents every non-empty line of message by width spaces.
+func indent(message: str, width: int) str {
+    if width <= 0 {
+        return message
+    }
+    newline := text::newline()
+    prefix  := " ".repeat(width)
+    lines   := message.split(newline.clone())
+    result  := ""
+    for line, index in lines {
+        if index != 0 {
+            result = result + newline
+        }
+        if line.len() > 0 {
+            result = result + prefix + line
+        }
+    }
+    return result
+}
+
+# Centers text within width spaces.
+func center(text: str, width: int) str {
+    lp := center_left_pad(text.len(), width.clone())
+    rp := center_right_pad(text.len(), width)
+    return " ".repeat(lp) + text + " ".repeat(rp)
+}
+
+# Truncates text to at most max_len bytes.
+func truncate(text: str, max_len: int) str {
+    keep := truncate_len(text.len(), max_len)
+    return text.slice(0, keep)
+}
+
+# Formats an integer in lowercase hexadecimal.
+func hex(n: int) str {
+    s, problem := strconv::format_int(n, 16)
+    if problem != noerr { return "0" }
+    return s
+}
+
+# Formats an integer in binary.
+func bin(n: int) str {
+    s, problem := strconv::format_int(n, 2)
+    if problem != noerr { return "0" }
+    return s
+}
+
+# Formats an integer zero-padded to at least width characters.
+func pad_int(n: int, width: int) str {
+    return pad(n.to_str(), width, "0")
+}
+
+# Joins a list of integers with sep.
+func join_ints(sep: str, xs: &list<int>) str {
+    parts: list<str>
+    for i := 0; i < xs.len(); i = i + 1 { parts.push(xs[i.clone()].to_str()) }
+    return str::join(sep, parts)
+}
+
+# Formats key/value pairs as "k1=v1, k2=v2".
+func format_kv(pairs: list<(str, str)>) str {
+    parts: list<str>
+    for kv in pairs { parts.push(kv.0 + "=" + kv.1) }
+    return str::join(", ", parts)
+}
+
+# Prints text followed by a newline to stdout.
+func println(line: str) err {
+    return io::print(line)
+}
+
+# Prints text followed by a newline to stderr.
+func eprintln(line: str) err {
+    return io::eprint(line)
+}
+
+law center_right_pad_exact {
+    for len: int, width: int: if width > len {
+        center_right_pad(len, width) == width - len - center_left_pad(len, width)
+    } else { true }
+}
+proof {
+    case width <= len {
+        done
+    }
+    case width > len {
+        done
+    }
+}
+
+law center_pad_samples {
+    center_left_pad(3, 9) == 3 && center_right_pad(3, 9) == 3 &&
+            center_left_pad(3, 10) == 3 && center_right_pad(3, 10) == 4 &&
+            center_left_pad(10, 5) == 0 && center_right_pad(10, 5) == 0
+}
+proof {
+    done
+}
+
+law center_pad_zero_when_narrow {
+    for len: int, width: int: if width <= len {
+        center_left_pad(len, width) == 0 && center_right_pad(len, width) == 0
+    } else { true }
+}
+proof {
+    case width <= len {
+        done
+    }
+    case width > len {
+        done
+    }
+}
+
+law truncate_len_bounds {
+    for len: int, max_len: int: if len >= 0 {
+        if max_len >= 0 {
+            truncate_len(len, max_len) >= 0 &&
+                    truncate_len(len, max_len) <= len && truncate_len(len, max_len) <= max_len
+        } else { true }
+    } else { true }
+}
+proof {
+    case len < 0 {
+        done
+    }
+    case len >= 0 {
+        case max_len < 0 {
+            done
+        }
+        case max_len >= 0 {
+            case max_len <= 0 {
+                done
+            }
+            case max_len > 0 {
+                case len <= 0 {
+                    done
+                }
+                case len > 0 {
+                    case len <= max_len {
+                        done
+                    }
+                    case len > max_len {
+                        done
+                    }
+                }
+            }
+        }
+    }
+}
+
+law truncate_len_idempotent {
+    for len: int, max_len: int: truncate_len(truncate_len(len, max_len), max_len) ==
+            truncate_len(len, max_len)
+}
+proof {
+    case max_len <= 0 {
+        done
+    }
+    case max_len > 0 {
+        case len <= 0 {
+            done
+        }
+        case len > 0 {
+            case len <= max_len {
+                done
+            }
+            case len > max_len {
+                done
+            }
+        }
+    }
+}
+
+law center_pad_zero_when_fit {
+    for len: int: center_left_pad(len, len) == 0 && center_right_pad(len, len) == 0
+}
+proof {
+    done
+}

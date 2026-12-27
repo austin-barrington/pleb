@@ -1,0 +1,267 @@
+# Command-line flag parser supporting --flag, --flag=val, -flag, and `--` terminator.
+
+import std/str
+import std/strconv
+
+# Classification of a raw CLI argument token.
+choice ArgKind {
+    positional,
+    terminator,
+    short_flag,
+    long_flag,
+}
+
+# Defined CLI flag set with parsed values and trailing positional arguments.
+struct FlagSet {
+    name:      str,
+    bool_vals: map<str, bool>,
+    int_vals:  map<str, int>,
+    str_vals:  map<str, str>,
+    kinds:     map<str, str>,
+    help:      map<str, str>,
+    order:     list<str>,
+    args:      list<str>,
+}
+
+# Pure helper: maps leading-dash classification code to ArgKind.
+func classify_prefix_code(code: int) ArgKind {
+    if code < 0 { return ArgKind.terminator }
+    if code == 1 { return ArgKind.short_flag }
+    if code == 2 { return ArgKind.long_flag }
+    return ArgKind.positional
+}
+
+# Classifies a raw CLI token.
+func classify_arg(token: str) ArgKind {
+    if token == "--" { return classify_prefix_code(-1) }
+    if token == "-" { return classify_prefix_code(0) }
+    if token.starts_with("--") { return classify_prefix_code(2) }
+    if token.starts_with("-") { return classify_prefix_code(1) }
+    return classify_prefix_code(0)
+}
+
+# Pure helper: returns true when token triggers flag parsing.
+func is_flag_kind(k: ArgKind) bool {
+    return case k{
+            positional => false,
+            terminator => false,
+            short_flag => true,
+            long_flag => true,
+    }
+}
+
+# Pure helper: prefix byte count stripped from a flag token.
+func flag_prefix_len(k: ArgKind) int {
+    return case k{
+            positional => 0,
+            terminator => 2,
+            short_flag => 1,
+            long_flag => 2,
+    }
+}
+
+# Creates an empty FlagSet with the given program or subcommand name.
+func new(name: str) FlagSet {
+    return FlagSet{
+            name: name,
+            bool_vals: map<str, bool>{},
+            int_vals: map<str, int>{},
+            str_vals: map<str, str>{},
+            kinds: map<str, str>{},
+            help: map<str, str>{},
+            order: [],
+            args: [],
+    }
+}
+
+# Registers a boolean flag with a default value and help string.
+func define_bool(fs: &mut FlagSet, name: str, def: bool, usage: str) {
+    fs.bool_vals.put(name.clone(), def)
+    fs.kinds.put(name.clone(), "bool")
+    fs.help.put(name.clone(), usage)
+    fs.order.push(name)
+}
+
+# Registers an integer flag with a default value and help string.
+func define_int(fs: &mut FlagSet, name: str, def: int, usage: str) {
+    fs.int_vals.put(name.clone(), def)
+    fs.kinds.put(name.clone(), "int")
+    fs.help.put(name.clone(), usage)
+    fs.order.push(name)
+}
+
+# Registers a string flag with a default value and help string.
+func define_str(fs: &mut FlagSet, name: str, def: str, usage: str) {
+    fs.str_vals.put(name.clone(), def)
+    fs.kinds.put(name.clone(), "str")
+    fs.help.put(name.clone(), usage)
+    fs.order.push(name)
+}
+
+# Parses argv against registered flags, storing trailing arguments in fs.args.
+func parse(fs: &mut FlagSet, argv: list<str>) err {
+    fs.args = []
+    i := 0
+    n := argv.len()
+    for i < n {
+        tok  := argv[i.clone()].clone()
+        kind := classify_arg(tok.clone())
+        if kind == ArgKind.terminator {
+            for j := i + 1; j < n; j = j + 1 { fs.args.push(argv[j.clone()].clone()) }
+            return noerr
+        }
+        if !is_flag_kind(kind.clone()) {
+            for j := i; j < n; j = j + 1 { fs.args.push(argv[j.clone()].clone()) }
+            return noerr
+        }
+        body   := tok.slice(flag_prefix_len(kind), tok.len())
+        eq_idx := str::index_of(body.clone(), "=")
+        has_eq := eq_idx >= 0
+        fname  := if has_eq { body.slice(0, eq_idx.clone()) } else { body.clone() }
+        eq_val := if has_eq { body.slice(eq_idx + 1, body.len()) } else { "" }
+        fkind  := fs.kinds.get(fname.clone())
+        ty     := ""
+        if fkind.is_some {
+            ty = fkind.value
+        } else {
+            return error("flag: unknown flag --%s", fname)
+        }
+        if ty == "bool" {
+            if has_eq {
+                parsed, berr := strconv::parse_bool(eq_val)
+                if berr != noerr { return error("flag: invalid boolean for --%s", fname) }
+                fs.bool_vals.put(fname, parsed)
+            } else {
+                fs.bool_vals.put(fname, true)
+            }
+            i = i + 1
+        } else {
+            val := eq_val
+            if !has_eq {
+                if i + 1 >= n { return error("flag: missing value for --%s", fname) }
+                val = argv[i.clone() + 1].clone()
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+            if ty == "int" {
+                parsed, ierr := strconv::atoi(val)
+                if ierr != noerr { return error("flag: invalid integer for --%s", fname) }
+                fs.int_vals.put(fname, parsed)
+            } else {
+                fs.str_vals.put(fname, val)
+            }
+        }
+    }
+    return noerr
+}
+
+# Returns the parsed value of a boolean flag (false if unknown).
+func get_bool(fs: &FlagSet, name: str) bool {
+    found := fs.bool_vals.get(name)
+    if found.is_some { return found.value }
+    return false
+}
+
+# Returns the parsed value of an integer flag (0 if unknown).
+func get_int(fs: &FlagSet, name: str) int {
+    found := fs.int_vals.get(name)
+    if found.is_some { return found.value }
+    return 0
+}
+
+# Returns the parsed value of a string flag ("" if unknown).
+func get_str(fs: &FlagSet, name: str) str {
+    found := fs.str_vals.get(name)
+    if found.is_some { return found.value }
+    return ""
+}
+
+# Returns the remaining positional arguments after flag parsing.
+func rest_args(fs: &FlagSet) list<str> {
+    return fs.args.clone()
+}
+
+# Renders a human-readable usage summary for all registered flags.
+func usage_text(fs: &FlagSet) str {
+    lines: list<str> = ["Usage: " + fs.name.clone() + " [flags]"]
+    for name in fs.order.clone() {
+        k  := fs.kinds.get(name.clone())
+        h  := fs.help.get(name.clone())
+        kt := if k.is_some { k.value } else { "" }
+        ht := if h.is_some { h.value } else { "" }
+        lines.push("  --" + name + " (" + kt + ")  " + ht)
+    }
+    return str::join(str::newline(), lines)
+}
+
+law flag_prefix_len_bounds {
+    for k: ArgKind: flag_prefix_len(k) >= 0 && flag_prefix_len(k) <= 2
+}
+proof {
+    cases k {
+        case positional {
+            done
+        }
+        case terminator {
+            done
+        }
+        case short_flag {
+            done
+        }
+        case long_flag {
+            done
+        }
+    }
+}
+
+law flag_prefix_positive_for_flags {
+    for k: ArgKind: if is_flag_kind(k) { flag_prefix_len(k) >= 1 } else { true }
+}
+proof {
+    cases k {
+        case positional {
+            done
+        }
+        case terminator {
+            done
+        }
+        case short_flag {
+            done
+        }
+        case long_flag {
+            done
+        }
+    }
+}
+
+law terminator_not_flag {
+    !is_flag_kind(ArgKind.terminator) && !is_flag_kind(ArgKind.positional)
+}
+proof {
+    done
+}
+
+law short_and_long_are_flags {
+    is_flag_kind(ArgKind.short_flag) && is_flag_kind(ArgKind.long_flag)
+}
+proof {
+    done
+}
+
+law classify_terminator_and_dash {
+    classify_prefix_code(-1) == ArgKind.terminator &&
+            classify_prefix_code(0) == ArgKind.positional &&
+            classify_prefix_code(1) == ArgKind.short_flag &&
+            classify_prefix_code(2) == ArgKind.long_flag
+}
+proof {
+    done
+}
+
+law classify_prefix_lengths {
+    flag_prefix_len(ArgKind.short_flag) == 1 && flag_prefix_len(ArgKind.long_flag) == 2
+}
+proof {
+    done
+}

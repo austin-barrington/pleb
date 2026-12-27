@@ -1,0 +1,633 @@
+Expected formatter output for each named bootstrap program.
+=== hello
+import std/io
+
+func main() err { return io::print("Hello, world.") }
+
+=== no-op
+func noop() {
+}
+
+=== decimal
+const count = 213
+
+=== arbitrary magnitude
+const huge = 12345678901234567890123456789012345678901234567890
+
+=== hex literals
+const mask = 0xff
+const wide = 0xFfAa012
+
+=== floating point
+const ratio    = .125
+const fraction = 3.1415
+
+=== exponents
+const up   = 1e10
+const down = 2.04E-7
+
+=== booleans
+const active = true
+const quiet  = false
+
+=== escaped quotes
+const label = "a \"quoted\" value with a \\"
+
+=== unicode string
+const city = "Łódź 東京"
+
+=== tabs in strings
+const columns = "a	b"
+
+=== comments at eof
+# explanation
+const quota = 5  # bytes
+# end of program
+
+=== addition and multiplication
+func scale(a: int, b: int) int { return a + b * 2 }
+
+=== signed operands
+func below(x: int) int { return -x * -2 }
+
+=== comparisons
+func near(a: int, b: int) bool { return a < b && b >= 0 }
+
+=== logical precedence
+func maybe(a: bool, b: bool, c: bool) bool { return !a || b && c }
+
+=== grouping
+const n = (7 + 2) * (9 - 4)
+
+=== associativity
+const n = 36 / 6 / 2 - 2 - 1
+
+=== remainder
+func even(n: int) bool { return n % 2 == 0 }
+
+=== operator continuation
+const total = 100 +
+        40 *
+        3
+
+=== note on continuation
+const price = 4 +  # add tax
+        2
+
+=== alias
+type Number = int
+
+=== tuple alias
+type Point = (int, int)
+
+=== tuple projection
+func right(p: (int, str)) str { return p.1 }
+
+=== tuple literal
+const new_point = (12, 19)
+
+=== nested tuples
+type Grid = ((int, int), (int, int))
+
+=== listing
+const values = [1, 2, 3,]
+
+=== empty list
+func nothing() list<int> { return [] }
+
+=== nested lists
+const matrix = [[1, 2], [3, 4]]
+
+=== list lookup
+func first(xs: list<int>) int { return xs[0] }
+
+=== list update
+func set(xs: list<int>) {
+    xs[1] = 8
+}
+
+=== record
+struct User {
+    name: str,
+    age:  int,
+}
+
+=== record alignment
+struct Packet {
+    flag:     bool,
+    checksum: int,
+    n:        byte,
+}
+
+=== record constructor
+struct User {
+    name: str,
+    age:  int,
+}
+
+func user() User { return User{name: "Ava", age: 7,} }
+
+=== record projection
+struct User {
+    name: str,
+}
+
+func label(u: User) str { return u.name }
+
+=== record field update
+struct User {
+    name: str,
+}
+
+func rename(u: &mut User) {
+    u.name = "Jess"
+}
+
+=== nested record
+const here = Location{point: Point{x: 0, y: 0,},}
+
+struct Location {
+    point: Point,
+}
+struct Point {
+    x: int,
+    y: int,
+}
+
+=== qualified call
+import std/io
+
+func print_it(v: str) err { return io::print(v) }
+
+=== sorted imports
+import std
+import std/io
+import std/list
+import std/map
+
+=== import comments
+# output
+import std/io
+# utility
+import std/str
+
+=== order across categories
+const limit = 12
+
+type Size = int
+
+func value() Size { return limit }
+
+=== generic syntax
+type Nested = map<str, list<opt<int>>>
+
+=== map literal
+const score = map<str, int>{"blue": 8, "red": 11,}
+
+=== empty map
+const pantry = map<str, int>{}
+
+=== keyed lookup
+func blue(scores: map<str, int>) int { return scores["blue"] }
+
+=== choice empty variants
+choice State {
+    cold,
+    warm,
+    hot,
+}
+
+=== choice payloads
+choice Shape {
+    dot,
+    circle(float),
+    rect  (float, float),
+}
+
+=== choice lower-case name
+choice json {
+    jnull,
+    jbool(bool),
+    jarr (list<json>),
+}
+
+=== choice construction
+choice Shape {
+    circle(float),
+}
+
+func shape() Shape { return Shape.circle(2.5) }
+
+=== choice case
+choice Shape {
+    dot,
+    circle(float),
+    rect  (float, float),
+}
+
+func edges(s: Shape) int {
+    return case s{
+            dot => 0,
+            circle(r) => 0,
+            rect(w, h) => 4,
+    }
+}
+
+=== match
+choice Answer {
+    yes,
+    no,
+}
+
+func number(a: Answer) int {
+    return match a{yes => 1, no => 0,}
+}
+
+=== option
+func singleton(x: int) opt<int> { return opt.some(x) }
+
+=== absent option
+func missing() opt<str> { return opt.none }
+
+=== typed binding
+func answer() int {
+    a: int = 42
+    return a
+}
+
+=== zero value
+func measure() float {
+    m: float
+    return m
+}
+
+=== inferred binding alignment
+func shape_size() int {
+    w      := 3
+    height := 7
+    area   := w * height
+    return area
+}
+
+=== shadow spelling
+func f(value: int) {
+}
+func names() {
+    test_value := 5
+    f(test_value)
+}
+
+=== multiple bindings
+func fetch() (int, str) { return 3, "example" }
+func use_value(value: int, message: str) {
+}
+func load() {
+    value, problem := fetch()
+    use_value(value, problem)
+}
+
+=== multiple expression bindings
+func use_values(a: int, b: int) {
+}
+func init() {
+    a, b := 1, 2
+    use_values(a, b)
+}
+
+=== const alignment
+const LOW           = 0
+const DEFAULT_LEVEL = 5
+const HIGH          = 8
+
+=== reassignment
+func use(value: int) {
+}
+func example() {
+    x := 1
+    x = x + 3
+    use(x)
+}
+
+=== reference
+func report(value: &str) {
+}
+func observe(x: &str) {
+    report(x)
+}
+
+=== shared borrow expression
+func observe(value: &str) {
+}
+func notify(x: str) {
+    observe(&x)
+}
+
+=== mutable borrow expression
+struct Box {
+    value: int,
+}
+
+func update(box: &mut Box) { box.value = 20 }
+func edit(box: Box) {
+    update(&mut box)
+}
+
+=== nested ref type
+struct Node {
+    value: int,
+}
+
+func watch(nodes: &list<Node>) {
+}
+
+=== failed return
+func main() err { return error("no data") }
+
+=== multiple returns
+func pair() (int, err) {
+    return 5, noerr
+}
+
+=== formatted error
+func invalid(i: int) err {
+    return error("invalid index %d", i)
+}
+
+=== if statement
+func report(text: str) {
+}
+func sign(x: int) {
+    if x < 0 {
+        report("negative")
+    }
+}
+
+=== if-else chain
+func report(text: str) {
+}
+func tree(x: int) {
+    if x < 0 { report("negative") }
+    else if x > 0 { report("positive") }
+    else { report("zero") }
+}
+
+=== multiline else
+func choose(n: int) int {
+    if n > 0 {
+        return n
+    } else {
+        return -n
+    }
+}
+
+=== inline if expression
+func abs(n: int) int { return if n < 0 { -n } else { n } }
+
+=== expanded if expression
+func grade(n: int) str {
+    r := if n >= 50 {
+        "pass"
+    } else {
+        "retry"
+    }
+    return r
+}
+
+=== condition loop
+func steps() {
+    i := 0
+    for i < 3 {
+        i = i + 1
+    }
+}
+
+=== clause loop
+func run(value: int) {
+}
+func cubes() {
+    for i := 0; i < 5; i = i + 1 {
+        run(i * i * i)
+    }
+}
+
+=== omitted clauses
+func active() bool { return false }
+func mark() {
+}
+func keep() {
+    for; active(); {
+        mark()
+    }
+}
+
+=== unconditional for
+func work() {
+}
+func once() {
+    for {
+        work()
+        break
+    }
+}
+
+=== list range
+func send(item: str) {
+}
+func send_all(xs: list<str>) {
+    for x in xs {
+        send(x)
+    }
+}
+
+=== indexed range
+func present(index: int, item: str) {
+}
+func enumerate(xs: list<str>) {
+    for item, index in xs { present(index, item) }
+}
+
+=== map range
+func record(key: str, value: int) {
+}
+func pairs(m: map<str, int>) {
+    for k, v in m {
+        record(k, v)
+    }
+}
+
+=== loop continue
+func next() bool { return false }
+func empty() bool { return false }
+func consume() {
+}
+func skip() {
+    for next() {
+        if empty() {
+            continue
+        }
+        consume()
+    }
+}
+
+=== empty return
+func stop() { return }
+
+=== function type
+func apply(f: func(int) int, x: int) int { return f(x) }
+
+=== anonymous function
+func apply(f: func(int) int, value: int) int { return f(value) }
+func double() int {
+    return apply(func(x: int) int { return x * 2 }, 21)
+}
+
+=== chained calls
+func first(x: int) (int, err) { return x + 1, noerr }
+func second(x: int) (int, err) { return x + 2, noerr }
+func third(x: int) (int, err) { return x + 3, noerr }
+func pipeline(x: int) (int, err) {
+    return join(first, second, third)(x)
+}
+
+=== method chain
+func clean(s: str) str { return s.trim().to_lower() }
+
+=== nested indexing
+func at(xs: list<list<int>>, i: int, j: int) int { return xs[i][j] }
+
+=== law without binders
+law reflexive {
+    3 == 3
+}
+proof {
+    done
+}
+
+=== law with typed binder
+law add_zero {
+    for x: int: x + 0 == x
+}
+proof {
+    done
+}
+
+=== proof cases
+law negation {
+    for b: bool: !(!b) == b
+}
+proof {
+    case b {
+        done
+    }
+    case !b {
+        done
+    }
+}
+
+=== proof lemma invocation
+law commutes {
+    for a: int, b: int: a + b == b + a
+}
+proof {
+    done
+}
+law one_more {
+    for n: int: n + 1 == 1 + n
+}
+proof {
+    commutes(n, 1)
+    done
+}
+
+=== two laws
+law first {
+    1 == 1
+}
+proof {
+    done
+}
+
+law second {
+    2 == 2
+}
+proof {
+    done
+}
+
+=== long signature
+struct Point {
+    x: float,
+    y: float,
+}
+
+func position_of_a_very_detailed_record(
+    longitude_degrees:    float,
+    latitude_degrees:     float,
+    elevation_meters:     int,
+    datum_reference_name: str
+) Point {
+    return Point{x: longitude_degrees, y: latitude_degrees,}
+}
+
+=== signature comments
+func f(
+    first:  int,  # coordinates
+    second: int,
+) int { return first + second }
+
+=== long list
+const names = ["black-footed albatross", "northern royal albatross", "southern royal albatross",
+        "wandering albatross", "grey-headed albatross"]
+
+=== long addition
+const northern_facility_current_invoice_amount = 1
+const southern_facility_current_invoice_amount = 2
+const eastern_facility_current_invoice_amount = 3
+const western_facility_current_invoice_amount = 4
+const total = northern_facility_current_invoice_amount + southern_facility_current_invoice_amount +
+        eastern_facility_current_invoice_amount + western_facility_current_invoice_amount
+
+=== long call
+const current_user_full_identifier            = 0
+const billing_account_full_identifier         = 1
+const delivery_destination_full_identifier    = 2
+const originating_application_full_identifier = 3
+
+func send_message_to_another_service(user: int, billing: int, destination: int, origin: int) {
+}
+func prepare() {
+    send_message_to_another_service(current_user_full_identifier, billing_account_full_identifier,
+            delivery_destination_full_identifier, originating_application_full_identifier)
+}
+
+=== block comments and whitespace
+func work() {
+}
+func finish() {
+}
+func f() {
+    # initial
+    work()
+
+    # final
+    finish()
+}
+
+=== quoted punctuation
+func symbols() str { return "-> { } ::= ; [] # ! < >" }
+
+=== mixed file
+import std/io
+
+const fallback = "guest"
+
+struct Person {
+    n: str,
+}
+
+func heading(p: &Person) str {
+    if p.n == "" {
+        return fallback
+    }
+    return p.n.clone()
+}

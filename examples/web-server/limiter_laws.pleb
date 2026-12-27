@@ -1,0 +1,207 @@
+# Pure token-bucket rate limiter invariants proved and replayed in Lean 4.34.0.
+
+# Pure helper: clamps capacity to at least 1.
+func safe_cap(cap: int) int {
+    if cap < 1 { return 1 }
+    return cap
+}
+
+# Pure helper: refills tokens by `added` (non-negative), capped at `cap` (>= 1).
+func refill_tokens(cur: int, added: int, cap: int) int {
+    c    := safe_cap(cap)
+    a    := if added < 0 { 0 } else { added }
+    base := if cur < 0 { 0 } else { cur }
+    next := base + a
+    if next > c { return c }
+    return next
+}
+
+# Pure helper: attempts to consume 1 token, returning (allowed, remaining_tokens).
+func try_consume(tokens: int) (bool, int) {
+    if tokens >= 1 { return true, tokens - 1 }
+    return false, 0
+}
+
+# Pure helper: remaining tokens after consuming 1 token (floor 0).
+func tokens_after_consume(tokens: int) int {
+    if tokens >= 1 { return tokens - 1 }
+    return 0
+}
+
+# Pure helper: returns true iff a token can be granted.
+func can_consume(tokens: int) bool {
+    return tokens >= 1
+}
+
+law safe_cap_at_least_one {
+    for cap: int: safe_cap(cap) >= 1
+}
+proof {
+    case cap < 1 {
+        done
+    }
+    case cap >= 1 {
+        done
+    }
+}
+
+law refill_from_zero_no_add {
+    for cap: int: if cap < 1 { refill_tokens(0, 0, cap) == 0 } else {
+        if 0 <= cap { refill_tokens(0, 0, cap) == 0 } else { true }
+    }
+}
+proof {
+    case cap < 1 {
+        done
+    }
+    case cap >= 1 {
+        case 0 <= cap {
+            done
+        }
+        case 0 > cap {
+            done
+        }
+    }
+}
+
+law refill_respects_cap {
+    for cur: int, added: int, cap: int: refill_tokens(cur, added, cap) <= safe_cap(cap)
+}
+proof {
+    case cap < 1 {
+        case added < 0 {
+            case cur < 0 {
+                done
+            }
+            case cur >= 0 {
+                case cur > 1 {
+                    done
+                }
+                case cur <= 1 {
+                    done
+                }
+            }
+        }
+        case added >= 0 {
+            case cur < 0 {
+                case added > 1 {
+                    done
+                }
+                case added <= 1 {
+                    done
+                }
+            }
+            case cur >= 0 {
+                case cur + added > 1 {
+                    done
+                }
+                case cur + added <= 1 {
+                    done
+                }
+            }
+        }
+    }
+    case cap >= 1 {
+        case added < 0 {
+            case cur < 0 {
+                case 0 > cap {
+                    done
+                }
+                case 0 <= cap {
+                    done
+                }
+            }
+            case cur >= 0 {
+                case cur > cap {
+                    done
+                }
+                case cur <= cap {
+                    done
+                }
+            }
+        }
+        case added >= 0 {
+            case cur < 0 {
+                case added > cap {
+                    done
+                }
+                case added <= cap {
+                    done
+                }
+            }
+            case cur >= 0 {
+                case cur + added > cap {
+                    done
+                }
+                case cur + added <= cap {
+                    done
+                }
+            }
+        }
+    }
+}
+
+law refill_negative_add_ignored {
+    for cur: int, added: int, cap: int: if added < 0 {
+        refill_tokens(cur, added, cap) == refill_tokens(cur, 0, cap)
+    } else { true }
+}
+proof {
+    case added < 0 {
+        case cap < 1 {
+            case cur < 0 {
+                done
+            }
+            case cur >= 0 {
+                case cur > 1 {
+                    done
+                }
+                case cur <= 1 {
+                    done
+                }
+            }
+        }
+        case cap >= 1 {
+            case cur < 0 {
+                done
+            }
+            case cur >= 0 {
+                case cur > cap {
+                    done
+                }
+                case cur <= cap {
+                    done
+                }
+            }
+        }
+    }
+    case added >= 0 {
+        done
+    }
+}
+
+law consume_exact_spec {
+    for t: int: if can_consume(t) { tokens_after_consume(t) == t - 1 } else {
+        tokens_after_consume(t) == 0
+    }
+}
+proof {
+    case t < 1 {
+        done
+    }
+    case t >= 1 {
+        done
+    }
+}
+
+law limiter_concrete_scenarios {
+    refill_tokens(5, 10, 12) == 12 &&
+            refill_tokens(5, -3, 12) == 5 &&
+            refill_tokens(0, 0, 10) == 0 &&
+            refill_tokens(-5, -2, 0) == 0 &&
+            can_consume(1) && !can_consume(0) && !can_consume(-5) &&
+            tokens_after_consume(1) == 0 && tokens_after_consume(5) == 4
+}
+proof {
+    done
+}

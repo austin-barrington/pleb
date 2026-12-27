@@ -1,0 +1,20 @@
+import std/io
+import std/json
+
+func main() err {
+    body := "["
+    for i := 0; i < 200; i = i + 1 {
+        if i > 0 { body = body + "," }
+        body = body + "{\"id\":" + i.to_str() + ",\"name\":\"item_" + i.to_str() + "\",\"ok\":true}"
+    }
+    body = body + "]"
+    length := 0
+    for round := 0; round < 5; round = round + 1 {
+        doc, pe := json::parse(body.clone())
+        if pe != noerr { return pe }
+        out, se := json::stringify(doc)
+        if se != noerr { return se }
+        length = out.len()
+    }
+    return io::print(length.to_str())
+}

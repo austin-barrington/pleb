@@ -1,0 +1,423 @@
+import arena
+
+const primitives = ["int", "byte", "float", "str", "bool", "err"]
+
+type Node = (str, str, int, int, list<int>)
+# Parameter names paired with resolved types, return type, portable interface.
+type Signature = (list<(str, str)>, str, bool)
+type TypeTask = (str, int)
+# The native worklist layout has two text fields and three signed words.
+# Root tasks carry a root cursor. Field and member tasks carry the
+# owning declaration and its two child cursors.
+type DeclarationTask = (str, str, int, int, int)
+
+func ident_byte(value: byte) bool {
+    return (value >= 0x41 && value <= 0x5a) || (value >= 0x61 && value <= 0x7a) ||
+            (value >= 0x30 && value <= 0x39) || value == 0x5f || value == 0x3a
+}
+
+# Rewrite bare local type names in a resolved type string using `prefix`.
+# Leaves already-qualified names (containing "::") and container/func heads intact.
+func qualify_type(ty: str, prefix: str, local_types: &map<str, int>) str {
+    if prefix == "" || ty == "" { return ty }
+    bytes := ty.bytes()
+    out   := ""
+    index := 0
+    for index < bytes.len() {
+        value := bytes[index.clone()].clone()
+        if ident_byte(value) {
+            start := index.clone()
+            for index < bytes.len() && ident_byte(bytes[index.clone()].clone()) {
+                index = index + 1
+            }
+            word := ty.slice(start, index.clone())
+            next := if index < bytes.len() { bytes[index.clone()].clone() } else { 0x00 }
+            if !word.contains("::") && next != 0x3c && next != 0x28 &&
+                    local_types.get(word.clone()).is_some {
+                out = out + prefix.clone() + word
+            } else {
+                out = out + word
+            }
+        } else {
+            out = out + ty.slice(index.clone(), index + 1)
+            index = index + 1
+        }
+    }
+    return out
+}
+
+func type_string_has_stored_ref(ty: str) bool {
+    bytes   := ty.bytes()
+    depth   := 0
+    fn_mask: list<int>
+    for index := 0; index < bytes.len(); index = index + 1 {
+        value := bytes[index.clone()].clone()
+        if value == 0x26 && fn_mask.len() == 0 { return true }
+        if index + 5 <= bytes.len() && ty.slice(index.clone(), index + 5) == "func(" {
+            fn_mask.push(depth.clone())
+            depth = depth + 1
+            index = index + 4
+        } else if value == 0x28 {
+            depth = depth + 1
+        } else if value == 0x29 {
+            depth = depth - 1
+            if fn_mask.len() > 0 && fn_mask[fn_mask.len() - 1].clone() == depth {
+                fn_mask.pop()
+            }
+        }
+    }
+    return false
+}
+
+func type_name(
+    nodes:    &list<Node>,
+    root:     int,
+    aliases:  &map<str, int>,
+    declared: &map<str, int>,
+    builtin:  &list<str>
+) (str, bool, err) {
+    empty_ext: map<str, str>
+    return type_name_ext(nodes, root, aliases, declared, builtin, &empty_ext, &empty_ext)
+}
+
+func type_name_ext(
+    nodes:       &list<Node>,
+    root:        int,
+    aliases:     &map<str, int>,
+    declared:    &map<str, int>,
+    builtin:     &list<str>,
+    ext_aliases: &map<str, str>,
+    ext_types:   &map<str, str>
+) (str, bool, err) {
+    work: list<TypeTask> = [("visit", root)]
+    resolved := ""
+    active: map<str, int>
+    depth: list<int>
+    exportable := true
+    visited: list<int>
+    for work.len() != 0 {
+        task := work[work.len() - 1].clone()
+        work.pop()
+        action := task.0.clone()
+        # Child scheduling does not consume a type-resolution work step.
+        if action != "children" {
+            visited.push(0)
+            if visited.len() > 4096 { return "", false, error("E001 type resolution budget exceeded") }
+        }
+        if action == "alias-end" {
+            alias_node := arena::get(nodes, task.1)
+            active.put(alias_node.1, 0)
+            depth.pop()
+            continue
+        }
+        node := arena::get(nodes, task.1.clone())
+        if action == "children" {
+            index := work[work.len() - 1].1.clone()
+            work.pop()
+            child := node.4[index.clone()].clone()
+            last := node.4.len() - 1
+            if node.0 == "function-result" && index == last {
+                resolved = resolved + ")"
+            } else if index != 0 {
+                resolved = resolved + ","
+            }
+            if index < last {
+                work.push(("child-index", index + 1))
+                work.push(("children", task.1))
+            }
+            work.push(("visit", child))
+            continue
+        }
+        if action == "finish" {
+            if node.0 != "function-result" && node.0 != "reference" {
+                closing := if node.1 == "func" || node.1 == "(" { ")" } else { ">" }
+                resolved = resolved + closing
+            }
+            continue
+        }
+        if node.0 == "type-name" {
+            name  := node.1.clone()
+            alias := aliases.get(name.clone())
+            if alias.is_some {
+                visited_alias := active.get(name.clone())
+                if visited_alias.is_some {
+                    if visited_alias.value != 0 { return "", false, error("E001 cyclic type alias %s", name) }
+                }
+                active.put(name, 1)
+                depth.push(0)
+                work.push(("alias-end", task.1))
+                work.push(("visit", alias.value))
+            } else if primitives.clone().contains(name.clone()) {
+                resolved = resolved + name
+            } else if declared.get(name.clone()).is_some || builtin.contains(name.clone()) {
+                resolved = resolved + name
+            } else if ext_aliases.get(name.clone()).is_some {
+                mapped := ext_aliases.get(name.clone())
+                resolved = resolved + (if mapped.is_some { mapped.value } else { name })
+            } else if ext_types.get(name.clone()).is_some {
+                mapped := ext_types.get(name.clone())
+                resolved = resolved + (if mapped.is_some { mapped.value } else { name })
+            } else {
+                return "", false, error("E007 %d..%d unknown type %s", node.2, node.3, name)
+            }
+        } else if node.0 != "no-result" {
+            spelling := node.1.clone()
+            opening: str
+            if node.0 == "reference" {
+                opening = if spelling == "&mut" { "&mut " } else { spelling }
+            } else if spelling == "func" {
+                opening = "func("
+            } else if spelling == "(" {
+                opening = "("
+            } else {
+                opening = spelling + "<"
+            }
+            resolved = resolved + opening
+            work.push(("finish", task.1.clone()))
+            if node.4.len() != 0 {
+                work.push(("child-index", 0))
+                work.push(("children", task.1))
+            }
+        }
+        if depth.len() > 64 {
+            return "", false, error("E001 type resolution budget exceeded")
+        }
+    }
+    return resolved, exportable, noerr
+}
+
+# Called after type_name has validated the type and bounded alias expansion.
+# A function type describes a callable signature; its parameters are not stored loans.
+func has_stored_reference(nodes: &list<Node>, root: int, aliases: &map<str, int>,
+        allow_parameter_loan: bool) bool {
+    empty_ext: map<str, str>
+    return has_stored_reference_ext(nodes, root, aliases, &empty_ext, allow_parameter_loan)
+}
+
+func has_stored_reference_ext(nodes: &list<Node>, root: int, aliases: &map<str, int>,
+        ext_aliases: &map<str, str>, allow_parameter_loan: bool) bool {
+    pending: list<TypeTask> = [("visit", root)]
+    outer := allow_parameter_loan
+    found := false
+    for pending.len() != 0 {
+        task := pending[pending.len() - 1].clone()
+        pending.pop()
+        node := arena::get(nodes, task.1.clone())
+        if task.0 == "children" {
+            index := pending[pending.len() - 1].1.clone()
+            pending.pop()
+            if index > 0 {
+                pending.push(("child-index", index - 1))
+                pending.push(("children", task.1))
+            }
+            pending.push(("visit", node.4[index].clone()))
+            continue
+        }
+        if node.0 == "type-name" {
+            alias := aliases.get(node.1.clone())
+            if alias.is_some {
+                pending.push(("visit", alias.value))
+                continue
+            }
+            ext := ext_aliases.get(node.1.clone())
+            if ext.is_some {
+                target := ext.value
+                if outer && target.starts_with("&") {
+                    rest := if target.starts_with("&mut ") { target.slice(5, target.len()) } else { target.slice(1, target.len()) }
+                    if type_string_has_stored_ref(rest) {
+                        found = true
+                        break
+                    }
+                } else if type_string_has_stored_ref(target) {
+                    found = true
+                    break
+                }
+                outer = false
+                continue
+            }
+        }
+        if node.0 == "reference" && !outer {
+            found = true
+            break
+        }
+        outer = false
+        if node.0 == "function-result" || node.1 == "func" { continue }
+        if node.4.len() != 0 {
+            pending.push(("child-index", node.4.len() - 1))
+            pending.push(("children", task.1))
+        }
+    }
+    return found
+}
+
+# Collect type names before resolving any declaration, including
+# forward aliases. The map values are markers except in the alias table.
+func collect_declarations(nodes: &list<Node>, roots: &list<int>) (map<str, int>, map<str, int>, err) {
+    names: map<str, int>
+    declared: map<str, int>
+    aliases: map<str, int>
+    for id in roots.clone() {
+        item := arena::get(nodes, id.clone())
+        if names.get(item.1.clone()).is_some { return map<str, int>{}, map<str, int>{}, error("E002 duplicate declaration %s", item.1) }
+        names.put(item.1.clone(), 0)
+        if item.0 == "alias" {
+            aliases.put(item.1, item.4[0].clone())
+        } else if item.0 == "struct" || item.0 == "choice" {
+            declared.put(item.1, 0)
+        }
+    }
+    return aliases, declared, noerr
+}
+
+func function_signature(nodes: &list<Node>, item: Node, aliases: &map<str, int>,
+        declared: &map<str, int>, builtin: &list<str>, ext_aliases: &map<str, str>,
+        ext_types: &map<str, str>) (Signature, err) {
+    result, ret_public, ret_error := type_name_ext(nodes, item.4[1].clone(), aliases, declared,
+            builtin, ext_aliases, ext_types)
+    if ret_error != noerr { return ([], "", false), ret_error }
+    if has_stored_reference_ext(nodes, item.4[1].clone(), aliases, ext_aliases, false) {
+        return ([], "", false), error("E034 %d..%d a reference cannot be returned (%s)",
+                item.2.clone(), item.3.clone(), result)
+    }
+    params    := arena::get(nodes, item.4[0]).4.clone()
+    published := ret_public
+    names_seen: map<str, int>
+    arguments: list<(str, str)>
+    # Seed the first task with the runtime length so its bounds test
+    # and subsequent parameter work use the same runtime frame.
+    pending: list<DeclarationTask> = [("parameter", "", 0, 0, params.len())]
+    for pending.len() != 0 {
+        task := pending[pending.len() - 1].clone()
+        pending.pop()
+        if task.2 >= params.len() { continue }
+        parameter := params[task.2.clone()].clone()
+        binding := arena::get(nodes, parameter)
+        if names_seen.get(binding.1.clone()).is_some {
+            return ([], "", false), error("E002 duplicate parameter %s", binding.1)
+        }
+        names_seen.put(binding.1.clone(), 0)
+        resolved_type, arg_public, problem := type_name_ext(nodes, binding.4[0].clone(), aliases,
+                declared, builtin, ext_aliases, ext_types)
+        if problem != noerr { return ([], "", false), problem }
+        if has_stored_reference_ext(nodes, binding.4[0].clone(), aliases, ext_aliases, true) {
+            return ([], "", false), error("E033 %d..%d a reference cannot be stored (%s)",
+                    item.2.clone(), item.3.clone(), resolved_type)
+        }
+        published = published && arg_public
+        arguments.push((binding.1, resolved_type))
+        if task.2 < 9223372036854775807 { pending.push(("parameter", "", task.2 + 1, 0, 0)) }
+    }
+    if item.1 == "main" && (arguments.len() != 0 || result != "err") {
+        return ([], "", false),
+                error("E006 main must have the signature func main() err")
+    }
+    return (arguments, result, published), noerr
+}
+
+func collect(
+    nodes:   &list<Node>,
+    roots:   &list<int>,
+    imports: &list<str>
+) (map<str, Signature>, map<int, str>, err) {
+    empty_ext: map<str, str>
+    return collect_with_imports(nodes, roots, imports, &empty_ext, &empty_ext)
+}
+
+func collect_with_imports(
+    nodes:       &list<Node>,
+    roots:       &list<int>,
+    imports:     &list<str>,
+    ext_aliases: &map<str, str>,
+    ext_types:   &map<str, str>
+) (map<str, Signature>, map<int, str>, err) {
+    signatures: map<str, Signature>
+    annotations: map<int, str>
+    builtin: list<str>
+    if imports.contains("std/json") || imports.contains("std/encoding/json") ||
+            imports.contains("host/json") { builtin.push("json") }
+    if imports.contains("std/time") || imports.contains("host/time") {
+        builtin.push("Duration")
+        builtin.push("unit")
+    }
+    aliases, declared, declarations_error := collect_declarations(nodes, roots)
+    if declarations_error != noerr { return signatures, annotations, declarations_error }
+    # Schedule the next root before its fields so the stack visits
+    # every member of this declaration before moving to the next one.
+    pending: list<DeclarationTask> = [("root", "", 0, 0, roots.len())]
+    for pending.len() != 0 {
+        task := pending[pending.len() - 1].clone()
+        pending.pop()
+        if task.0 == "root" {
+            if task.2 >= roots.len() { continue }
+            id := roots[task.2.clone()].clone()
+            item := arena::get(nodes, id.clone())
+            if task.2 < 9223372036854775807 { pending.push(("root", "", task.2 + 1, 0, 0)) }
+            if item.0 == "alias" {
+                resolved, public, problem := type_name_ext(nodes, item.4[0].clone(), &aliases,
+                        &declared, &builtin, ext_aliases, ext_types)
+                if problem != noerr { return signatures, annotations, problem }
+                annotations.put(item.4[0].clone(), resolved)
+            } else if item.0 == "struct" || item.0 == "choice" {
+                if item.4.len() != 0 { pending.push(("field", "", id, 0, 0)) }
+            } else if item.0 == "function" {
+                signature, problem := function_signature(nodes, item.clone(), &aliases, &declared,
+                        &builtin, ext_aliases, ext_types)
+                if problem != noerr { return signatures, annotations, problem }
+                signatures.put(item.1, signature)
+            }
+            continue
+        }
+        item := arena::get(nodes, task.2.clone())
+        member := arena::get(nodes, item.4[task.3.clone()].clone())
+        if task.0 == "field" {
+            last := item.4.len() - 1
+            if task.3 < last { pending.push(("field", "", task.2.clone(), task.3 + 1, 0)) }
+            if member.4.len() != 0 { pending.push(("member", "", task.2, task.3, 0)) }
+            continue
+        }
+        root := member.4[task.4.clone()].clone()
+        label, public, problem := type_name_ext(nodes, root.clone(), &aliases, &declared, &builtin,
+                ext_aliases, ext_types)
+        if problem != noerr { return signatures, annotations, problem }
+        if has_stored_reference_ext(nodes, root.clone(), &aliases, ext_aliases, false) {
+            return signatures, annotations, error("E033 %d..%d a reference cannot be stored (%s)",
+                    item.2, item.3, label)
+        }
+        annotations.put(root, label)
+        last := member.4.len() - 1
+        if task.4 < last { pending.push(("member", "", task.2, task.3, task.4 + 1)) }
+    }
+    for item in nodes.clone() {
+        if item.0 == "typed-binding" || item.0 == "map" {
+            annotation := item.4[0].clone()
+            label, public, problem := type_name_ext(nodes, annotation.clone(), &aliases, &declared,
+                    &builtin, ext_aliases, ext_types)
+            if problem != noerr { return signatures, annotations, problem }
+            annotations.put(annotation, label)
+        } else if item.0 == "type-apply" {
+            annotation := item.4[1].clone()
+            label, public, problem := type_name_ext(nodes, annotation.clone(), &aliases, &declared,
+                    &builtin, ext_aliases, ext_types)
+            if problem != noerr { return signatures, annotations, problem }
+            annotations.put(annotation, label)
+        } else if item.0 == "anonymous-function" {
+            param_list := arena::get(nodes, item.4[0].clone())
+            for param_id in param_list.4 {
+                param := arena::get(nodes, param_id)
+                annotation := param.4[0].clone()
+                label, public, problem := type_name_ext(nodes, annotation.clone(), &aliases,
+                        &declared, &builtin, ext_aliases, ext_types)
+                if problem != noerr { return signatures, annotations, problem }
+                annotations.put(annotation, label)
+            }
+            ret_node := item.4[1].clone()
+            if arena::get(nodes, ret_node.clone()).0 != "no-result" {
+                label, public, problem := type_name_ext(nodes, ret_node.clone(), &aliases,
+                        &declared, &builtin, ext_aliases, ext_types)
+                if problem != noerr { return signatures, annotations, problem }
+                annotations.put(ret_node, label)
+            }
+        }
+    }
+    return signatures, annotations, noerr
+}

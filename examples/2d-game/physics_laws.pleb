@@ -1,0 +1,186 @@
+# Pure 2D game physics, AABB collision, clamping, and progression invariants
+# verified by the Pleb proof kernel and replayed in Lean 4.34.0.
+
+# Pure helper: checks whether two axis-aligned bounding boxes overlap.
+func aabb_overlaps(
+    ax: int,
+    ay: int,
+    aw: int,
+    ah: int,
+    bx: int,
+    by: int,
+    bw: int,
+    bh: int
+) bool {
+    return ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
+}
+
+# Pure helper: clamps coordinate v into [lo, hi] (when lo <= hi).
+func clamp_coord(v: int, lo: int, hi: int) int {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+# Pure helper: adds non-negative points to score (monotonic).
+func add_score(score: int, points: int) int {
+    if points <= 0 { return score }
+    return score + points
+}
+
+# Pure helper: advances wave number when kills reach threshold (>= 1).
+func next_wave(wave: int, kills: int, threshold: int) int {
+    if threshold < 1 { return wave }
+    if kills >= threshold { return wave + 1 }
+    return wave
+}
+
+# Pure helper: advances fixed-timestep accumulator (microseconds), clamped >= 0.
+func step_accum(accum_us: int, dt_us: int) int {
+    a := if accum_us < 0 { 0 } else { accum_us }
+    d := if dt_us < 0 { 0 } else { dt_us }
+    return a + d
+}
+
+law aabb_overlap_symmetric {
+    for ax: int, ay: int, aw: int, ah: int, bx: int, by: int, bw: int, bh: int: aabb_overlaps(ax,
+            ay, aw, ah, bx, by, bw, bh) == aabb_overlaps(bx, by, bw, bh, ax, ay, aw, ah)
+}
+proof {
+    case ax < bx + bw {
+        case bx < ax + aw {
+            case ay < by + bh {
+                case by < ay + ah {
+                    done
+                }
+                case by >= ay + ah {
+                    done
+                }
+            }
+            case ay >= by + bh {
+                case by < ay + ah {
+                    done
+                }
+                case by >= ay + ah {
+                    done
+                }
+            }
+        }
+        case bx >= ax + aw {
+            done
+        }
+    }
+    case ax >= bx + bw {
+        case bx < ax + aw {
+            done
+        }
+        case bx >= ax + aw {
+            done
+        }
+    }
+}
+
+law aabb_overlap_samples {
+    aabb_overlaps(10, 10, 16, 16, 20, 20, 16, 16) &&
+            !aabb_overlaps(0, 0, 10, 10, 10, 0, 10, 10) &&
+            !aabb_overlaps(0, 0, 10, 10, 0, 10, 10, 10)
+}
+proof {
+    done
+}
+
+law clamp_coord_ge_lo {
+    for v: int, lo: int, hi: int: if lo <= hi { clamp_coord(v, lo, hi) >= lo } else { true }
+}
+proof {
+    case lo <= hi {
+        case v < lo {
+            done
+        }
+        case v >= lo {
+            case v > hi {
+                done
+            }
+            case v <= hi {
+                done
+            }
+        }
+    }
+    case lo > hi {
+        done
+    }
+}
+
+law clamp_coord_le_hi {
+    for v: int, lo: int, hi: int: if lo <= hi { clamp_coord(v, lo, hi) <= hi } else { true }
+}
+proof {
+    case lo <= hi {
+        case v < lo {
+            done
+        }
+        case v >= lo {
+            case v > hi {
+                done
+            }
+            case v <= hi {
+                done
+            }
+        }
+    }
+    case lo > hi {
+        done
+    }
+}
+
+law score_exact_spec {
+    for s: int, p: int: if p <= 0 { add_score(s, p) == s } else { add_score(s, p) == s + p }
+}
+proof {
+    case p <= 0 {
+        done
+    }
+    case p > 0 {
+        done
+    }
+}
+
+law wave_exact_spec {
+    for w: int, k: int, t: int: if t < 1 { next_wave(w, k, t) == w } else {
+        if k >= t { next_wave(w, k, t) == w + 1 } else { next_wave(w, k, t) == w }
+    }
+}
+proof {
+    case t < 1 {
+        done
+    }
+    case t >= 1 {
+        case k >= t {
+            done
+        }
+        case k < t {
+            done
+        }
+    }
+}
+
+law step_accum_zero_dt {
+    for a: int: if a < 0 { step_accum(a, 0) == 0 } else { step_accum(a, 0) == a }
+}
+proof {
+    case a < 0 {
+        done
+    }
+    case a >= 0 {
+        done
+    }
+}
+
+law physics_progression_samples {
+    add_score(0, 100) == 100 && add_score(100, -50) == 100 &&
+            next_wave(1, 5, 5) == 2 && next_wave(1, 4, 5) == 1 &&
+            step_accum(-10, 16667) == 16667 && step_accum(1000, -5) == 1000
+}
+proof {
+    done
+}

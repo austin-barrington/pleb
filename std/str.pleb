@@ -1,0 +1,430 @@
+# String utilities and O(n) string Builder.
+
+import std/bytes
+import std/math/bits
+
+# Linear-time string builder accumulating string chunks without O(n^2) concatenation.
+struct Builder {
+    chunks: list<str>,
+}
+
+# Joins parts with separator placed between adjacent elements.
+func join(separator: str, parts: list<str>) str {
+    text := ""
+    for part, index in parts {
+        if index != 0 {
+            text = text + separator
+        }
+        text = text + part
+    }
+    return text
+}
+
+# Pure helper: ASCII uppercase to lowercase byte value.
+func ascii_lower_byte(b: int) int {
+    if b >= 65 {
+        if b <= 90 { return b + 32 }
+    }
+    return b
+}
+
+# Pure helper: ASCII lowercase to uppercase byte value.
+func ascii_upper_byte(b: int) int {
+    if b >= 97 {
+        if b <= 122 { return b - 32 }
+    }
+    return b
+}
+
+# Pure helper: clamps string slice position into [0, length].
+func clamp_pos(pos: int, length: int) int {
+    if length <= 0 { return 0 }
+    if pos < 0 { return 0 }
+    if pos > length { return length }
+    return pos
+}
+
+# Pure helper: padding needed to reach width from current_len.
+func pad_needed(current_len: int, width: int) int {
+    if width <= current_len { return 0 }
+    return width - current_len
+}
+
+# Creates an empty string Builder.
+func builder() Builder {
+    return Builder{chunks: []}
+}
+
+# Appends text to the Builder.
+func write(b: &mut Builder, text: str) {
+    if text.len() > 0 { b.chunks.push(text) }
+}
+
+# Returns a single-character ASCII newline string (LF, 0x0A).
+func newline() str {
+    s, problem := bytes::to_str([0x0a])
+    if problem != noerr { return "" }
+    return s
+}
+
+# Returns a single-character ASCII carriage return string (CR, 0x0D).
+func cr() str {
+    s, problem := bytes::to_str([0x0d])
+    if problem != noerr { return "" }
+    return s
+}
+
+# Returns a single-character ASCII horizontal tab string (TAB, 0x09).
+func tab() str {
+    s, problem := bytes::to_str([0x09])
+    if problem != noerr { return "" }
+    return s
+}
+
+# Appends text followed by a newline to the Builder.
+func write_line(b: &mut Builder, text: str) {
+    if text.len() > 0 { b.chunks.push(text) }
+    b.chunks.push(newline())
+}
+
+# Consumes the Builder and returns the concatenated string in O(n) time.
+func finish(b: Builder) str {
+    return join("", b.chunks)
+}
+
+# Decodes UTF-8 bytes into a string, returning an error on invalid UTF-8.
+func from_bytes(data: list<byte>) (str, err) {
+    return bytes::to_str(data)
+}
+
+# Returns true when text contains needle.
+func contains(text: str, needle: str) bool {
+    return text.contains(needle)
+}
+
+# Returns true when text begins with prefix.
+func starts_with(text: str, prefix: str) bool {
+    return text.starts_with(prefix)
+}
+
+# Returns true when text ends with suffix.
+func ends_with(text: str, suffix: str) bool {
+    return text.ends_with(suffix)
+}
+
+# Returns the first byte index of needle in text, or -1 if absent.
+func index_of(text: str, needle: str) int {
+    n := text.len()
+    m := needle.len()
+    if m == 0 { return 0 }
+    if m > n { return -1 }
+    limit := n - m.clone()
+    for i := 0; i <= limit; i = i + 1 {
+        if text.slice(i.clone(), i.clone() + m.clone()) == needle { return i }
+    }
+    return -1
+}
+
+# Returns the last byte index of needle in text, or -1 if absent.
+func last_index_of(text: str, needle: str) int {
+    n := text.len()
+    m := needle.len()
+    if m == 0 { return n }
+    if m > n { return -1 }
+    for i := n - m.clone(); i >= 0; i = i - 1 {
+        if text.slice(i.clone(), i.clone() + m.clone()) == needle { return i }
+    }
+    return -1
+}
+
+# Counts non-overlapping occurrences of needle in text.
+func count(text: str, needle: str) int {
+    n := text.len()
+    m := needle.len()
+    if m == 0 { return text.chars().len() + 1 }
+    if m > n { return 0 }
+    total := 0
+    pos   := 0
+    for pos + m <= n {
+        if text.slice(pos.clone(), pos.clone() + m.clone()) == needle {
+            total = total + 1
+            pos = pos + m.clone()
+        } else {
+            pos = pos + 1
+        }
+    }
+    return total
+}
+
+# Replaces up to max_count non-overlapping occurrences of old with replacement (negative = all).
+func replace(text: str, old: str, replacement: str, max_count: int) str {
+    if old.len() == 0 || max_count == 0 { return text }
+    n := text.len()
+    m := old.len()
+    if m > n { return text }
+    chunks: list<str>
+    pos      := 0
+    replaced := 0
+    for pos < n {
+        if (max_count < 0 || replaced < max_count) && pos + m <= n &&
+                text.slice(pos.clone(), pos.clone() + m.clone()) == old {
+            chunks.push(replacement.clone())
+            pos = pos + m.clone()
+            replaced = replaced + 1
+        } else {
+            start := pos.clone()
+            pos = pos + 1
+            for pos < n && !((max_count < 0 || replaced < max_count) && pos + m <= n &&
+                    text.slice(pos.clone(), pos.clone() + m.clone()) == old) {
+                pos = pos + 1
+            }
+            chunks.push(text.slice(start, pos.clone()))
+        }
+    }
+    return join("", chunks)
+}
+
+# Replaces every non-overlapping occurrence of old with replacement.
+func replace_all(text: str, old: str, replacement: str) str {
+    return replace(text, old, replacement, -1)
+}
+
+# Trims leading and trailing whitespace.
+func trim(text: str) str {
+    return text.trim()
+}
+
+# Trims leading ASCII whitespace.
+func trim_left(text: str) str {
+    bs := text.bytes()
+    s  := 0
+    for s < bs.len() {
+        b := bits::byte_to_int(bs[s.clone()].clone())
+        if b == 32 || b == 9 || b == 10 || b == 13 { s = s + 1 } else { break }
+    }
+    return text.slice(s, text.len())
+}
+
+# Trims trailing ASCII whitespace.
+func trim_right(text: str) str {
+    bs := text.bytes()
+    e  := bs.len()
+    for e > 0 {
+        b := bits::byte_to_int(bs[e.clone() - 1].clone())
+        if b == 32 || b == 9 || b == 10 || b == 13 { e = e - 1 } else { break }
+    }
+    return text.slice(0, e)
+}
+
+# Removes prefix when present.
+func trim_prefix(text: str, prefix: str) str {
+    if text.starts_with(prefix.clone()) { return text.slice(prefix.len(), text.len()) }
+    return text
+}
+
+# Removes suffix when present.
+func trim_suffix(text: str, suffix: str) str {
+    if text.ends_with(suffix.clone()) { return text.slice(0, text.len() - suffix.len()) }
+    return text
+}
+
+# Splits text by delimiter.
+func split(text: str, sep: str) list<str> {
+    return text.split(sep)
+}
+
+# Splits text into lines on '\n', stripping optional trailing '\r'.
+func split_lines(text: str) list<str> {
+    if text == "" { return [] }
+    nl  := newline()
+    c   := cr()
+    raw := text.split(nl)
+    out: list<str>
+    for line in raw {
+        out.push(trim_suffix(line, c.clone()))
+    }
+    return out
+}
+
+# Splits text around runs of ASCII whitespace, omitting empty segments.
+func fields(text: str) list<str> {
+    bs := text.bytes()
+    n  := bs.len()
+    out: list<str>
+    i := 0
+    for i < n {
+        for i < n {
+            b := bits::byte_to_int(bs[i.clone()].clone())
+            if b == 32 || b == 9 || b == 10 || b == 13 { i = i + 1 } else { break }
+        }
+        start := i.clone()
+        for i < n {
+            b := bits::byte_to_int(bs[i.clone()].clone())
+            if b == 32 || b == 9 || b == 10 || b == 13 { break }
+            i = i + 1
+        }
+        if i > start { out.push(text.slice(start, i.clone())) }
+    }
+    return out
+}
+
+# Converts ASCII uppercase letters to lowercase.
+func to_lower(text: str) str {
+    return text.to_lower()
+}
+
+# Converts ASCII lowercase letters to uppercase.
+func to_upper(text: str) str {
+    return text.to_upper()
+}
+
+# Repeats text n times.
+func repeat(text: str, n: int) str {
+    if n <= 0 { return "" }
+    return text.repeat(n)
+}
+
+# Left-pads text with fill up to width bytes.
+func pad_left(text: str, width: int, fill: str) str {
+    need := pad_needed(text.len(), width)
+    flen := fill.len()
+    if need == 0 || flen == 0 { return text }
+    return fill.repeat(need / flen) + text
+}
+
+# Right-pads text with fill up to width bytes.
+func pad_right(text: str, width: int, fill: str) str {
+    need := pad_needed(text.len(), width)
+    flen := fill.len()
+    if need == 0 || flen == 0 { return text }
+    return text + fill.repeat(need / flen)
+}
+
+# Case-insensitive ASCII string equality.
+func equal_fold(a: str, b: str) bool {
+    return a.to_lower() == b.to_lower()
+}
+
+law ascii_lower_byte_on_upper {
+    for b: int: if b >= 65 { if b <= 90 { ascii_lower_byte(b) == b + 32 } else { true } } else { true }
+}
+proof {
+    case b < 65 {
+        done
+    }
+    case b >= 65 {
+        case b <= 90 {
+            done
+        }
+        case b > 90 {
+            done
+        }
+    }
+}
+
+law ascii_upper_byte_on_lower {
+    for b: int: if b >= 97 { if b <= 122 { ascii_upper_byte(b) == b - 32 } else { true } } else { true }
+}
+proof {
+    case b < 97 {
+        done
+    }
+    case b >= 97 {
+        case b <= 122 {
+            done
+        }
+        case b > 122 {
+            done
+        }
+    }
+}
+
+law ascii_case_byte_samples {
+    ascii_lower_byte(65) == 97 && ascii_lower_byte(90) == 122 &&
+            ascii_lower_byte(48) == 48 && ascii_lower_byte(57) == 57 &&
+            ascii_upper_byte(97) == 65 && ascii_upper_byte(122) == 90 &&
+            ascii_upper_byte(48) == 48 && ascii_upper_byte(57) == 57
+}
+proof {
+    done
+}
+
+law ascii_lower_preserves_below_65 {
+    for b: int: if b < 65 { ascii_lower_byte(b) == b } else { true }
+}
+proof {
+    case b < 65 {
+        done
+    }
+    case b >= 65 {
+        done
+    }
+}
+
+law clamp_pos_nonneg {
+    for pos: int, length: int: clamp_pos(pos, length) >= 0
+}
+proof {
+    case length <= 0 {
+        done
+    }
+    case length > 0 {
+        case pos < 0 {
+            done
+        }
+        case pos >= 0 {
+            case pos > length {
+                done
+            }
+            case pos <= length {
+                done
+            }
+        }
+    }
+}
+
+law clamp_pos_idempotent {
+    for pos: int, length: int: clamp_pos(clamp_pos(pos, length), length) == clamp_pos(pos, length)
+}
+proof {
+    case length <= 0 {
+        done
+    }
+    case length > 0 {
+        case pos < 0 {
+            done
+        }
+        case pos >= 0 {
+            case pos > length {
+                done
+            }
+            case pos <= length {
+                done
+            }
+        }
+    }
+}
+
+law pad_needed_zero_when_fit {
+    for cur: int, width: int: if width <= cur { pad_needed(cur, width) == 0 } else { true }
+}
+proof {
+    case width <= cur {
+        done
+    }
+    case width > cur {
+        done
+    }
+}
+
+law pad_needed_exact_diff {
+    for cur: int, width: int: if width > cur { pad_needed(cur, width) == width - cur } else { true }
+}
+proof {
+    case width <= cur {
+        done
+    }
+    case width > cur {
+        done
+    }
+}

@@ -1,0 +1,382 @@
+# Structured leveled logging to stderr.
+
+import std/io
+import std/str
+
+# Log severity level ordered from debug (0) to error_level (3).
+choice Level {
+    debug,
+    info,
+    warn,
+    error_level,
+}
+
+# Structured logger with minimum severity threshold and optional prefix.
+struct Logger {
+    min_level: Level,
+    prefix:    str,
+}
+
+# Pure helper: numeric rank of a severity level (0..3).
+func level_rank(lvl: Level) int {
+    return case lvl{
+            debug => 0,
+            info => 1,
+            warn => 2,
+            error_level => 3,
+    }
+}
+
+# Pure helper: canonical uppercase label of a severity level.
+func level_name(lvl: Level) str {
+    return case lvl{
+            debug => "DEBUG",
+            info => "INFO",
+            warn => "WARN",
+            error_level => "ERROR",
+    }
+}
+
+# Pure helper: true when an event at `lvl` passes a logger configured at `min_lvl`.
+func should_log(min_lvl: Level, lvl: Level) bool {
+    return level_rank(lvl) >= level_rank(min_lvl)
+}
+
+# Creates a default logger at info level with no prefix.
+func default_logger() Logger {
+    return Logger{min_level: Level.info, prefix: ""}
+}
+
+# Creates a logger with an explicit minimum level and prefix.
+func new(min_level: Level, prefix: str) Logger {
+    return Logger{min_level: min_level, prefix: prefix}
+}
+
+# Formats a structured log line with optional key=value pairs.
+func format_entry(lvl: Level, prefix: str, message: str, fields: list<(str, str)>) str {
+    parts: list<str> = ["level=" + level_name(lvl)]
+    if prefix != "" { parts.push("component=" + prefix) }
+    parts.push("msg=" + message)
+    for kv in fields {
+        parts.push(kv.0 + "=" + kv.1)
+    }
+    return str::join(" ", parts)
+}
+
+# Emits a log entry to stderr if lvl meets logger.min_level.
+func emit(logger: &Logger, lvl: Level, message: str, fields: list<(str, str)>) err {
+    if !should_log(logger.min_level.clone(), lvl.clone()) { return noerr }
+    line := format_entry(lvl, logger.prefix.clone(), message, fields)
+    return io::eprint(line)
+}
+
+# Emits a DEBUG log entry.
+func log_debug(logger: &Logger, message: str) err {
+    return emit(logger, Level.debug, message, [])
+}
+
+# Emits an INFO log entry.
+func log_info(logger: &Logger, message: str) err {
+    return emit(logger, Level.info, message, [])
+}
+
+# Emits a WARN log entry.
+func log_warn(logger: &Logger, message: str) err {
+    return emit(logger, Level.warn, message, [])
+}
+
+# Emits an ERROR log entry.
+func log_error(logger: &Logger, message: str) err {
+    return emit(logger, Level.error_level, message, [])
+}
+
+law level_rank_bounds {
+    for lvl: Level: level_rank(lvl) >= 0 && level_rank(lvl) <= 3
+}
+proof {
+    cases lvl {
+        case debug {
+            done
+        }
+        case info {
+            done
+        }
+        case warn {
+            done
+        }
+        case error_level {
+            done
+        }
+    }
+}
+
+law should_log_reflexive {
+    for lvl: Level: should_log(lvl, lvl)
+}
+proof {
+    cases lvl {
+        case debug {
+            done
+        }
+        case info {
+            done
+        }
+        case warn {
+            done
+        }
+        case error_level {
+            done
+        }
+    }
+}
+
+law debug_allows_all_levels {
+    for lvl: Level: should_log(Level.debug, lvl)
+}
+proof {
+    cases lvl {
+        case debug {
+            done
+        }
+        case info {
+            done
+        }
+        case warn {
+            done
+        }
+        case error_level {
+            done
+        }
+    }
+}
+
+law error_always_passes_filter {
+    for min_lvl: Level: should_log(min_lvl, Level.error_level)
+}
+proof {
+    cases min_lvl {
+        case debug {
+            done
+        }
+        case info {
+            done
+        }
+        case warn {
+            done
+        }
+        case error_level {
+            done
+        }
+    }
+}
+
+law should_log_transitive {
+    for a: Level, b: Level, c: Level: if should_log(a, b) { if should_log(b, c) { should_log(a, c) } else { true } } else { true }
+}
+proof {
+    cases a {
+        case debug {
+            cases b {
+                case debug {
+                    cases c {
+                        case debug {
+                            done
+                        }
+                        case info {
+                            done
+                        }
+                        case warn {
+                            done
+                        }
+                        case error_level {
+                            done
+                        }
+                    }
+                }
+                case info {
+                    cases c {
+                        case debug {
+                            done
+                        }
+                        case info {
+                            done
+                        }
+                        case warn {
+                            done
+                        }
+                        case error_level {
+                            done
+                        }
+                    }
+                }
+                case warn {
+                    cases c {
+                        case debug {
+                            done
+                        }
+                        case info {
+                            done
+                        }
+                        case warn {
+                            done
+                        }
+                        case error_level {
+                            done
+                        }
+                    }
+                }
+                case error_level {
+                    cases c {
+                        case debug {
+                            done
+                        }
+                        case info {
+                            done
+                        }
+                        case warn {
+                            done
+                        }
+                        case error_level {
+                            done
+                        }
+                    }
+                }
+            }
+        }
+        case info {
+            cases b {
+                case debug {
+                    done
+                }
+                case info {
+                    cases c {
+                        case debug {
+                            done
+                        }
+                        case info {
+                            done
+                        }
+                        case warn {
+                            done
+                        }
+                        case error_level {
+                            done
+                        }
+                    }
+                }
+                case warn {
+                    cases c {
+                        case debug {
+                            done
+                        }
+                        case info {
+                            done
+                        }
+                        case warn {
+                            done
+                        }
+                        case error_level {
+                            done
+                        }
+                    }
+                }
+                case error_level {
+                    cases c {
+                        case debug {
+                            done
+                        }
+                        case info {
+                            done
+                        }
+                        case warn {
+                            done
+                        }
+                        case error_level {
+                            done
+                        }
+                    }
+                }
+            }
+        }
+        case warn {
+            cases b {
+                case debug {
+                    done
+                }
+                case info {
+                    done
+                }
+                case warn {
+                    cases c {
+                        case debug {
+                            done
+                        }
+                        case info {
+                            done
+                        }
+                        case warn {
+                            done
+                        }
+                        case error_level {
+                            done
+                        }
+                    }
+                }
+                case error_level {
+                    cases c {
+                        case debug {
+                            done
+                        }
+                        case info {
+                            done
+                        }
+                        case warn {
+                            done
+                        }
+                        case error_level {
+                            done
+                        }
+                    }
+                }
+            }
+        }
+        case error_level {
+            cases b {
+                case debug {
+                    done
+                }
+                case info {
+                    done
+                }
+                case warn {
+                    done
+                }
+                case error_level {
+                    cases c {
+                        case debug {
+                            done
+                        }
+                        case info {
+                            done
+                        }
+                        case warn {
+                            done
+                        }
+                        case error_level {
+                            done
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+law level_order_strict {
+    level_rank(Level.debug) < level_rank(Level.info) &&
+            level_rank(Level.info) < level_rank(Level.warn) &&
+            level_rank(Level.warn) < level_rank(Level.error_level)
+}
+proof {
+    done
+}

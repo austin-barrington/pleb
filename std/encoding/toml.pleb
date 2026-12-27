@@ -1,0 +1,447 @@
+# TOML parser and serializer supporting tables, strings, ints, bools, arrays, and inline tables.
+
+import std/math/bits
+import std/sort
+import std/str
+import std/strconv
+
+# A typed TOML value.
+choice Value {
+    tstr  (str),
+    tint  (int),
+    tbool (bool),
+    tarr  (list<str>),
+    ttable(map<str, str>),
+}
+
+# Parsed TOML document mapping "[section]" -> (key -> Value). Root keys live under section "".
+struct Document {
+    sections: map<str, map<str, Value>>,
+}
+
+# Pure value kind tag (map-free for total proof verification).
+choice ValueKind {
+    k_str,
+    k_int,
+    k_bool,
+    k_arr,
+    k_table,
+}
+
+# Pure helper: returns true when ASCII byte is allowed in a bare TOML key.
+func is_bare_key_byte(b: int) bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            (b >= 48 && b <= 57) || b == 45 || b == 95
+}
+
+# Pure helper: classifies whether a ValueKind is scalar (str, int, bool).
+func is_scalar_kind(k: ValueKind) bool {
+    return case k{
+            k_str => true,
+            k_int => true,
+            k_bool => true,
+            k_arr => false,
+            k_table => false,
+    }
+}
+
+# Pure helper: canonical name of a ValueKind.
+func kind_name(k: ValueKind) str {
+    return case k{
+            k_str => "str",
+            k_int => "int",
+            k_bool => "bool",
+            k_arr => "array",
+            k_table => "table",
+    }
+}
+
+# Pure helper: classifies whether a Value is a scalar (string, int, bool).
+func is_scalar(v: Value) bool {
+    return case v{
+            tstr(s) => true,
+            tint(n) => true,
+            tbool(b) => true,
+            tarr(xs) => false,
+            ttable(m) => false,
+    }
+}
+
+# Pure helper: kind tag string of a TOML Value.
+func value_kind(v: Value) str {
+    return case v{
+            tstr(s) => "str",
+            tint(n) => "int",
+            tbool(b) => "bool",
+            tarr(xs) => "array",
+            ttable(m) => "table",
+    }
+}
+
+func strip_comment(line: str) str {
+    bs        := line.bytes()
+    in_quotes := false
+    escaped   := false
+    for i := 0; i < bs.len(); i = i + 1 {
+        b := bits::byte_to_int(bs[i.clone()].clone())
+        if escaped {
+            escaped = false
+            continue
+        }
+        if in_quotes {
+            if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_quotes = false
+            }
+        } else {
+            if b == 34 {
+                in_quotes = true
+            } else if b == 35 {
+                return line.slice(0, i)
+            }
+        }
+    }
+    return line
+}
+
+func split_top_level(text: str, sep_byte: int) list<str> {
+    bs        := text.bytes()
+    in_quotes := false
+    escaped   := false
+    depth     := 0
+    start     := 0
+    parts: list<str>
+    for i := 0; i < bs.len(); i = i + 1 {
+        b := bits::byte_to_int(bs[i.clone()].clone())
+        if escaped {
+            escaped = false
+            continue
+        }
+        if in_quotes {
+            if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_quotes = false
+            }
+        } else {
+            if b == 34 {
+                in_quotes = true
+            } else if b == 91 || b == 123 {
+                depth = depth + 1
+            } else if b == 93 || b == 125 {
+                depth = depth - 1
+            } else if b == sep_byte && depth == 0 {
+                parts.push(text.slice(start.clone(), i.clone()).trim())
+                start = i.clone() + 1
+            }
+        }
+    }
+    tail := text.slice(start, text.len()).trim()
+    if tail != "" { parts.push(tail) }
+    return parts
+}
+
+func parse_key(raw: str) (str, err) {
+    t := raw.trim()
+    if t == "" { return "", error("toml: empty key") }
+    if t.starts_with("\"") { return strconv::unquote(t) }
+    bs := t.bytes()
+    for i := 0; i < bs.len(); i = i + 1 {
+        if !is_bare_key_byte(bits::byte_to_int(bs[i.clone()].clone())) {
+            return "", error("toml: invalid bare key character")
+        }
+    }
+    return t, noerr
+}
+
+func parse_value(raw: str) (Value, err) {
+    t := raw.trim()
+    if t == "" { return Value.tstr(""), error("toml: empty value") }
+    if t.starts_with("\"") {
+        s, uerr := strconv::unquote(t)
+        if uerr != noerr { return Value.tstr(""), uerr }
+        return Value.tstr(s), noerr
+    }
+    if t == "true" { return Value.tbool(true), noerr }
+    if t == "false" { return Value.tbool(false), noerr }
+    if t.starts_with("[") && t.ends_with("]") {
+        inner := t.slice(1, t.len() - 1).trim()
+        items: list<str>
+        if inner != "" {
+            for part in split_top_level(inner, 44) {
+                if part.starts_with("\"") {
+                    s, uerr := strconv::unquote(part)
+                    if uerr != noerr { return Value.tstr(""), uerr }
+                    items.push(s)
+                } else {
+                    items.push(part)
+                }
+            }
+        }
+        return Value.tarr(items), noerr
+    }
+    if t.starts_with("{") && t.ends_with("}") {
+        inner := t.slice(1, t.len() - 1).trim()
+        tbl: map<str, str>
+        if inner != "" {
+            for part in split_top_level(inner, 44) {
+                eq := str::index_of(part.clone(), "=")
+                if eq < 0 { return Value.tstr(""), error("toml: expected '=' inside inline table") }
+                k, kerr := parse_key(part.slice(0, eq.clone()))
+                if kerr != noerr { return Value.tstr(""), kerr }
+                vraw := part.slice(eq + 1, part.len()).trim()
+                if vraw.starts_with("\"") {
+                    vs, verr := strconv::unquote(vraw)
+                    if verr != noerr { return Value.tstr(""), verr }
+                    tbl.put(k, vs)
+                } else {
+                    tbl.put(k, vraw)
+                }
+            }
+        }
+        return Value.ttable(tbl), noerr
+    }
+    iv, ierr := strconv::atoi(t)
+    if ierr == noerr { return Value.tint(iv), noerr }
+    return Value.tstr(""), error("toml: unsupported value syntax")
+}
+
+# Parses a TOML document into sections and typed Values.
+func parse(source: str) (Document, err) {
+    empty := Document{sections: map<str, map<str, Value>>{}}
+    secs: map<str, map<str, Value>>
+    cur_name := ""
+    cur_map: map<str, Value>
+    lines := str::split_lines(source)
+    for line in lines {
+        cleaned := strip_comment(line).trim()
+        if cleaned == "" { continue }
+        if cleaned.starts_with("[") && cleaned.ends_with("]") {
+            secs.put(cur_name.clone(), cur_map)
+            sec_name := cleaned.slice(1, cleaned.len() - 1).trim()
+            if sec_name == "" { return empty, error("toml: empty section header") }
+            cur_name = sec_name.clone()
+            existing := secs.get(cur_name.clone())
+            cur_map = if existing.is_some { existing.value } else { map<str, Value>{} }
+            continue
+        }
+        eq   := -1
+        bs   := cleaned.bytes()
+        in_q := false
+        for i := 0; i < bs.len(); i = i + 1 {
+            b := bits::byte_to_int(bs[i.clone()].clone())
+            if b == 34 { in_q = !in_q }
+            if !in_q && b == 61 {
+                eq = i
+                break
+            }
+        }
+        if eq < 0 { return empty, error("toml: expected key = value") }
+        k, kerr := parse_key(cleaned.slice(0, eq.clone()))
+        if kerr != noerr { return empty, kerr }
+        v, verr := parse_value(cleaned.slice(eq + 1, cleaned.len()))
+        if verr != noerr { return empty, verr }
+        cur_map.put(k, v)
+    }
+    secs.put(cur_name, cur_map)
+    return Document{sections: secs}, noerr
+}
+
+# Looks up a string value in section/key.
+func get_str(doc: &Document, section: str, key: str) opt<str> {
+    sec := doc.sections.get(section)
+    if sec.is_some {
+        found := sec.value.get(key)
+        if found.is_some {
+            return case found.value{
+                    tstr(s) => opt.some(s),
+                    tint(n) => opt.none,
+                    tbool(b) => opt.none,
+                    tarr(xs) => opt.none,
+                    ttable(m) => opt.none,
+            }
+        }
+    }
+    return opt.none
+}
+
+# Looks up an integer value in section/key.
+func get_int(doc: &Document, section: str, key: str) opt<int> {
+    sec := doc.sections.get(section)
+    if sec.is_some {
+        found := sec.value.get(key)
+        if found.is_some {
+            return case found.value{
+                    tstr(s) => opt.none,
+                    tint(n) => opt.some(n),
+                    tbool(b) => opt.none,
+                    tarr(xs) => opt.none,
+                    ttable(m) => opt.none,
+            }
+        }
+    }
+    return opt.none
+}
+
+# Looks up a boolean value in section/key.
+func get_bool(doc: &Document, section: str, key: str) opt<bool> {
+    sec := doc.sections.get(section)
+    if sec.is_some {
+        found := sec.value.get(key)
+        if found.is_some {
+            return case found.value{
+                    tstr(s) => opt.none,
+                    tint(n) => opt.none,
+                    tbool(b) => opt.some(b),
+                    tarr(xs) => opt.none,
+                    ttable(m) => opt.none,
+            }
+        }
+    }
+    return opt.none
+}
+
+# Looks up an inline table value in section/key.
+func get_table(doc: &Document, section: str, key: str) opt<map<str, str>> {
+    sec := doc.sections.get(section)
+    if sec.is_some {
+        found := sec.value.get(key)
+        if found.is_some {
+            return case found.value{
+                    tstr(s) => opt.none,
+                    tint(n) => opt.none,
+                    tbool(b) => opt.none,
+                    tarr(xs) => opt.none,
+                    ttable(m) => opt.some(m),
+            }
+        }
+    }
+    return opt.none
+}
+
+# Returns the sorted section map for section (or empty map if absent).
+func section(doc: &Document, name: str) map<str, Value> {
+    found := doc.sections.get(name)
+    if found.is_some { return found.value }
+    return map<str, Value>{}
+}
+
+func format_key(k: str) str {
+    bs   := k.bytes()
+    bare := bs.len() > 0
+    for i := 0; i < bs.len(); i = i + 1 {
+        if !is_bare_key_byte(bits::byte_to_int(bs[i.clone()].clone())) {
+            bare = false
+            break
+        }
+    }
+    if bare { return k }
+    return strconv::quote(k)
+}
+
+func format_tarr(xs: list<str>) str {
+    parts: list<str>
+    for x in xs { parts.push(strconv::quote(x)) }
+    return "[" + str::join(", ", parts) + "]"
+}
+
+func format_ttable(m: map<str, str>) str {
+    parts: list<str>
+    for k in sort::strs(m.keys()) {
+        val := m.get(k.clone())
+        if val.is_some { parts.push(format_key(k) + " = " + strconv::quote(val.value)) }
+    }
+    return "{ " + str::join(", ", parts) + " }"
+}
+
+func format_value(v: Value) str {
+    return case v{
+            tstr(s) => strconv::quote(s),
+            tint(n) => n.to_str(),
+            tbool(b) => if b { "true" } else { "false" },
+            tarr(xs) => format_tarr(xs),
+            ttable(m) => format_ttable(m),
+    }
+}
+
+# Serializes a TOML Document deterministically with sorted sections and keys.
+func stringify(doc: &Document) str {
+    nl := str::newline()
+    lines: list<str>
+    names := sort::strs(doc.sections.keys())
+    for sec_name in names {
+        sec_opt := doc.sections.get(sec_name.clone())
+        if sec_opt.is_some {
+            entries := sec_opt.value
+            keys    := sort::strs(entries.keys())
+            if keys.len() == 0 && sec_name == "" { continue }
+            if lines.len() > 0 { lines.push("") }
+            if sec_name != "" { lines.push("[" + sec_name + "]") }
+            for k in keys {
+                vopt := entries.get(k.clone())
+                if vopt.is_some { lines.push(format_key(k) + " = " + format_value(vopt.value)) }
+            }
+        }
+    }
+    if lines.len() == 0 { return "" }
+    return str::join(nl.clone(), lines) + nl
+}
+
+law bare_key_chars_valid {
+    is_bare_key_byte(65) && is_bare_key_byte(97) && is_bare_key_byte(48) &&
+            is_bare_key_byte(45) && is_bare_key_byte(95) &&
+            !is_bare_key_byte(47) && !is_bare_key_byte(46) && !is_bare_key_byte(32)
+}
+proof {
+    done
+}
+
+law scalar_classification_str_int_bool {
+    is_scalar_kind(ValueKind.k_str) && is_scalar_kind(ValueKind.k_int) &&
+            is_scalar_kind(ValueKind.k_bool)
+}
+proof {
+    done
+}
+
+law non_scalar_classification {
+    !is_scalar_kind(ValueKind.k_arr) && !is_scalar_kind(ValueKind.k_table)
+}
+proof {
+    done
+}
+
+law value_kind_tags {
+    kind_name(ValueKind.k_str) == "str" &&
+            kind_name(ValueKind.k_int) == "int" &&
+            kind_name(ValueKind.k_bool) == "bool" &&
+            kind_name(ValueKind.k_arr) == "array" &&
+            kind_name(ValueKind.k_table) == "table"
+}
+proof {
+    done
+}
+
+law value_kind_total {
+    for k: ValueKind: is_scalar_kind(k) || !is_scalar_kind(k)
+}
+proof {
+    cases k {
+        case k_str {
+            done
+        }
+        case k_int {
+            done
+        }
+        case k_bool {
+            done
+        }
+        case k_arr {
+            done
+        }
+        case k_table {
+            done
+        }
+    }
+}

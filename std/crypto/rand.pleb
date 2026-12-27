@@ -1,0 +1,114 @@
+import std/encoding/hex
+import std/math/bits
+
+# Cryptographically secure random number generation backed by OS entropy (getrandom / BCrypt / arc4random).
+
+import host/rand
+
+# Pure helper: validates requested random byte count (0..1 MiB).
+func valid_byte_count(n: int) bool {
+    return n >= 0 && n <= 1048576
+}
+
+# Pure helper: computes unbiased rejection threshold for uniform [0, bound) sampling from 32-bit words.
+func rejection_limit32(bound: int) int {
+    if bound <= 0 { return 0 }
+    d := bound.clone()
+    if d == 0 { return 0 }
+    return 4294967296 - (4294967296 % d)
+}
+
+# Returns count cryptographically secure random bytes from the OS CSPRNG.
+func bytes(count: int) (list<byte>, err) {
+    if !valid_byte_count(count.clone()) {
+        return [], error("crypto/rand: count must be between 0 and 1048576")
+    }
+    return rand::fill_bytes(count)
+}
+
+# Returns a cryptographically secure random unsigned 32-bit integer.
+func u32() (int, err) {
+    bs, problem := bytes(4)
+    if problem != noerr { return 0, problem }
+    b0 := bits::byte_to_int(bs[0].clone())
+    b1 := bits::byte_to_int(bs[1].clone())
+    b2 := bits::byte_to_int(bs[2].clone())
+    b3 := bits::byte_to_int(bs[3].clone())
+    return b0 * 16777216 + b1 * 65536 + b2 * 256 + b3, noerr
+}
+
+# Returns a cryptographically secure random unsigned 64-bit integer.
+func u64() (int, err) {
+    bs, problem := bytes(8)
+    if problem != noerr { return 0, problem }
+    acc := 0
+    for i := 0; i < 8; i = i + 1 {
+        acc = acc * 256 + bits::byte_to_int(bs[i.clone()].clone())
+    }
+    return acc, noerr
+}
+
+# Returns n random bytes formatted as a 2*n character lowercase hexadecimal token.
+func token_hex(n_bytes: int) (str, err) {
+    bs, problem := bytes(n_bytes)
+    if problem != noerr { return "", problem }
+    return hex::encode(&bs), noerr
+}
+
+# Returns a uniform CSPRNG integer in [0, bound) using rejection sampling (bound in 1..2^32).
+func intn(bound: int) (int, err) {
+    if bound <= 0 || bound > 4294967296 {
+        return 0, error("crypto/rand: bound must be between 1 and 2^32")
+    }
+    limit := rejection_limit32(bound.clone())
+    for attempt := 0; attempt < 64; attempt = attempt + 1 {
+        v, problem := u32()
+        if problem != noerr { return 0, problem }
+        if v < limit {
+            d := bound.clone()
+            if d == 0 { return 0, error("crypto/rand: invalid bound") }
+            return v % d, noerr
+        }
+    }
+    return 0, error("crypto/rand: rejection sampling budget exceeded")
+}
+
+law valid_byte_count_bounds {
+    valid_byte_count(0) && valid_byte_count(32) && valid_byte_count(1048576) &&
+            !valid_byte_count(-1) && !valid_byte_count(1048577)
+}
+proof {
+    done
+}
+
+law valid_byte_count_rejects_negative {
+    for n: int: if n < 0 { !valid_byte_count(n) } else { true }
+}
+proof {
+    case n < 0 {
+        done
+    }
+    case n >= 0 {
+        done
+    }
+}
+
+law rejection_limit_nonpos_zero {
+    for b: int: if b <= 0 { rejection_limit32(b) == 0 } else { true }
+}
+proof {
+    case b <= 0 {
+        done
+    }
+    case b > 0 {
+        done
+    }
+}
+
+law rejection_limit_power_of_two_exact {
+    rejection_limit32(1) == 4294967296 && rejection_limit32(2) == 4294967296 &&
+            rejection_limit32(256) == 4294967296 && rejection_limit32(10) == 4294967290
+}
+proof {
+    done
+}

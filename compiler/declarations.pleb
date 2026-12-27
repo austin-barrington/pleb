@@ -1,0 +1,134 @@
+import arena
+
+type Node = (str, str, int, int, list<int>)
+type Edge = (int, list<int>)
+
+func expression_dependencies(
+    nodes:  &list<Node>,
+    root:   int,
+    locals: &list<str>,
+    names:  &map<str, int>
+) list<int> {
+    pending := [root]
+    dependencies: list<int>
+    for pending.len() != 0 {
+        index := pending[pending.len() - 1].clone()
+        pending.pop()
+        item := arena::get(nodes, index)
+        if item.0 == "name" && !locals.contains(item.1.clone()) {
+            declaration := names.get(item.1)
+            if declaration.is_some { dependencies.push(declaration.value) }
+        } else if (item.0 != "projection" || !item.1.starts_with("::")) &&
+                item.0 != "anonymous-function" {
+            for child in item.4 { pending.push(child) }
+        }
+    }
+    return dependencies
+}
+
+func dependencies(nodes: &list<Node>, declaration: int, names: &map<str, int>) list<int> {
+    item := arena::get(nodes, declaration)
+    locals: list<str>
+    if item.0 == "constant" {
+        return expression_dependencies(nodes, item.4[0].clone(), &locals, names)
+    }
+    if item.0 != "function" { return [] }
+    params := arena::get(nodes, item.4[0].clone()).4.clone()
+    for parameter in params { locals.push(arena::get(nodes, parameter).1.clone()) }
+    work := [(item.4.slice(2, item.4.len()), locals)]
+    edges: list<int>
+    for work.len() != 0 {
+        frame := work[work.len() - 1].clone()
+        work.pop()
+        visible := frame.1
+        for statement in frame.0 {
+            body := arena::get(nodes, statement)
+            if body.0 == "for" && body.4.len() >= 3 && arena::get(nodes, body.4[0].clone()).0 ==
+                    "range-name" {
+                count := body.4.len()
+                edges = edges + expression_dependencies(nodes, body.4[count - 2].clone(), &visible,
+                        names)
+                bindings := visible.clone()
+                for binding in body.4.slice(0, count - 2) { bindings.push(arena::get(nodes, binding).1.clone()) }
+                nested := arena::get(nodes, body.4[count - 1]).4.clone()
+                work.push((nested, bindings))
+            } else if body.0 == "for" && body.4.len() == 4 {
+                bindings := visible.clone()
+                init     := arena::get(nodes, body.4[0].clone())
+                post     := arena::get(nodes, body.4[2].clone())
+                for expression in init.4 { edges = edges + expression_dependencies(nodes, expression, &bindings, names) }
+                if init.0 == "bind" || init.0 == "typed-binding" { bindings.push(init.1) }
+                edges = edges + expression_dependencies(nodes, body.4[1].clone(), &bindings, names)
+                for expression in post.4 { edges = edges + expression_dependencies(nodes, expression, &bindings, names) }
+                work.push((arena::get(nodes, body.4[3]).4.clone(), bindings))
+            } else if body.0 == "if" || (body.0 == "for" && body.4.len() != 0 && body.4.len() <=
+                    2) {
+                start := if body.0 == "for" && body.4.len() == 1 { 0 } else { 1 }
+                if start == 1 {
+                    edges = edges + expression_dependencies(nodes, body.4[0].clone(), &visible,
+                            names)
+                }
+                branches := body.4.slice(start, body.4.len())
+                for branch in branches {
+                    nested := arena::get(nodes, branch).4.clone()
+                    work.push((nested, visible.clone()))
+                }
+            } else if body.0 == "binding-group" {
+                values := arena::get(nodes, body.4[body.4.len() - 1].clone()).4.clone()
+                for expression in values {
+                    edges = edges + expression_dependencies(nodes, expression, &visible, names)
+                }
+                for binding in body.4.slice(0, body.4.len() - 1) {
+                    visible.push(arena::get(nodes, binding).1.clone())
+                }
+            } else if body.0 == "bind" || body.0 == "return" || body.0 == "assign" ||
+                    body.0 == "typed-binding" || body.0 == "expression-statement" {
+                for expression in body.4.clone() {
+                    edges = edges + expression_dependencies(nodes, expression, &visible, names)
+                }
+                if body.0 == "bind" || body.0 == "typed-binding" { visible.push(body.1) }
+            }
+        }
+    }
+    return edges
+}
+
+func order(nodes: &list<Node>, roots: list<int>) (list<int>, err) {
+    names: map<str, int>
+    for index in roots.clone() {
+        item := arena::get(nodes, index.clone())
+        if item.0 == "constant" || item.0 == "function" { names.put(item.1, index) }
+    }
+    pending: list<Edge>
+    for index in roots {
+        edges := dependencies(nodes, index.clone(), &names)
+        pending.push((index, edges))
+    }
+    result: list<int>
+    completed: map<int, bool>
+    for pending.len() != 0 {
+        before := pending.len()
+        remaining: list<Edge>
+        for item in pending {
+            ready := true
+            for dependency in item.1.clone() {
+                if !completed.get(dependency).is_some {
+                    ready = false
+                    break
+                }
+            }
+            if ready {
+                completed.put(item.0.clone(), true)
+                result.push(item.0)
+            } else {
+                remaining.push(item)
+            }
+        }
+        if remaining.len() != 0 && remaining.len() == before {
+            node := arena::get(nodes, remaining[0].0)
+            return [], error("E106 %d..%d cyclic dependencies involving %s", node.2, node.3, node.1)
+        }
+        pending = remaining
+    }
+    return result, noerr
+}

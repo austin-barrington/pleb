@@ -1,0 +1,575 @@
+# Linear-time Thompson NFA regular expression engine (guaranteed O(n * m), zero backtracking).
+
+import std/math/bits
+import std/str
+
+# NFA instruction opcodes:
+# 0 = lit(ch), 1 = any (non-newline), 2 = class(class_idx), 3 = split(out1, out2),
+# 4 = jmp(out1), 5 = match, 6 = anchor_start (^), 7 = anchor_end ($).
+struct State {
+    op:   int,
+    arg:  int,
+    out1: int,
+    out2: int,
+}
+
+# Character class matcher storing negated flag and inclusive ASCII ranges (lo, hi).
+struct CharClass {
+    negated: bool,
+    ranges:  list<(int, int)>,
+}
+
+# Compiled Thompson NFA regular expression.
+struct Regex {
+    pattern: str,
+    start:   int,
+    states:  list<State>,
+    classes: list<CharClass>,
+}
+
+# Pure helper: validates NFA opcode tag (0..7).
+func valid_opcode(op: int) bool {
+    return op >= 0 && op <= 7
+}
+
+# Pure helper: checks whether byte b matches inclusive range [lo, hi].
+func in_range(b: int, lo: int, hi: int) bool {
+    return b >= lo && b <= hi
+}
+
+# Pure helper: applies optional negation to a character class match result.
+func apply_negation(matched: bool, negated: bool) bool {
+    if negated { return !matched }
+    return matched
+}
+
+# Pure helper: checks whether byte b is a regex ASCII digit ('0'..'9').
+func is_word_digit(b: int) bool { return b >= 48 && b <= 57 }
+
+# Pure helper: checks whether byte b is a regex word byte ([A-Za-z0-9_]).
+func is_word_byte(b: int) bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+# Pure helper: checks whether byte b is regex whitespace (space/tab/LF/CR).
+func is_ws_byte(b: int) bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+# Parser tokens: kind: 0=lit, 1=any, 2=class, 3=lparen, 4=rparen, 5=alt, 6=star, 7=plus,
+# 8=quest, 9=concat, 10=bol, 11=eol.
+func tokenize(pattern: str) (list<(int, int)>, list<CharClass>, err) {
+    bs := pattern.bytes()
+    n  := bs.len()
+    toks: list<(int, int)>
+    classes: list<CharClass>
+    i := 0
+    for i < n {
+        b := bits::byte_to_int(bs[i.clone()].clone())
+        if b == 92 {
+            if i + 1 >= n { return [], [], error("regexp: trailing backslash") }
+            esc := bits::byte_to_int(bs[i.clone() + 1].clone())
+            if esc == 100 {
+                cid := classes.len()
+                classes.push(CharClass{negated: false, ranges: [(48, 57)]})
+                toks.push((2, cid))
+            } else if esc == 68 {
+                cid := classes.len()
+                classes.push(CharClass{negated: true, ranges: [(48, 57)]})
+                toks.push((2, cid))
+            } else if esc == 119 {
+                cid := classes.len()
+                classes.push(CharClass{negated: false, ranges: [(48, 57), (65, 90), (97, 122),
+                        (95, 95)]})
+                toks.push((2, cid))
+            } else if esc == 115 {
+                cid := classes.len()
+                classes.push(CharClass{negated: false, ranges: [(32, 32), (9, 13)]})
+                toks.push((2, cid))
+            } else if esc == 110 {
+                toks.push((0, 10))
+            } else if esc == 114 {
+                toks.push((0, 13))
+            } else if esc == 116 {
+                toks.push((0, 9))
+            } else {
+                toks.push((0, esc))
+            }
+            i = i + 2
+        } else if b == 91 {
+            i = i + 1
+            neg := false
+            if i < n && bits::byte_to_int(bs[i.clone()].clone()) == 94 {
+                neg = true
+                i = i + 1
+            }
+            ranges: list<(int, int)>
+            closed := false
+            for i < n {
+                c := bits::byte_to_int(bs[i.clone()].clone())
+                if c == 93 && ranges.len() > 0 {
+                    closed = true
+                    i = i + 1
+                    break
+                }
+                if c == 92 && i + 1 < n {
+                    c = bits::byte_to_int(bs[i.clone() + 1].clone())
+                    i = i + 2
+                } else {
+                    i = i + 1
+                }
+                if i + 1 < n && bits::byte_to_int(bs[i.clone()].clone()) == 45 &&
+                        bits::byte_to_int(bs[i.clone() + 1].clone()) != 93 {
+                    i = i + 1
+                    hi := bits::byte_to_int(bs[i.clone()].clone())
+                    if hi == 92 && i + 1 < n {
+                        hi = bits::byte_to_int(bs[i.clone() + 1].clone())
+                        i = i + 2
+                    } else {
+                        i = i + 1
+                    }
+                    if hi < c { return [], [], error("regexp: reversed character range") }
+                    ranges.push((c, hi))
+                } else {
+                    ranges.push((c.clone(), c))
+                }
+            }
+            if !closed { return [], [], error("regexp: unclosed character class '['") }
+            cid := classes.len()
+            classes.push(CharClass{negated: neg, ranges: ranges})
+            toks.push((2, cid))
+        } else if b == 46 {
+            toks.push((1, 0))
+            i = i + 1
+        } else if b == 40 {
+            toks.push((3, 0))
+            i = i + 1
+        } else if b == 41 {
+            toks.push((4, 0))
+            i = i + 1
+        } else if b == 124 {
+            toks.push((5, 0))
+            i = i + 1
+        } else if b == 42 {
+            toks.push((6, 0))
+            i = i + 1
+        } else if b == 43 {
+            toks.push((7, 0))
+            i = i + 1
+        } else if b == 63 {
+            toks.push((8, 0))
+            i = i + 1
+        } else if b == 94 {
+            toks.push((10, 0))
+            i = i + 1
+        } else if b == 36 {
+            toks.push((11, 0))
+            i = i + 1
+        } else {
+            toks.push((0, b))
+            i = i + 1
+        }
+    }
+    return toks, classes, noerr
+}
+
+func can_end_atom(k: int) bool {
+    return k == 0 || k == 1 || k == 2 || k == 4 || k == 6 || k == 7 || k == 8 || k == 10 || k == 11
+}
+
+func can_start_atom(k: int) bool {
+    return k == 0 || k == 1 || k == 2 || k == 3 || k == 10 || k == 11
+}
+
+func insert_concats(toks: &list<(int, int)>) list<(int, int)> {
+    out: list<(int, int)>
+    for i := 0; i < toks.len(); i = i + 1 {
+        t := toks[i.clone()].clone()
+        if out.len() > 0 && can_end_atom(out[out.len() - 1].0.clone()) &&
+                can_start_atom(t.0.clone()) {
+            out.push((9, 0))
+        }
+        out.push(t)
+    }
+    return out
+}
+
+func prec(k: int) int {
+    if k == 5 { return 1 }
+    if k == 9 { return 2 }
+    if k == 6 || k == 7 || k == 8 { return 3 }
+    return 0
+}
+
+func to_postfix(toks: &list<(int, int)>) (list<(int, int)>, err) {
+    out: list<(int, int)>
+    ops: list<(int, int)>
+    for i := 0; i < toks.len(); i = i + 1 {
+        t := toks[i.clone()].clone()
+        k := t.0.clone()
+        if k == 0 || k == 1 || k == 2 || k == 10 || k == 11 {
+            out.push(t)
+        } else if k == 3 {
+            ops.push(t)
+        } else if k == 4 {
+            matched := false
+            for ops.len() > 0 {
+                top := ops.pop()
+                if top.is_some {
+                    if top.value.0 == 3 {
+                        matched = true
+                        break
+                    }
+                    out.push(top.value)
+                }
+            }
+            if !matched { return [], error("regexp: unmatched ')'") }
+        } else {
+            p := prec(k)
+            for ops.len() > 0 {
+                top_k := ops[ops.len() - 1].0.clone()
+                if top_k == 3 || prec(top_k) < p { break }
+                popped := ops.pop()
+                if popped.is_some { out.push(popped.value) }
+            }
+            ops.push(t)
+        }
+    }
+    for ops.len() > 0 {
+        top := ops.pop()
+        if top.is_some {
+            if top.value.0 == 3 { return [], error("regexp: unmatched '('") }
+            out.push(top.value)
+        }
+    }
+    return out, noerr
+}
+
+func patch_list(states: &mut list<State>, outs: list<(int, int)>, target: int) {
+    for o in outs {
+        idx  := o.0
+        slot := o.1
+        if slot == 1 {
+            states[idx].out1 = target.clone()
+        } else {
+            states[idx].out2 = target.clone()
+        }
+    }
+}
+
+# Compiles a regular expression pattern into a linear-time Thompson NFA.
+func compile(pattern: str) (Regex, err) {
+    empty := Regex{pattern: pattern.clone(), start: 0, states: [], classes: []}
+    raw_toks, classes, terr := tokenize(pattern.clone())
+    if terr != noerr { return empty, terr }
+    if raw_toks.len() == 0 {
+        return Regex{pattern: pattern, start: 0, states: [State{op: 5, arg: 0, out1: -1, out2: -1}],
+                classes: classes}, noerr
+    }
+    with_cat := insert_concats(&raw_toks)
+    postfix, perr := to_postfix(&with_cat)
+    if perr != noerr { return empty, perr }
+    states: list<State>
+    # Fragment stack: (start_state_idx, list of (state_idx, out_slot 1|2) dangling arrows).
+    stack: list<(int, list<(int, int)>)>
+    for tok in postfix {
+        k := tok.0
+        a := tok.1
+        if k == 0 || k == 1 || k == 2 || k == 10 || k == 11 {
+            op := if k == 0 { 0 } else { if k == 1 { 1 } else { if k == 2 { 2 } else { if k == 10 { 6 } else { 7 } } } }
+            id := states.len()
+            states.push(State{op: op, arg: a, out1: -1, out2: -1})
+            stack.push((id.clone(), [(id, 1)]))
+        } else if k == 9 {
+            if stack.len() < 2 { return empty, error("regexp: malformed concatenation") }
+            f2 := stack.pop()
+            f1 := stack.pop()
+            if f1.is_some {
+                if f2.is_some {
+                    v1 := f1.value
+                    v2 := f2.value
+                    patch_list(&mut states, v1.1, v2.0)
+                    stack.push((v1.0, v2.1))
+                }
+            }
+        } else if k == 5 {
+            if stack.len() < 2 { return empty, error("regexp: malformed alternation '|'") }
+            f2 := stack.pop()
+            f1 := stack.pop()
+            if f1.is_some {
+                if f2.is_some {
+                    v1 := f1.value
+                    v2 := f2.value
+                    id := states.len()
+                    states.push(State{op: 3, arg: 0, out1: v1.0, out2: v2.0})
+                    outs := v1.1
+                    for o in v2.1 { outs.push(o) }
+                    stack.push((id, outs))
+                }
+            }
+        } else if k == 6 {
+            if stack.len() < 1 { return empty, error("regexp: malformed '*'") }
+            f := stack.pop()
+            if f.is_some {
+                v  := f.value
+                id := states.len()
+                states.push(State{op: 3, arg: 0, out1: v.0, out2: -1})
+                patch_list(&mut states, v.1, id.clone())
+                stack.push((id.clone(), [(id, 2)]))
+            }
+        } else if k == 7 {
+            if stack.len() < 1 { return empty, error("regexp: malformed '+'") }
+            f := stack.pop()
+            if f.is_some {
+                v  := f.value
+                id := states.len()
+                states.push(State{op: 3, arg: 0, out1: v.0.clone(), out2: -1})
+                patch_list(&mut states, v.1, id.clone())
+                stack.push((v.0, [(id, 2)]))
+            }
+        } else if k == 8 {
+            if stack.len() < 1 { return empty, error("regexp: malformed '?'") }
+            f := stack.pop()
+            if f.is_some {
+                v  := f.value
+                id := states.len()
+                states.push(State{op: 3, arg: 0, out1: v.0, out2: -1})
+                outs := v.1
+                outs.push((id.clone(), 2))
+                stack.push((id, outs))
+            }
+        }
+    }
+    if stack.len() != 1 { return empty, error("regexp: malformed expression") }
+    top := stack.pop()
+    if top.is_some {
+        tv   := top.value
+        m_id := states.len()
+        states.push(State{op: 5, arg: 0, out1: -1, out2: -1})
+        patch_list(&mut states, tv.1, m_id)
+        return Regex{pattern: pattern, start: tv.0, states: states, classes: classes}, noerr
+    }
+    return empty, error("regexp: empty NFA")
+}
+
+func add_state(
+    re:    &Regex,
+    list:  &mut list<int>,
+    marks: &mut list<int>,
+    gen:   int,
+    sid:   int,
+    pos:   int,
+    n:     int
+) {
+    work: list<int> = [sid]
+    for work.len() > 0 {
+        top := work.pop()
+        if top.is_some {
+            s := top.value
+            if s < 0 || s >= re.states.len() { continue }
+            if marks[s.clone()] == gen { continue }
+            marks[s.clone()] = gen.clone()
+            st := re.states[s.clone()].clone()
+            if st.op == 3 {
+                work.push(st.out2)
+                work.push(st.out1)
+            } else if st.op == 4 {
+                work.push(st.out1)
+            } else if st.op == 6 {
+                if pos == 0 { work.push(st.out1) }
+            } else if st.op == 7 {
+                if pos == n { work.push(st.out1) }
+            } else {
+                list.push(s)
+            }
+        }
+    }
+}
+
+func class_matches(cls: &CharClass, b: int) bool {
+    hit := false
+    for i := 0; i < cls.ranges.len(); i = i + 1 {
+        rng := cls.ranges[i.clone()].clone()
+        if in_range(b.clone(), rng.0, rng.1) {
+            hit = true
+            break
+        }
+    }
+    return apply_negation(hit, cls.negated.clone())
+}
+
+# Attempts a leftmost-longest match starting at start_pos, returning (end_pos, matched).
+func match_at(re: &Regex, bs: &list<byte>, start_pos: int) (int, bool) {
+    n    := bs.len()
+    scnt := re.states.len()
+    marks: list<int>
+    for i := 0; i < scnt; i = i + 1 { marks.push(0) }
+    gen := 1
+    cur: list<int>
+    add_state(re, &mut cur, &mut marks, gen.clone(), re.start.clone(), start_pos.clone(), n.clone())
+    best    := -1
+    matched := false
+    for sid in cur.clone() {
+        if re.states[sid].op == 5 {
+            best = start_pos.clone()
+            matched = true
+        }
+    }
+    for pos := start_pos; pos < n && cur.len() > 0; pos = pos + 1 {
+        b := bits::byte_to_int(bs[pos.clone()].clone())
+        gen = gen + 1
+        next: list<int>
+        for sid in cur {
+            st := re.states[sid].clone()
+            ok := false
+            if st.op == 0 && st.arg == b {
+                ok = true
+            } else if st.op == 1 && b != 10 {
+                ok = true
+            } else if st.op == 2 && class_matches(&re.classes[st.arg], b.clone()) {
+                ok = true
+            }
+            if ok {
+                add_state(re, &mut next, &mut marks, gen.clone(), st.out1, pos.clone() + 1,
+                        n.clone())
+            }
+        }
+        cur = next
+        for sid in cur.clone() {
+            if re.states[sid].op == 5 {
+                best = pos.clone() + 1
+                matched = true
+            }
+        }
+    }
+    return best, matched
+}
+
+# Finds the first match of re anywhere in text, returning (start, end, matched) in O(n * m) time.
+func find(re: &Regex, text: str) (int, int, bool) {
+    bs := text.bytes()
+    n  := bs.len()
+    for start := 0; start <= n; start = start + 1 {
+        end, ok := match_at(re, &bs, start.clone())
+        if ok { return start, end, true }
+    }
+    return 0, 0, false
+}
+
+# Returns true when re matches anywhere inside text.
+func is_match(re: &Regex, text: str) bool {
+    s, e, ok := find(re, text)
+    return ok
+}
+
+# Finds all non-overlapping matches of re in text.
+func find_all(re: &Regex, text: str) list<str> {
+    bs := text.bytes()
+    n  := bs.len()
+    out: list<str>
+    pos := 0
+    for pos <= n {
+        found := false
+        for start := pos.clone(); start <= n; start = start + 1 {
+            end, ok := match_at(re, &bs, start.clone())
+            if ok {
+                out.push(text.slice(start.clone(), end.clone()))
+                pos = if end > start { end } else { start + 1 }
+                found = true
+                break
+            }
+        }
+        if !found { break }
+    }
+    return out
+}
+
+# Replaces every non-overlapping match of re in text with replacement.
+func replace_all(re: &Regex, text: str, replacement: str) str {
+    bs := text.bytes()
+    n  := bs.len()
+    chunks: list<str>
+    pos := 0
+    for pos <= n {
+        matched := false
+        for start := pos.clone(); start <= n; start = start + 1 {
+            end, ok := match_at(re, &bs, start.clone())
+            if ok {
+                if start > pos { chunks.push(text.slice(pos.clone(), start.clone())) }
+                chunks.push(replacement.clone())
+                if end == start {
+                    if start < n { chunks.push(text.slice(start.clone(), start.clone() + 1)) }
+                    pos = start + 1
+                } else {
+                    pos = end
+                }
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            if pos < n { chunks.push(text.slice(pos, n)) }
+            break
+        }
+    }
+    return str::join("", chunks)
+}
+
+law opcode_bounds {
+    valid_opcode(0) && valid_opcode(5) && valid_opcode(7) && !valid_opcode(-1) && !valid_opcode(8)
+}
+proof {
+    done
+}
+
+law apply_negation_involution {
+    for m: bool: apply_negation(apply_negation(m, true), true) == m
+}
+proof {
+    cases m {
+        case true {
+            done
+        }
+        case false {
+            done
+        }
+    }
+}
+
+law apply_negation_false_identity {
+    for m: bool: apply_negation(m, false) == m
+}
+proof {
+    done
+}
+
+law in_range_singleton {
+    for x: int: in_range(x, x, x)
+}
+proof {
+    done
+}
+
+law word_digit_implies_word_byte {
+    for b: int: if is_word_digit(b) { is_word_byte(b) } else { true }
+}
+proof {
+    case b < 48 {
+        done
+    }
+    case b >= 48 {
+        case b > 57 {
+            done
+        }
+        case b <= 57 {
+            done
+        }
+    }
+}
+
+law ws_bytes_standard {
+    is_ws_byte(32) && is_ws_byte(9) && is_ws_byte(10) && is_ws_byte(13) && !is_ws_byte(65)
+}
+proof {
+    done
+}

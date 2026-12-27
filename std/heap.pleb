@@ -1,0 +1,219 @@
+# Binary min-heap and keyed priority queue.
+
+# Binary min-heap of integers.
+struct MinHeap {
+    items: list<int>,
+}
+
+# Min-priority queue mapping integer priorities to string payloads.
+struct PriorityQueue {
+    priorities: list<int>,
+    values:     list<str>,
+}
+
+# Pure helper: parent index of node i in a 0-indexed binary heap.
+func parent_idx(i: int) int {
+    if i <= 0 { return 0 }
+    return (i - 1) / 2
+}
+
+# Pure helper: left child index of node i in a 0-indexed binary heap.
+func left_child(i: int) int {
+    return i.clone() + i + 1
+}
+
+# Pure helper: right child index of node i in a 0-indexed binary heap.
+func right_child(i: int) int {
+    return i.clone() + i + 2
+}
+
+# Creates an empty integer min-heap.
+func new_min() MinHeap {
+    return MinHeap{items: []}
+}
+
+# Returns the number of elements in the heap.
+func len(h: &MinHeap) int {
+    return h.items.len()
+}
+
+# Returns true when the heap has no elements.
+func is_empty(h: &MinHeap) bool {
+    return h.items.len() == 0
+}
+
+# Returns the smallest element without removing it.
+func peek(h: &MinHeap) opt<int> {
+    if h.items.len() == 0 { return opt.none }
+    return opt.some(h.items[0].clone())
+}
+
+# Inserts value into the min-heap in O(log n) time.
+func push(h: &mut MinHeap, value: int) {
+    h.items.push(value)
+    i := h.items.len() - 1
+    for i > 0 {
+        p := parent_idx(i.clone())
+        if h.items[i.clone()] < h.items[p.clone()] {
+            tmp := h.items[i.clone()].clone()
+            h.items[i.clone()] = h.items[p.clone()].clone()
+            h.items[p.clone()] = tmp
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+# Removes and returns the smallest element in O(log n) time.
+func pop(h: &mut MinHeap) opt<int> {
+    n := h.items.len()
+    if n == 0 { return opt.none }
+    top  := h.items[0].clone()
+    last := h.items.pop()
+    if n == 1 { return opt.some(top) }
+    if last.is_some { h.items[0] = last.value }
+    size := h.items.len()
+    i    := 0
+    for {
+        l     := left_child(i.clone())
+        r     := right_child(i.clone())
+        small := i.clone()
+        if l < size && h.items[l.clone()] < h.items[small.clone()] { small = l }
+        if r < size && h.items[r.clone()] < h.items[small.clone()] { small = r }
+        if small == i { break }
+        tmp := h.items[i.clone()].clone()
+        h.items[i.clone()] = h.items[small.clone()].clone()
+        h.items[small.clone()] = tmp
+        i = small
+    }
+    return opt.some(top)
+}
+
+# Creates an empty keyed priority queue.
+func pq_new() PriorityQueue {
+    return PriorityQueue{priorities: [], values: []}
+}
+
+# Returns the number of items in the priority queue.
+func pq_len(q: &PriorityQueue) int {
+    return q.priorities.len()
+}
+
+# Inserts (priority, value) into the priority queue.
+func pq_push(q: &mut PriorityQueue, priority: int, value: str) {
+    q.priorities.push(priority)
+    q.values.push(value)
+    i := q.priorities.len() - 1
+    for i > 0 {
+        p := parent_idx(i.clone())
+        if q.priorities[i.clone()] < q.priorities[p.clone()] {
+            tp := q.priorities[i.clone()].clone()
+            tv := q.values[i.clone()].clone()
+            q.priorities[i.clone()] = q.priorities[p.clone()].clone()
+            q.values[i.clone()] = q.values[p.clone()].clone()
+            q.priorities[p.clone()] = tp
+            q.values[p.clone()] = tv
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+# Removes and returns the lowest-priority (priority, value) entry.
+func pq_pop(q: &mut PriorityQueue) opt<(int, str)> {
+    n := q.priorities.len()
+    if n == 0 { return opt.none }
+    top_p  := q.priorities[0].clone()
+    top_v  := q.values[0].clone()
+    last_p := q.priorities.pop()
+    last_v := q.values.pop()
+    if n == 1 { return opt.some((top_p, top_v)) }
+    if last_p.is_some { q.priorities[0] = last_p.value }
+    if last_v.is_some { q.values[0] = last_v.value }
+    size := q.priorities.len()
+    i    := 0
+    for {
+        l     := left_child(i.clone())
+        r     := right_child(i.clone())
+        small := i.clone()
+        if l < size && q.priorities[l.clone()] < q.priorities[small.clone()] { small = l }
+        if r < size && q.priorities[r.clone()] < q.priorities[small.clone()] { small = r }
+        if small == i { break }
+        tp := q.priorities[i.clone()].clone()
+        tv := q.values[i.clone()].clone()
+        q.priorities[i.clone()] = q.priorities[small.clone()].clone()
+        q.values[i.clone()] = q.values[small.clone()].clone()
+        q.priorities[small.clone()] = tp
+        q.values[small.clone()] = tv
+        i = small
+    }
+    return opt.some((top_p, top_v))
+}
+
+law parent_of_root_is_zero {
+    parent_idx(0) == 0
+}
+proof {
+    done
+}
+
+law parent_of_negative_is_zero {
+    for i: int: if i <= 0 { parent_idx(i) == 0 } else { true }
+}
+proof {
+    case i <= 0 {
+        done
+    }
+    case i > 0 {
+        done
+    }
+}
+
+law parent_of_children_samples {
+    parent_idx(left_child(0)) == 0 && parent_idx(right_child(0)) == 0 &&
+            parent_idx(left_child(1)) == 1 && parent_idx(right_child(1)) == 1 &&
+            parent_idx(left_child(7)) == 7 && parent_idx(right_child(7)) == 7 &&
+            parent_idx(left_child(42)) == 42 && parent_idx(right_child(42)) == 42
+}
+proof {
+    done
+}
+
+law left_child_lt_right_child {
+    for i: int: left_child(i) + 1 == right_child(i)
+}
+proof {
+    done
+}
+
+law left_child_formula {
+    for i: int: left_child(i) == i + i + 1
+}
+proof {
+    done
+}
+
+law right_child_formula {
+    for i: int: right_child(i) == i + i + 2
+}
+proof {
+    done
+}
+
+law root_children_indices {
+    left_child(0) == 1 && right_child(0) == 2 && left_child(1) == 3 && right_child(1) == 4 &&
+            left_child(5) == 11 && right_child(5) == 12
+}
+proof {
+    done
+}
+
+law child_step_samples {
+    left_child(1) == left_child(0) + 2 && right_child(1) == right_child(0) + 2 &&
+            left_child(10) == left_child(9) + 2 && right_child(10) == right_child(9) + 2
+}
+proof {
+    done
+}

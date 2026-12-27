@@ -1,0 +1,40 @@
+import parser
+import signatures
+
+type Node = (str, str, int, int, list<int>)
+type Unit = (str, str, int, int)
+type Graph = (list<Unit>, list<(str, str)>, map<str, int>)
+type Signature = (list<(str, str)>, str, bool)
+# Source path, arena, declaration roots, dependency aliases, standard imports, signatures.
+type Module = (str, list<Node>, list<int>, map<str, int>, list<str>, map<str, Signature>, map<int,
+        str>)
+
+func analyze_unit(unit: Unit, graph: &Graph) (Module, err) {
+    empty_ext: map<str, str>
+    return analyze_unit_with_imports(unit, graph, &empty_ext, &empty_ext)
+}
+
+func analyze_unit_with_imports(
+    unit:        Unit,
+    graph:       &Graph,
+    ext_aliases: &map<str, str>,
+    ext_types:   &map<str, str>
+) (Module, err) {
+    empty: Module = ("", [], [], map<str, int>{}, [], map<str, Signature>{}, map<int, str>{})
+    imports, nodes, roots, parse_error := parser::program(unit.1)
+    if parse_error != noerr { return empty, error("%s: %s", unit.0, parse_error) }
+    typed, annotations, signature_error := signatures::collect_with_imports(&nodes, &roots,
+            &imports, ext_aliases, ext_types)
+    if signature_error != noerr { return empty, error("%s: %s", unit.0, signature_error) }
+    edges: map<str, int>
+    for row := unit.2; row < graph.1.len(); row = row + 1 {
+        if row >= unit.3 { break }
+        alias, path := graph.1[row.clone()].clone()
+        if path != "" {
+            dependency := graph.2.get(path)
+            if dependency.is_some { edges.put(alias, dependency.value) }
+            else { return empty, error("missing resolved dependency") }
+        }
+    }
+    return (unit.0, nodes, roots, edges, imports, typed, annotations), noerr
+}

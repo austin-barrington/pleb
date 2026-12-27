@@ -1,0 +1,233 @@
+# Unicode scalar value classification and ASCII case conversion.
+
+# Returns true when r is a UTF-16 surrogate code point (U+D800..U+DFFF).
+func is_surrogate(r: int) bool {
+    return r >= 55296 && r <= 57343
+}
+
+# Returns true when r is a valid Unicode scalar value (0..0x10FFFF, excluding surrogates).
+func is_valid_rune(r: int) bool {
+    if r < 0 || r > 1114111 { return false }
+    if is_surrogate(r) { return false }
+    return true
+}
+
+# Returns true when r is a 7-bit ASCII code point (0..127).
+func is_ascii(r: int) bool {
+    return r >= 0 && r <= 127
+}
+
+# Returns true when r is an ASCII decimal digit ('0'..'9').
+func is_digit(r: int) bool {
+    return r >= 48 && r <= 57
+}
+
+# Returns true when r is an ASCII hexadecimal digit ('0'..'9', 'A'..'F', 'a'..'f').
+func is_hex_digit(r: int) bool {
+    return (r >= 48 && r <= 57) || (r >= 65 && r <= 70) || (r >= 97 && r <= 102)
+}
+
+# Returns true when r is an ASCII uppercase letter ('A'..'Z').
+func is_upper(r: int) bool {
+    return r >= 65 && r <= 90
+}
+
+# Returns true when r is an ASCII lowercase letter ('a'..'z').
+func is_lower(r: int) bool {
+    return r >= 97 && r <= 122
+}
+
+# Returns true when r is an ASCII letter ('A'..'Z' or 'a'..'z').
+func is_letter(r: int) bool {
+    return is_upper(r.clone()) || is_lower(r)
+}
+
+# Returns true when r is an ASCII alphanumeric character.
+func is_alnum(r: int) bool {
+    return is_letter(r.clone()) || is_digit(r)
+}
+
+# Returns true when r is whitespace (ASCII space/tab/LF/VT/FF/CR, NBSP, or U+3000).
+func is_space(r: int) bool {
+    return r == 32 || (r >= 9 && r <= 13) || r == 160 || r == 12288
+}
+
+# Returns true when r is an ASCII control character (0..31 or 127).
+func is_control(r: int) bool {
+    return (r >= 0 && r <= 31) || r == 127
+}
+
+# Returns true when r is a printable ASCII character (32..126).
+func is_print(r: int) bool {
+    return r >= 32 && r <= 126
+}
+
+# Returns true when r is an ASCII punctuation character.
+func is_punct(r: int) bool {
+    return (r >= 33 && r <= 47) || (r >= 58 && r <= 64) ||
+            (r >= 91 && r <= 96) || (r >= 123 && r <= 126)
+}
+
+# Maps ASCII uppercase letters to lowercase; leaves all other runes unchanged.
+func to_lower(r: int) int {
+    if r >= 65 {
+        if r <= 90 { return r + 32 }
+    }
+    return r
+}
+
+# Maps ASCII lowercase letters to uppercase; leaves all other runes unchanged.
+func to_upper(r: int) int {
+    if r >= 97 {
+        if r <= 122 { return r - 32 }
+    }
+    return r
+}
+
+# Maps a Unicode scalar value to a replacement character (U+FFFD) when invalid.
+func sanitize_rune(r: int) int {
+    if is_valid_rune(r.clone()) { return r }
+    return 65533
+}
+
+law surrogate_not_valid {
+    for r: int: if r >= 55296 { if r <= 57343 { !is_valid_rune(r) } else { true } } else { true }
+}
+proof {
+    case r < 55296 {
+        done
+    }
+    case r >= 55296 {
+        case r > 57343 {
+            done
+        }
+        case r <= 57343 {
+            done
+        }
+    }
+}
+
+law ascii_boundaries_valid {
+    is_valid_rune(0) && is_valid_rune(65) && is_valid_rune(127) && is_ascii(0) && is_ascii(127) &&
+            !is_ascii(128) && !is_ascii(-1)
+}
+proof {
+    done
+}
+
+law negative_not_valid_rune {
+    for r: int: if r < 0 { !is_valid_rune(r) } else { true }
+}
+proof {
+    case r < 0 {
+        done
+    }
+    case r >= 0 {
+        done
+    }
+}
+
+law above_max_not_valid_rune {
+    for r: int: if r > 1114111 { !is_valid_rune(r) } else { true }
+}
+proof {
+    case r > 1114111 {
+        done
+    }
+    case r <= 1114111 {
+        done
+    }
+}
+
+law max_unicode_valid {
+    is_valid_rune(1114111) && !is_valid_rune(1114112) &&
+            !is_valid_rune(55296) && !is_valid_rune(57343) &&
+            is_valid_rune(55295) && is_valid_rune(57344)
+}
+proof {
+    done
+}
+
+law digit_is_hex_digit {
+    for r: int: if is_digit(r) { is_hex_digit(r) } else { true }
+}
+proof {
+    case r < 48 {
+        done
+    }
+    case r >= 48 {
+        case r > 57 {
+            done
+        }
+        case r <= 57 {
+            done
+        }
+    }
+}
+
+law letter_implies_alnum {
+    for r: int: if is_letter(r) { is_alnum(r) } else { true }
+}
+proof {
+    case is_letter(r) {
+        done
+    }
+    case !is_letter(r) {
+        done
+    }
+}
+
+law to_lower_on_upper {
+    for r: int: if r >= 65 { if r <= 90 { to_lower(r) == r + 32 } else { true } } else { true }
+}
+proof {
+    case r < 65 {
+        done
+    }
+    case r >= 65 {
+        case r <= 90 {
+            done
+        }
+        case r > 90 {
+            done
+        }
+    }
+}
+
+law to_upper_on_lower {
+    for r: int: if r >= 97 { if r <= 122 { to_upper(r) == r - 32 } else { true } } else { true }
+}
+proof {
+    case r < 97 {
+        done
+    }
+    case r >= 97 {
+        case r <= 122 {
+            done
+        }
+        case r > 122 {
+            done
+        }
+    }
+}
+
+law case_conversion_samples {
+    to_lower(65) == 97 && to_lower(90) == 122 && to_lower(97) == 97 &&
+            to_upper(97) == 65 && to_upper(122) == 90 && to_upper(65) == 65 &&
+            to_lower(to_lower(65)) == 97 && to_upper(to_upper(97)) == 65
+}
+proof {
+    done
+}
+
+law sanitize_preserves_valid {
+    for r: int: if is_valid_rune(r) { sanitize_rune(r) == r } else { sanitize_rune(r) == 65533 }
+}
+proof {
+    case is_valid_rune(r) {
+        done
+    }
+    case !is_valid_rune(r) {
+        done
+    }
+}

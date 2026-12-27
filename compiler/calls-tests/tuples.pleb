@@ -1,0 +1,19 @@
+import std/io
+
+# A function whose single result is a tuple alias may return its elements
+# as a list of values. The caller receives one tuple either way.
+type Branches = (list<int>, list<int>)
+
+func split(n: int) Branches {
+    yes: list<int> = [n.clone()]
+    no: list<int> = [n.clone(), n.clone()]
+    if n > 3 { return yes, no }
+    return (no, yes)
+}
+
+func main() err {
+    a := split(5)
+    b := split(1)
+    return io::print(a.0.len().to_str() + " " + a.1.len().to_str() + " " + b.0.len().to_str() + " " +
+            b.1.len().to_str())
+}

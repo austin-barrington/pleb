@@ -1,0 +1,1247 @@
+#!/usr/bin/env python3
+"""Comprehensive Linux x86_64 runtime, RFC/NIST vector, interop, loopback, and X11 test suite for std/*.
+
+    python3 scripts/check-stdlib.py COMPILER
+
+Exercises Tiers 1, 2, and 3 of the Pleb standard library end-to-end:
+  1. Tier 1 core: unicode, utf8, bytes, str, strconv, path, os, bufio, fmt, log,
+     time, math (checked against Python math within 1e-10), math/bits, math/rand,
+     sort, slices, maps, heap, flag.
+  2. Tier 2 crypto & encodings & formats: NIST FIPS 180-4 SHA-256 & SHA-512,
+     RFC 4231 HMAC, RFC 5869 HKDF, crypto/rand, NIST FIPS 197 AES-128/256 &
+     SP 800-38D AES-GCM + tamper rejection, RFC 8439 ChaCha20 + Poly1305 + AEAD
+     + tamper rejection, RFC 7748 X25519, RFC 8032 Ed25519 sign/verify + reject,
+     RFC 4648 hex/base64, binary/varint, RFC 4180 csv, toml, encoding/json,
+     RFC 1951/1950/1952 flate/zlib/gzip bidirectional Python interop,
+     archive/tar & archive/zip bidirectional Python tarfile/zipfile interop.
+  3. Tier 2 networking: net TCP/UDP/poll loopback, net/url, net/http client/server
+     loopback (GET, POST, headers, cookies, gzip, SSE, chunked), crypto/tls 1.3
+     loopback handshake + encrypted app data + wrong-key rejection.
+  4. Tier 3: regexp Thompson NFA (including pathological a?^25 a^25 linear-time
+     check), html, template, multi-threaded sync (WaitGroup/Semaphore/Mutex/Once),
+     testing, image + image/png bidirectional verification, window (headless +
+     live X11 under xvfb-run when available).
+"""
+import argparse
+import gzip
+import math
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tarfile
+import tempfile
+import time
+import zipfile
+import zlib
+
+
+TIER1_PLEB = r'''
+import std/bufio
+import std/bytes
+import std/flag
+import std/fmt
+import std/heap
+import std/io
+import std/log
+import std/maps
+import std/math
+import std/math/bits
+import std/math/rand
+import std/os
+import std/path
+import std/slices
+import std/sort
+import std/str
+import std/strconv
+import std/testing
+import std/time
+import std/unicode
+import std/utf8
+
+func main() err {
+    t := testing::new("tier1")
+
+    # unicode & utf8
+    testing::assert_true(&mut t, "unicode ascii", unicode::is_letter(65) && unicode::is_digit(57))
+    testing::assert_true(&mut t, "unicode surrogate", unicode::is_surrogate(55296) && !unicode::is_valid_rune(55296))
+    testing::assert_eq_int(&mut t, "unicode to_lower", unicode::to_lower(90), 122)
+    runes := [65, 233, 8364, 128640]
+    u8_bytes, u8e := utf8::encode_all(&runes)
+    testing::assert_true(&mut t, "utf8 encode_all", u8e == noerr)
+    testing::assert_eq_int(&mut t, "utf8 byte len", u8_bytes.len(), 10)
+    testing::assert_true(&mut t, "utf8 valid", utf8::valid(&u8_bytes))
+    rc, rce := utf8::rune_count(&u8_bytes)
+    testing::assert_true(&mut t, "utf8 rune_count", rce == noerr)
+    testing::assert_eq_int(&mut t, "utf8 rune count", rc, 4)
+    dec_r, dre := utf8::decode_all(&u8_bytes)
+    testing::assert_true(&mut t, "utf8 decode_all", dre == noerr)
+    testing::assert_true(&mut t, "utf8 roundtrip", slices::equal_ints(&dec_r, &runes))
+    bad_u8: list<byte> = [0xff, 0xfe]
+    testing::assert_true(&mut t, "utf8 invalid detected", !utf8::valid(&bad_u8))
+    bad_s, bad_se := bytes::to_str(bad_u8)
+    testing::assert_true(&mut t, "bytes::to_str invalid utf8 err", bad_se != noerr)
+    good_s, good_se := bytes::to_str(u8_bytes.clone())
+    testing::assert_true(&mut t, "bytes::to_str valid utf8", good_se == noerr)
+    good_sb := good_s.bytes()
+    testing::assert_true(&mut t, "bytes::to_str roundtrip", bytes::equal(&good_sb, &u8_bytes))
+
+    # bytes & str
+    buf := bytes::new()
+    bytes::write_str(&mut buf, "hello")
+    bytes::write_byte(&mut buf, 0x20)
+    bytes::write_str(&mut buf, "pleb")
+    bvec   := bytes::into_bytes(buf)
+    pleb_b := "pleb".bytes()
+    testing::assert_true(&mut t, "bytes contains", bytes::contains(&bvec, &pleb_b))
+    testing::assert_eq_str(&mut t, "str trim/upper", str::to_upper(str::trim("  pleb  ")), "PLEB")
+    testing::assert_eq_str(&mut t, "str replace_all", str::replace_all("a-b-c", "-", "::"), "a::b::c")
+    testing::assert_eq_str(&mut t, "str pad_left", str::pad_left("42", 5, "0"), "00042")
+    testing::assert_true(&mut t, "str equal_fold", str::equal_fold("PlebLang", "pleblang"))
+
+    # strconv
+    i1, ie1 := strconv::atoi("-12345")
+    testing::assert_true(&mut t, "atoi", ie1 == noerr)
+    testing::assert_eq_int(&mut t, "atoi val", i1, -12345)
+    hx, hxe := strconv::parse_int("ff", 16)
+    testing::assert_true(&mut t, "parse_int hex", hxe == noerr)
+    testing::assert_eq_int(&mut t, "parse_int hex val", hx, 255)
+    hx_str, hxs_e := strconv::format_int(255, 16)
+    testing::assert_true(&mut t, "format_int hex", hxs_e == noerr)
+    testing::assert_eq_str(&mut t, "format_int hex val", hx_str, "ff")
+    bad_i, bad_ie := strconv::atoi("notanint")
+    testing::assert_true(&mut t, "atoi bad err", bad_ie != noerr)
+    pf, pfe := strconv::parse_float("-3.25")
+    testing::assert_true(&mut t, "parse_float", pfe == noerr)
+    testing::assert_true(&mut t, "parse_float val", pf < -3.24 && pf > -3.26)
+    pb, pbe := strconv::parse_bool("true")
+    testing::assert_true(&mut t, "parse_bool", pbe == noerr)
+    testing::assert_eq_bool(&mut t, "parse_bool val", pb, true)
+
+    # path
+    testing::assert_eq_str(&mut t, "path clean", path::clean("/a/b/../c/./d/"), "/a/c/d")
+    testing::assert_eq_str(&mut t, "path join", path::join("/usr/local", "bin/pleb"), "/usr/local/bin/pleb")
+    testing::assert_eq_str(&mut t, "path base", path::base("/a/b/main.pleb"), "main.pleb")
+    testing::assert_eq_str(&mut t, "path ext", path::ext("/a/b/main.pleb"), ".pleb")
+    gm1, gme1 := path::match_glob("*.pleb", "compiler.pleb")
+    testing::assert_true(&mut t, "glob ok", gme1 == noerr)
+    testing::assert_eq_bool(&mut t, "glob match", gm1, true)
+    gm2, gme2 := path::match_glob("*.rs", "compiler.pleb")
+    testing::assert_true(&mut t, "glob ok2", gme2 == noerr)
+    testing::assert_eq_bool(&mut t, "glob nonmatch", gm2, false)
+
+    # os & bufio
+    args, aerr := os::args()
+    testing::assert_true(&mut t, "os args", aerr == noerr)
+    workdir := args[0].clone()
+    sub     := path::join(workdir.clone(), "a/b/c")
+    e_mk    := os::mkdir_all(sub.clone())
+    testing::assert_true(&mut t, "os mkdir_all", e_mk == noerr)
+    fpath := path::join(sub.clone(), "sample.bin")
+    payload: list<byte> = [0x00, 0x01, 0x0a, 0x41, 0x42, 0x0a, 0xff]
+    e_wb := os::write_bytes(fpath.clone(), payload.clone())
+    testing::assert_true(&mut t, "os write_bytes", e_wb == noerr)
+    got_p, gpe := os::read_bytes(fpath.clone())
+    testing::assert_true(&mut t, "os read_bytes", gpe == noerr)
+    testing::assert_eq_bytes(&mut t, "os binary roundtrip", &got_p, &payload)
+    st, ste := os::stat(fpath.clone())
+    testing::assert_true(&mut t, "os stat", ste == noerr)
+    testing::assert_eq_int(&mut t, "os stat size", st.size, 7)
+    fd, fde := os::open(fpath.clone())
+    testing::assert_true(&mut t, "os open", fde == noerr)
+    pos_s, ske := os::seek(&fd, 3, os::seek_set())
+    testing::assert_true(&mut t, "os seek", ske == noerr)
+    testing::assert_eq_int(&mut t, "os seek pos", pos_s, 3)
+    chunk, rde := os::read(&fd, 2)
+    testing::assert_true(&mut t, "os read", rde == noerr)
+    want_ab: list<byte> = [0x41, 0x42]
+    testing::assert_eq_bytes(&mut t, "os seek+read", &chunk, &want_ab)
+    e_cls := os::close(&mut fd)
+    testing::assert_true(&mut t, "os close", e_cls == noerr)
+    testing::assert_true(&mut t, "os pid > 0", os::getpid() > 0)
+    walked, wke := os::walk(workdir.clone())
+    testing::assert_true(&mut t, "os walk", wke == noerr)
+    testing::assert_true(&mut t, "os walk found file", walked.len() >= 1)
+
+    # bufio Writer + Reader over real file
+    bfile := path::join(workdir.clone(), "lines.txt")
+    wf, wfe := os::create(bfile.clone())
+    testing::assert_true(&mut t, "bufio create", wfe == noerr)
+    bw   := bufio::new_writer(&wf, 16)
+    nl   := str::newline()
+    e_bw := bufio::write_str(&mut bw, "alpha" + nl.clone() + "beta" + nl.clone() + "gamma")
+    testing::assert_true(&mut t, "bufio write 1", e_bw == noerr)
+    e_fl := bufio::flush(&mut bw)
+    testing::assert_true(&mut t, "bufio flush", e_fl == noerr)
+    e_cw := os::close(&mut wf)
+    testing::assert_true(&mut t, "bufio close w", e_cw == noerr)
+    rf, rfe := os::open(bfile.clone())
+    testing::assert_true(&mut t, "bufio open r", rfe == noerr)
+    br := bufio::new_reader(&rf, 8)
+    l1, eof1, le1 := bufio::read_line(&mut br)
+    l2, eof2, le2 := bufio::read_line(&mut br)
+    l3, eof3, le3 := bufio::read_line(&mut br)
+    testing::assert_true(&mut t, "bufio rl1", le1 == noerr)
+    testing::assert_true(&mut t, "bufio rl2", le2 == noerr)
+    testing::assert_true(&mut t, "bufio rl3", le3 == noerr)
+    testing::assert_eq_str(&mut t, "bufio l1", l1, "alpha")
+    testing::assert_eq_str(&mut t, "bufio l2", l2, "beta")
+    testing::assert_eq_str(&mut t, "bufio l3", l3, "gamma")
+    e_cr := os::close(&mut rf)
+    testing::assert_true(&mut t, "bufio close r", e_cr == noerr)
+    e_rm := os::remove_all(path::join(workdir, "a"))
+    testing::assert_true(&mut t, "os remove_all", e_rm == noerr)
+
+    # fmt & log
+    testing::assert_eq_str(&mut t, "fmt hex", fmt::hex(255), "ff")
+    testing::assert_eq_str(&mut t, "fmt bin", fmt::bin(10), "1010")
+    testing::assert_eq_str(&mut t, "fmt center", fmt::center("hi", 6), "  hi  ")
+    entry := log::format_entry(log::Level.info, "srv", "started", [("port", "8080")])
+    testing::assert_true(&mut t, "log format", str::contains(entry.clone(), "INFO") && str::contains(entry, "port=8080"))
+
+    # time
+    dt2024 := time::from_unix(1709164800)
+    testing::assert_eq_str(&mut t, "time leap 2024-02-29", time::format_rfc3339(dt2024.clone()), "2024-02-29T00:00:00Z")
+    testing::assert_eq_int(&mut t, "time to_unix roundtrip", time::to_unix(dt2024), 1709164800)
+    dtp, dtpe := time::parse_rfc3339("2000-02-29T12:34:56Z")
+    testing::assert_true(&mut t, "time parse_rfc3339", dtpe == noerr)
+    testing::assert_eq_str(&mut t, "time parse roundtrip", time::format_rfc3339(dtp), "2000-02-29T12:34:56Z")
+    t0, te0 := time::instant_now()
+    testing::assert_true(&mut t, "time instant_now", te0 == noerr)
+    e_slp := time::sleep(time::ms(5))
+    testing::assert_true(&mut t, "time sleep 5ms", e_slp == noerr)
+    t1, te1 := time::instant_now()
+    testing::assert_true(&mut t, "time instant_now 2", te1 == noerr)
+    testing::assert_true(&mut t, "time slept >= 4ms", time::elapsed_ns(t0.ns, t1.ns) >= 4000000)
+
+    # math & bits & rand
+    fb := math::float_to_bits(3.5)
+    testing::assert_true(&mut t, "float_to_bits roundtrip", math::bits_to_float(fb) == 3.5)
+    nan_i, nan_e := math::trunc_int(math::nan())
+    testing::assert_true(&mut t, "trunc_int NaN S4 err", nan_e != noerr)
+    testing::assert_eq_int(&mut t, "bits ones_count32", bits::ones_count32(0x55aa00ff), 16)
+    testing::assert_eq_int(&mut t, "bits leading_zeros32", bits::leading_zeros32(1), 31)
+    testing::assert_eq_int(&mut t, "bits rotr32", bits::rotr32(1, 1), 2147483648)
+    rng1 := rand::new(42)
+    rng2 := rand::new(42)
+    r1a  := rand::next_u32(&mut rng1)
+    r2a  := rand::next_u32(&mut rng2)
+    testing::assert_eq_int(&mut t, "rand deterministic", r1a, r2a)
+    ri, rie := rand::intn(&mut rng1, 100)
+    testing::assert_true(&mut t, "rand intn", rie == noerr)
+    testing::assert_true(&mut t, "rand intn range", ri >= 0 && ri < 100)
+
+    # sort, slices, maps, heap, flag
+    sints := sort::ints([5, 1, 9, -2, 3, 5])
+    testing::assert_true(&mut t, "sort ints", sort::is_sorted_ints(&sints) && sints[0] == -2 && sints[5] == 9)
+    bidx, bfound := sort::binary_search_ints(&sints, 3)
+    testing::assert_true(&mut t, "binary_search_ints", bfound && sints[bidx] == 3)
+    uniq := slices::unique_sorted_ints(&sints)
+    testing::assert_eq_int(&mut t, "unique_sorted_ints len", uniq.len(), 5)
+    m1 := map<str, int>{"b": 2, "a": 1}
+    ks := maps::keys_sorted_si(&m1)
+    testing::assert_eq_str(&mut t, "maps sorted keys", ks[0].clone() + "," + ks[1].clone(), "a,b")
+    mh := heap::new_min()
+    heap::push(&mut mh, 30)
+    heap::push(&mut mh, 10)
+    heap::push(&mut mh, 20)
+    p1      := heap::pop(&mut mh)
+    p2      := heap::pop(&mut mh)
+    p3      := heap::pop(&mut mh)
+    heap_ok := false
+    if p1.is_some {
+        if p2.is_some {
+            if p3.is_some { heap_ok = p1.value == 10 && p2.value == 20 && p3.value == 30 }
+        }
+    }
+    testing::assert_true(&mut t, "heap order", heap_ok)
+    fs := flag::new("demo")
+    flag::define_int(&mut fs, "port", 80, "listen port")
+    flag::define_bool(&mut fs, "v", false, "verbose")
+    flag::define_str(&mut fs, "host", "localhost", "host")
+    e_fp := flag::parse(&mut fs, ["--port=8080", "-v", "--host", "0.0.0.0", "extra"])
+    testing::assert_true(&mut t, "flag parse", e_fp == noerr)
+    testing::assert_eq_int(&mut t, "flag port", flag::get_int(&fs, "port"), 8080)
+    testing::assert_eq_bool(&mut t, "flag v", flag::get_bool(&fs, "v"), true)
+    testing::assert_eq_str(&mut t, "flag host", flag::get_str(&fs, "host"), "0.0.0.0")
+    rest := flag::rest_args(&fs)
+    testing::assert_eq_int(&mut t, "flag rest len", rest.len(), 1)
+
+    # Emit math probes for exact Python verification within 1e-10
+    merr := io::print("MATH:" + math::sqrt(2.0).to_str() + "," + math::sin(1.0).to_str() + "," +
+            math::cos(1.0).to_str() + "," + math::atan2(1.0, 2.0).to_str() + "," +
+            math::exp(1.5).to_str() + "," + math::ln(10.0).to_str() + "," +
+            math::pow(2.5, 3.2).to_str())
+    if merr != noerr { return merr }
+    return testing::finish(&t)
+}
+'''
+
+
+TIER2_CRYPTO_ENC_PLEB = r'''
+import std/archive/tar
+import std/archive/zip
+import std/bytes
+import std/compress/flate
+import std/compress/gzip
+import std/compress/zlib
+import std/crypto/aes
+import std/crypto/chacha20
+import std/crypto/ed25519
+import std/crypto/hmac
+import std/crypto/rand
+import std/crypto/sha256
+import std/crypto/sha512
+import std/encoding/base64
+import std/encoding/binary
+import std/encoding/csv
+import std/encoding/hex
+import std/encoding/json
+import std/encoding/toml
+import std/os
+import std/path
+import std/str
+import std/testing
+
+func main() err {
+    t := testing::new("tier2-crypto-enc")
+    args, aerr := os::args()
+    testing::assert_true(&mut t, "args", aerr == noerr)
+    workdir := args[0].clone()
+
+    # NIST FIPS 180-4 SHA-256
+    testing::assert_eq_str(&mut t, "sha256 empty", sha256::hex_str(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    testing::assert_eq_str(&mut t, "sha256 abc", sha256::hex_str("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    testing::assert_eq_str(&mut t, "sha256 multi-block",
+            sha256::hex_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+
+    # NIST FIPS 180-4 SHA-512
+    testing::assert_eq_str(&mut t, "sha512 empty", sha512::hex_str(""),
+            "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e")
+    testing::assert_eq_str(&mut t, "sha512 abc", sha512::hex_str("abc"),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+
+    # RFC 4231 HMAC-SHA256 & HMAC-SHA512 Test Case 2 ("Jefe" / "what do ya want for nothing?")
+    hkey := "Jefe".bytes()
+    hmsg := "what do ya want for nothing?".bytes()
+    testing::assert_eq_str(&mut t, "hmac-sha256 rfc4231 tc2", hmac::hex_sha256(&hkey, &hmsg),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    testing::assert_eq_str(&mut t, "hmac-sha512 rfc4231 tc2", hmac::hex_sha512(&hkey, &hmsg),
+            "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737")
+
+    # RFC 5869 HKDF-SHA256 Test Case 1
+    ikm, e_ikm := hex::decode("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+    salt, e_salt := hex::decode("000102030405060708090a0b0c")
+    info, e_info := hex::decode("f0f1f2f3f4f5f6f7f8f9")
+    testing::assert_true(&mut t, "hkdf hex1", e_ikm == noerr)
+    testing::assert_true(&mut t, "hkdf hex2", e_salt == noerr)
+    testing::assert_true(&mut t, "hkdf hex3", e_info == noerr)
+    prk := hmac::hkdf_extract_sha256(&salt, &ikm)
+    testing::assert_eq_str(&mut t, "hkdf prk", hex::encode(&prk),
+            "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5")
+    okm, e_okm := hmac::hkdf_expand_sha256(&prk, &info, 42)
+    testing::assert_true(&mut t, "hkdf expand", e_okm == noerr)
+    testing::assert_eq_str(&mut t, "hkdf okm", hex::encode(&okm),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+
+    # crypto/rand
+    r_a, re_a := rand::bytes(32)
+    r_b, re_b := rand::bytes(32)
+    testing::assert_true(&mut t, "crand a", re_a == noerr)
+    testing::assert_true(&mut t, "crand b", re_b == noerr)
+    testing::assert_true(&mut t, "crand distinct", !bytes::equal(&r_a, &r_b))
+
+    # NIST FIPS 197 AES-128 block + SP 800-38D AES-128-GCM Test Case 2 (empty AAD, 16B zero pt)
+    ak128, e_ak := hex::decode("000102030405060708090a0b0c0d0e0f")
+    ap128, e_ap := hex::decode("00112233445566778899aabbccddeeff")
+    testing::assert_true(&mut t, "aes hex1", e_ak == noerr)
+    testing::assert_true(&mut t, "aes hex2", e_ap == noerr)
+    act128, e_act := aes::encrypt_block(&ak128, &ap128)
+    testing::assert_true(&mut t, "aes128 block", e_act == noerr)
+    testing::assert_eq_str(&mut t, "aes128 fips197", hex::encode(&act128),
+            "69c4e0d86a7b0430d8cdb78070b4c55a")
+    gk, e_gk := hex::decode("00000000000000000000000000000000")
+    gn, e_gn := hex::decode("000000000000000000000000")
+    gp, e_gp := hex::decode("00000000000000000000000000000000")
+    empty_b: list<byte>
+    testing::assert_true(&mut t, "gcm hex1", e_gk == noerr)
+    testing::assert_true(&mut t, "gcm hex2", e_gn == noerr)
+    testing::assert_true(&mut t, "gcm hex3", e_gp == noerr)
+    gsealed, e_gs := aes::gcm_seal(&gk, &gn, &gp, &empty_b)
+    testing::assert_true(&mut t, "aes-gcm seal", e_gs == noerr)
+    testing::assert_eq_str(&mut t, "aes-gcm nist tc2", hex::encode(&gsealed),
+            "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf")
+    gopen, e_go := aes::gcm_open(&gk, &gn, &gsealed, &empty_b)
+    testing::assert_true(&mut t, "aes-gcm open", e_go == noerr)
+    testing::assert_eq_bytes(&mut t, "aes-gcm roundtrip", &gopen, &gp)
+    gtampered := gsealed.clone()
+    gtampered[0] = 0xff
+    gbad, e_gbad := aes::gcm_open(&gk, &gn, &gtampered, &empty_b)
+    testing::assert_true(&mut t, "aes-gcm tamper rejected", e_gbad != noerr)
+
+    # RFC 8439 Section 2.8.2 ChaCha20-Poly1305 AEAD vector
+    ckey, e_ck := hex::decode("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+    cnonce, e_cn := hex::decode("070000004041424344454647")
+    caad, e_ca := hex::decode("50515253c0c1c2c3c4c5c6c7")
+    cpt := "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.".bytes()
+    testing::assert_true(&mut t, "cc hex1", e_ck == noerr)
+    testing::assert_true(&mut t, "cc hex2", e_cn == noerr)
+    testing::assert_true(&mut t, "cc hex3", e_ca == noerr)
+    csealed, e_cs := chacha20::seal(&ckey, &cnonce, &cpt, &caad)
+    testing::assert_true(&mut t, "chacha20 seal", e_cs == noerr)
+    ctag := bytes::slice(&csealed, csealed.len() - 16, csealed.len())
+    testing::assert_eq_str(&mut t, "chacha20-poly1305 rfc8439 tag", hex::encode(&ctag),
+            "1ae10b594f09e26a7e902ecbd0600691")
+    copen, e_co := chacha20::open(&ckey, &cnonce, &csealed, &caad)
+    testing::assert_true(&mut t, "chacha20 open", e_co == noerr)
+    testing::assert_eq_bytes(&mut t, "chacha20 roundtrip", &copen, &cpt)
+    ctamp := csealed.clone()
+    ctamp[5] = 0x00
+    cbad, e_cb := chacha20::open(&ckey, &cnonce, &ctamp, &caad)
+    testing::assert_true(&mut t, "chacha20 tamper rejected", e_cb != noerr)
+
+    # RFC 7748 Section 6.1 X25519
+    xa_priv, e_xa := hex::decode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    xb_priv, e_xb := hex::decode("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+    testing::assert_true(&mut t, "x25519 hex1", e_xa == noerr)
+    testing::assert_true(&mut t, "x25519 hex2", e_xb == noerr)
+    xa_pub, e_xap := ed25519::x25519_public(&xa_priv)
+    xb_pub, e_xbp := ed25519::x25519_public(&xb_priv)
+    testing::assert_true(&mut t, "x25519 pub a", e_xap == noerr)
+    testing::assert_true(&mut t, "x25519 pub b", e_xbp == noerr)
+    testing::assert_eq_str(&mut t, "x25519 rfc7748 alice pub", hex::encode(&xa_pub),
+            "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+    s1, e_s1 := ed25519::x25519(&xa_priv, &xb_pub)
+    s2, e_s2 := ed25519::x25519(&xb_priv, &xa_pub)
+    testing::assert_true(&mut t, "x25519 shared1", e_s1 == noerr)
+    testing::assert_true(&mut t, "x25519 shared2", e_s2 == noerr)
+    testing::assert_eq_str(&mut t, "x25519 rfc7748 shared", hex::encode(&s1),
+            "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+    testing::assert_eq_bytes(&mut t, "x25519 symmetric", &s1, &s2)
+
+    # RFC 8032 Section 7.1 Ed25519 Test 1 (empty message)
+    ed_seed, e_eds := hex::decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    testing::assert_true(&mut t, "ed25519 seed hex", e_eds == noerr)
+    ed_pub, e_edp := ed25519::public_key(&ed_seed)
+    testing::assert_true(&mut t, "ed25519 pub", e_edp == noerr)
+    testing::assert_eq_str(&mut t, "ed25519 rfc8032 pub", hex::encode(&ed_pub),
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    ed_sig, e_edsig := ed25519::sign(&ed_seed, &empty_b)
+    testing::assert_true(&mut t, "ed25519 sign", e_edsig == noerr)
+    testing::assert_eq_str(&mut t, "ed25519 rfc8032 sig", hex::encode(&ed_sig),
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+    ed_ok, e_edv := ed25519::verify(&ed_pub, &empty_b, &ed_sig)
+    testing::assert_true(&mut t, "ed25519 verify", e_edv == noerr)
+    testing::assert_eq_bool(&mut t, "ed25519 valid", ed_ok, true)
+    other_msg := "tampered".bytes()
+    ed_bad, e_edvb := ed25519::verify(&ed_pub, &other_msg, &ed_sig)
+    testing::assert_true(&mut t, "ed25519 verify bad", e_edvb == noerr)
+    testing::assert_eq_bool(&mut t, "ed25519 rejects bad msg", ed_bad, false)
+
+    # RFC 4648 base64 & binary & csv & toml & encoding/json
+    foobar_b := "foobar".bytes()
+    testing::assert_eq_str(&mut t, "b64 foobar", base64::encode(&foobar_b), "Zm9vYmFy")
+    b64d, e_b64 := base64::decode("Zm9vYmFy")
+    testing::assert_true(&mut t, "b64 decode", e_b64 == noerr)
+    testing::assert_eq_bytes(&mut t, "b64 roundtrip", &b64d, &foobar_b)
+    b64_bad, e_b64b := base64::decode("!!!invalid!!!")
+    testing::assert_true(&mut t, "b64 invalid err", e_b64b != noerr)
+    uv, e_uv := binary::put_uvarint(300)
+    testing::assert_true(&mut t, "put_uvarint", e_uv == noerr)
+    uv_val, uv_n, e_uvr := binary::uvarint(&uv, 0)
+    testing::assert_true(&mut t, "uvarint", e_uvr == noerr)
+    testing::assert_true(&mut t, "uvarint val", uv_val == 300 && uv_n == 2)
+    nl := str::newline()
+    csv_src := "name,note" + nl.clone() + "alice,\"hello, \"\"pleb\"\"\"" + nl.clone()
+    csv_rows, e_csv := csv::parse(csv_src)
+    testing::assert_true(&mut t, "csv parse", e_csv == noerr)
+    testing::assert_eq_str(&mut t, "csv cell", csv_rows[1][1].clone(), "hello, \"pleb\"")
+    toml_src := "[package]" + nl.clone() + "name = \"demo\"" + nl.clone() + "port = 8080" + nl.clone() + "tls = true" + nl.clone()
+    tdoc, e_toml := toml::parse(toml_src)
+    testing::assert_true(&mut t, "toml parse", e_toml == noerr)
+    tname   := toml::get_str(&tdoc, "package", "name")
+    tport   := toml::get_int(&tdoc, "package", "port")
+    ttls    := toml::get_bool(&tdoc, "package", "tls")
+    toml_ok := false
+    if tname.is_some {
+        if tport.is_some {
+            if ttls.is_some { toml_ok = tname.value == "demo" && tport.value == 8080 && ttls.value }
+        }
+    }
+    testing::assert_true(&mut t, "toml values", toml_ok)
+    jv, e_jv := json::parse("{\"ok\":true,\"n\":42}")
+    testing::assert_true(&mut t, "json parse", e_jv == noerr)
+    jn    := json::obj_get(jv, "n")
+    jn_ok := false
+    if jn.is_some {
+        ji := json::as_int(jn.value)
+        if ji.is_some { jn_ok = ji.value == 42 }
+    }
+    testing::assert_true(&mut t, "json obj_get as_int", jn_ok)
+
+    # compress/{flate,zlib,gzip} + archive/{tar,zip} roundtrip + Python interop files
+    rep := str::repeat("pleb standard library compression test! ", 40).bytes()
+    fl_c := flate::compress(rep.clone())
+    fl_d, e_fld := flate::decompress(fl_c.clone())
+    testing::assert_true(&mut t, "flate decompress", e_fld == noerr)
+    testing::assert_eq_bytes(&mut t, "flate roundtrip", &fl_d, &rep)
+    gz_c := gzip::compress(rep.clone())
+    gz_d, e_gzd := gzip::decompress(gz_c.clone())
+    testing::assert_true(&mut t, "gzip decompress", e_gzd == noerr)
+    testing::assert_eq_bytes(&mut t, "gzip roundtrip", &gz_d, &rep)
+    e_wgz := os::write_bytes(path::join(workdir.clone(), "pleb.gz"), gz_c)
+    testing::assert_true(&mut t, "write pleb.gz", e_wgz == noerr)
+    py_gz, e_pgz := os::read_bytes(path::join(workdir.clone(), "py.gz"))
+    testing::assert_true(&mut t, "read py.gz", e_pgz == noerr)
+    py_gz_d, e_pgzd := gzip::decompress(py_gz)
+    testing::assert_true(&mut t, "decompress py.gz", e_pgzd == noerr)
+    want_pgz := "python-to-pleb gzip payload!".bytes()
+    testing::assert_eq_bytes(&mut t, "py.gz content", &py_gz_d, &want_pgz)
+
+    t_entries := [
+        tar::Entry{name: "hello.txt", mode: 420, size: 9, mtime: 0, typeflag: 0x30, data: "hello tar".bytes()},
+        tar::Entry{name: "dir/sub.txt", mode: 420, size: 14, mtime: 0, typeflag: 0x30, data: "nested payload".bytes()},
+    ]
+    tar_raw, e_tw := tar::write(&t_entries)
+    testing::assert_true(&mut t, "tar write", e_tw == noerr)
+    e_wtar := os::write_bytes(path::join(workdir.clone(), "pleb.tar"), tar_raw.clone())
+    testing::assert_true(&mut t, "write pleb.tar", e_wtar == noerr)
+    tar_back, e_tr := tar::read(&tar_raw)
+    testing::assert_true(&mut t, "tar read", e_tr == noerr)
+    testing::assert_eq_int(&mut t, "tar count", tar_back.len(), 2)
+    py_tar, e_ptar := os::read_bytes(path::join(workdir.clone(), "py.tar"))
+    testing::assert_true(&mut t, "read py.tar", e_ptar == noerr)
+    py_tar_e, e_ptare := tar::read(&py_tar)
+    testing::assert_true(&mut t, "parse py.tar", e_ptare == noerr)
+    testing::assert_eq_str(&mut t, "py.tar name", py_tar_e[0].name.clone(), "from_py.txt")
+
+    z_entries := [
+        zip::Entry{name: "a.txt", data: rep.clone(), compress: true},
+        zip::Entry{name: "b.txt", data: "stored entry".bytes(), compress: false},
+    ]
+    zip_raw, e_zw := zip::write(&z_entries)
+    testing::assert_true(&mut t, "zip write", e_zw == noerr)
+    e_wzip := os::write_bytes(path::join(workdir.clone(), "pleb.zip"), zip_raw.clone())
+    testing::assert_true(&mut t, "write pleb.zip", e_wzip == noerr)
+    zip_back, e_zr := zip::read(&zip_raw)
+    testing::assert_true(&mut t, "zip read", e_zr == noerr)
+    testing::assert_eq_int(&mut t, "zip count", zip_back.len(), 2)
+    testing::assert_eq_bytes(&mut t, "zip entry 0", &zip_back[0].data, &rep)
+    py_zip, e_pzip := os::read_bytes(path::join(workdir, "py.zip"))
+    testing::assert_true(&mut t, "read py.zip", e_pzip == noerr)
+    py_zip_e, e_pzipe := zip::read(&py_zip)
+    testing::assert_true(&mut t, "parse py.zip", e_pzipe == noerr)
+    testing::assert_eq_str(&mut t, "py.zip name", py_zip_e[0].name.clone(), "py_deflated.txt")
+    testing::assert_eq_bytes(&mut t, "py.zip data", &py_zip_e[0].data, &rep)
+
+    return testing::finish(&t)
+}
+'''
+
+
+TIER2_NET_PLEB = r'''
+import std/bytes
+import std/crypto/ed25519
+import std/crypto/tls
+import std/encoding/hex
+import std/net
+import std/net/http
+import std/net/url
+import std/str
+import std/sync
+import std/testing
+
+func close_both(conn: &mut net::TcpConn, listener: &mut net::TcpListener, problem: err) err {
+    c1  := net::tcp_close(conn)
+    c2  := net::close_listener(listener)
+    ok1 := c1 == noerr
+    ok2 := c2 == noerr
+    if !ok1 || !ok2 { return problem }
+    return problem
+}
+
+func tcp_echo_worker(listener: net::TcpListener) err {
+    conn, aerr := net::accept(&listener)
+    if aerr != noerr {
+        c1 := net::close_listener(&mut listener)
+        if c1 != noerr { return aerr }
+        return aerr
+    }
+    data, rerr := net::tcp_read(&conn, 1024)
+    if rerr != noerr { return close_both(&mut conn, &mut listener, rerr) }
+    werr := net::tcp_write_all(&conn, &data)
+    if werr != noerr { return close_both(&mut conn, &mut listener, werr) }
+    c1 := net::tcp_close(&mut conn)
+    if c1 != noerr {
+        c2 := net::close_listener(&mut listener)
+        if c2 != noerr { return c1 }
+        return c1
+    }
+    return net::close_listener(&mut listener)
+}
+
+func http_server_worker(listener: net::TcpListener) err {
+    for step := 0; step < 3; step = step + 1 {
+        conn, aerr := net::accept(&listener)
+        if aerr != noerr {
+            c1 := net::close_listener(&mut listener)
+            if c1 != noerr { return aerr }
+            return aerr
+        }
+        leftover: list<byte>
+        req, has_req, rerr := http::read_request(&conn, &mut leftover)
+        if rerr != noerr { return close_both(&mut conn, &mut listener, rerr) }
+        if has_req {
+            resp := http::text_response(404, "not found")
+            if req.path == "/hello" {
+                resp = http::gzip_response(http::text_response(200, "hello compressed http world!"))
+            } else if req.path == "/echo" {
+                s, se := bytes::to_str(req.body)
+                if se == noerr { resp = http::json_response(200, "{\"echo\":\"" + s + "\"}") }
+            } else if req.path == "/sse" {
+                resp = http::text_response(200, http::format_sse("tick", "42"))
+                http::header_set(&mut resp.headers, "content-type", "text/event-stream")
+            }
+            werr := http::write_response(&conn, &resp, false)
+            if werr != noerr { return close_both(&mut conn, &mut listener, werr) }
+        }
+        c1 := net::tcp_close(&mut conn)
+        if c1 != noerr { return c1 }
+    }
+    return net::close_listener(&mut listener)
+}
+
+func tls_server_worker(listener: net::TcpListener, seed: list<byte>) err {
+    for step := 0; step < 2; step = step + 1 {
+        conn, aerr := net::accept(&listener)
+        if aerr != noerr {
+            c1 := net::close_listener(&mut listener)
+            if c1 != noerr { return aerr }
+            return aerr
+        }
+        tc, herr := tls::server_handshake(conn, &seed)
+        if herr != noerr { continue }
+        msg, rerr := tls::read_record(&mut tc)
+        if rerr == noerr {
+            reply := bytes::concat("tls-ack:".bytes(), msg)
+            werr  := tls::write_all(&mut tc, &reply)
+            if werr != noerr {
+                c1 := tls::close(&mut tc)
+                if c1 != noerr { return werr }
+            }
+        }
+        c1 := tls::close(&mut tc)
+        if c1 != noerr { return c1 }
+    }
+    return net::close_listener(&mut listener)
+}
+
+func epoll_client_worker(port: int, n_clients: int) err {
+    conns: list<net::TcpConn>
+    for i := 0; i < n_clients; i = i + 1 {
+        c, ce := net::dial_tcp("127.0.0.1", port.clone())
+        if ce != noerr { return ce }
+        conns.push(c)
+    }
+    for i := 0; i < n_clients; i = i + 1 {
+        msg := ("ep-" + i.clone().to_str()).bytes()
+        we  := net::tcp_write_all(&conns[i.clone()], &msg)
+        if we != noerr { return we }
+    }
+    for i := 0; i < n_clients; i = i + 1 {
+        want := ("ack-ep-" + i.clone().to_str()).bytes()
+        got, re := net::tcp_read_exact(&conns[i.clone()], want.len())
+        if re != noerr { return re }
+        if !bytes::equal(&got, &want) {
+            return error("epoll echo payload mismatch")
+        }
+    }
+    for i := 0; i < conns.len(); i = i + 1 {
+        ce := net::tcp_close(&mut conns[i.clone()])
+        if ce != noerr { return ce }
+    }
+    return noerr
+}
+
+struct EpSlot {
+    conn:    net::TcpConn,
+    in_buf:  list<byte>,
+    out_buf: list<byte>,
+    out_off: int,
+}
+
+func empty_ep_slot() EpSlot {
+    return EpSlot{
+            conn: net::TcpConn{fd: -1, peer_host: "", peer_port: 0, closed: true},
+            in_buf: [],
+            out_buf: [],
+            out_off: 0,
+    }
+}
+
+func main() err {
+    t := testing::new("tier2-net-http-tls")
+
+    # net/url
+    u, uerr := url::parse("http://127.0.0.1:8080/api/items?q=hello%20world&tag=pleb")
+    testing::assert_true(&mut t, "url parse", uerr == noerr)
+    testing::assert_eq_str(&mut t, "url host", u.host.clone(), "127.0.0.1")
+    testing::assert_eq_int(&mut t, "url port", u.port.clone(), 8080)
+    testing::assert_eq_str(&mut t, "url path", u.path.clone(), "/api/items")
+    qp, qpe := url::parse_query(u.query.clone())
+    testing::assert_true(&mut t, "url parse_query", qpe == noerr)
+    qv    := qp.get("q")
+    qv_ok := false
+    if qv.is_some { qv_ok = qv.value == "hello world" }
+    testing::assert_true(&mut t, "url query unescaped", qv_ok)
+
+    # TCP loopback + poll_fd
+    l1, l1e := net::listen_tcp("127.0.0.1", 0)
+    testing::assert_true(&mut t, "tcp listen", l1e == noerr)
+    port1 := l1.port.clone()
+    h1    := sync::spawn(tcp_echo_worker, l1)
+    c1, c1e := net::dial_tcp("127.0.0.1", port1)
+    testing::assert_true(&mut t, "tcp dial", c1e == noerr)
+    ping_b := "ping-tcp".bytes()
+    e_tw1  := net::tcp_write_all(&c1, &ping_b)
+    testing::assert_true(&mut t, "tcp write", e_tw1 == noerr)
+    rev, pe := net::poll_fd(c1.fd.clone(), net::poll_in(), 2000)
+    testing::assert_true(&mut t, "poll_fd", pe == noerr)
+    testing::assert_true(&mut t, "poll_fd readable", rev > 0)
+    echo, re := net::tcp_read_exact(&c1, 8)
+    testing::assert_true(&mut t, "tcp read", re == noerr)
+    testing::assert_eq_bytes(&mut t, "tcp echo match", &echo, &ping_b)
+    e_tc1 := net::tcp_close(&mut c1)
+    testing::assert_true(&mut t, "tcp close", e_tc1 == noerr)
+    e_jh1 := h1.join()
+    testing::assert_true(&mut t, "tcp worker join", e_jh1 == noerr)
+
+    # UDP loopback
+    u1, u1e := net::bind_udp("127.0.0.1", 0)
+    u2, u2e := net::bind_udp("127.0.0.1", 0)
+    testing::assert_true(&mut t, "udp bind 1", u1e == noerr)
+    testing::assert_true(&mut t, "udp bind 2", u2e == noerr)
+    udp_b := "udp-ok".bytes()
+    sent, se := net::udp_send_to(&u1, "127.0.0.1", u2.port.clone(), udp_b.clone())
+    testing::assert_true(&mut t, "udp send", se == noerr)
+    testing::assert_eq_int(&mut t, "udp sent len", sent, 6)
+    ubuf, uip, uport, ure := net::udp_recv_from(&u2, 128)
+    testing::assert_true(&mut t, "udp recv", ure == noerr)
+    testing::assert_eq_bytes(&mut t, "udp payload", &ubuf, &udp_b)
+    testing::assert_eq_str(&mut t, "udp peer ip", uip, "127.0.0.1")
+    e_uc1 := net::udp_close(&mut u1)
+    e_uc2 := net::udp_close(&mut u2)
+    testing::assert_true(&mut t, "udp close 1", e_uc1 == noerr)
+    testing::assert_true(&mut t, "udp close 2", e_uc2 == noerr)
+
+    # HTTP/1.1 loopback (GET gzip, POST JSON, SSE)
+    hl, hle := net::listen_tcp("127.0.0.1", 0)
+    testing::assert_true(&mut t, "http listen", hle == noerr)
+    hport := hl.port.clone()
+    hh    := sync::spawn(http_server_worker, hl)
+    base  := "http://127.0.0.1:" + hport.to_str()
+    r_get, ge := http::get(base.clone() + "/hello")
+    testing::assert_true(&mut t, "http get gzip", ge == noerr)
+    testing::assert_eq_int(&mut t, "http get status", r_get.status, 200)
+    want_hello := "hello compressed http world!".bytes()
+    testing::assert_eq_bytes(&mut t, "http get gzip body", &r_get.body, &want_hello)
+    r_post, pse := http::post(base.clone() + "/echo", "text/plain", "pleb11".bytes())
+    testing::assert_true(&mut t, "http post", pse == noerr)
+    want_echo := "{\"echo\":\"pleb11\"}".bytes()
+    testing::assert_eq_bytes(&mut t, "http post body", &r_post.body, &want_echo)
+    r_sse, ssee := http::get(base + "/sse")
+    testing::assert_true(&mut t, "http sse", ssee == noerr)
+    sse_s, sse_se := bytes::to_str(r_sse.body)
+    testing::assert_true(&mut t, "http sse utf8", sse_se == noerr)
+    testing::assert_true(&mut t, "http sse content", str::contains(sse_s.clone(), "event: tick") && str::contains(sse_s, "data: 42"))
+    e_jhh := hh.join()
+    testing::assert_true(&mut t, "http server join", e_jhh == noerr)
+
+    # HTTP chunked transfer decoding + cookies
+    ck     := http::parse_cookies("sid=abc123; theme=dark")
+    ck_sid := ck.get("sid")
+    ck_ok  := false
+    if ck_sid.is_some { ck_ok = ck_sid.value == "abc123" }
+    testing::assert_true(&mut t, "http cookie", ck_ok)
+    crlf         := http::crlf()
+    chunked_wire := ("5" + crlf.clone() + "hello" + crlf.clone() + "6" + crlf.clone() + " world" + crlf.clone() + "0" + crlf.clone() + crlf).bytes()
+    dec_ch, e_dc := http::decode_chunked(&chunked_wire)
+    testing::assert_true(&mut t, "http chunked", e_dc == noerr)
+    want_hw := "hello world".bytes()
+    testing::assert_eq_bytes(&mut t, "http chunked val", &dec_ch, &want_hw)
+
+    # TLS 1.3 loopback (X25519 + Ed25519 + ChaCha20-Poly1305)
+    seed, e_sd := hex::decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    testing::assert_true(&mut t, "tls seed hex", e_sd == noerr)
+    srv_pub, e_sp := ed25519::public_key(&seed)
+    testing::assert_true(&mut t, "tls pub", e_sp == noerr)
+    tl, tle := net::listen_tcp("127.0.0.1", 0)
+    testing::assert_true(&mut t, "tls listen", tle == noerr)
+    tport := tl.port.clone()
+    th    := sync::spawn(tls_server_worker, tl, seed)
+    tc_raw, tce := net::dial_tcp("127.0.0.1", tport.clone())
+    testing::assert_true(&mut t, "tls dial 1", tce == noerr)
+    tc, hse := tls::client_handshake(tc_raw, &srv_pub)
+    testing::assert_true(&mut t, "tls handshake ok", hse == noerr)
+    secret_b := "secret-payload".bytes()
+    e_tlsw   := tls::write_all(&mut tc, &secret_b)
+    testing::assert_true(&mut t, "tls write", e_tlsw == noerr)
+    tresp, tre := tls::read_record(&mut tc)
+    testing::assert_true(&mut t, "tls read", tre == noerr)
+    want_ack := "tls-ack:secret-payload".bytes()
+    testing::assert_eq_bytes(&mut t, "tls reply match", &tresp, &want_ack)
+    e_tlsc := tls::close(&mut tc)
+    testing::assert_true(&mut t, "tls close", e_tlsc == noerr)
+    # Verify wrong server pubkey is rejected!
+    bad_pub := srv_pub.clone()
+    bad_pub[0] = 0x00
+    tc_raw2, tce2 := net::dial_tcp("127.0.0.1", tport)
+    testing::assert_true(&mut t, "tls dial 2", tce2 == noerr)
+    tc2, hse2 := tls::client_handshake(tc_raw2, &bad_pub)
+    testing::assert_true(&mut t, "tls wrong pubkey rejected", hse2 != noerr)
+    c_bad := tls::close(&mut tc2)
+    if c_bad != noerr {
+        # already closed or unused
+    }
+    e_jth := th.join()
+    testing::assert_true(&mut t, "tls server join", e_jth == noerr)
+
+    # Linux epoll multi-socket multiplexer (16 simultaneous non-blocking clients + S4 errors)
+    el, ele := net::listen_tcp("127.0.0.1", 0)
+    testing::assert_true(&mut t, "epoll listen", ele == noerr)
+    eport := el.port.clone()
+    e_nb  := net::set_listener_nonblocking(&el, true)
+    testing::assert_true(&mut t, "epoll listener nonblock", e_nb == noerr)
+    ignored_c, has_empty, e_empty := net::accept_nb(&el)
+    e_empty_ok := e_empty == noerr
+    testing::assert_true(&mut t, "epoll accept_nb empty eagain",
+            e_empty_ok && !has_empty && ignored_c.closed)
+
+    ep, epe := net::poller_new()
+    testing::assert_true(&mut t, "epoll poller_new", epe == noerr)
+    e_badfd := net::poller_add(&ep, -1, net::epoll_in(), -1)
+    testing::assert_true(&mut t, "epoll add bad fd err", e_badfd != noerr)
+    e_addl := net::poller_add(&ep, el.fd.clone(), net::epoll_in(), el.fd.clone())
+    testing::assert_true(&mut t, "epoll add listener", e_addl == noerr)
+
+    n_clients := 16
+    ech := sync::spawn(epoll_client_worker, eport, n_clients.clone())
+    slots: list<EpSlot>
+    fd_map: map<int, int>
+    accepted := 0
+    closed   := 0
+    base_ev  := net::epoll_in() + net::epoll_rdhup()
+    rw_ev    := base_ev.clone() + net::epoll_out()
+    for tick := 0; tick < 2000 && closed < n_clients; tick = tick + 1 {
+        evs, e_wait := net::poller_wait(&ep, 32, 200)
+        testing::assert_true(&mut t, "epoll wait ok", e_wait == noerr)
+        for ei := 0; ei < evs.len(); ei = ei + 1 {
+            ev := evs[ei.clone()].clone()
+            if ev.token == el.fd {
+                for a := 0; a < 32; a = a + 1 {
+                    cc, has_c, e_ac := net::accept_nb(&el)
+                    testing::assert_true(&mut t, "epoll accept_nb", e_ac == noerr)
+                    if !has_c { break }
+                    cfd := cc.fd.clone()
+                    e_ac_add := net::poller_add(&ep, cfd.clone(), base_ev.clone(), cfd.clone())
+                    testing::assert_true(&mut t, "epoll add client", e_ac_add == noerr)
+                    fd_map.put(cfd, slots.len())
+                    slots.push(EpSlot{conn: cc, in_buf: [], out_buf: [], out_off: 0})
+                    accepted = accepted + 1
+                }
+                continue
+            }
+            sopt := fd_map.get(ev.token.clone())
+            if sopt.is_some {
+                idx := sopt.value
+                es  := slots[idx.clone()].clone()
+                slots[idx.clone()] = empty_ep_slot()
+                eof_seen := false
+                if net::mask_has_in(ev.events.clone()) || net::mask_has_rdhup(ev.events.clone()) {
+                    chunk, wb, eof, e_rd := net::tcp_read_nb(&es.conn, 128)
+                    testing::assert_true(&mut t, "epoll read_nb", e_rd == noerr)
+                    if !wb {
+                        if eof {
+                            eof_seen = true
+                        } else {
+                            for b in chunk { es.in_buf.push(b) }
+                            if es.out_buf.len() == 0 && es.in_buf.len() >= 4 {
+                                es.out_buf = bytes::concat("ack-".bytes(), es.in_buf.clone())
+                                es.in_buf = []
+                                e_mod1 := net::poller_mod(&ep, ev.token.clone(), rw_ev.clone(),
+                                        ev.token.clone())
+                                testing::assert_true(&mut t, "epoll mod out", e_mod1 == noerr)
+                            }
+                        }
+                    }
+                }
+                if net::mask_has_out(ev.events.clone()) && es.out_off < es.out_buf.len() {
+                    rem := bytes::slice(&es.out_buf, es.out_off.clone(), es.out_buf.len())
+                    sent, wb, e_wr := net::tcp_write_nb(&es.conn, rem)
+                    testing::assert_true(&mut t, "epoll write_nb", e_wr == noerr)
+                    if !wb {
+                        es.out_off = es.out_off + sent
+                        if es.out_off >= es.out_buf.len() {
+                            es.out_buf = []
+                            es.out_off = 0
+                            e_mod2 := net::poller_mod(&ep, ev.token.clone(), base_ev.clone(),
+                                    ev.token.clone())
+                            testing::assert_true(&mut t, "epoll mod clear out", e_mod2 == noerr)
+                        }
+                    }
+                }
+                if eof_seen && es.out_off >= es.out_buf.len() {
+                    e_del := net::poller_del(&ep, ev.token.clone())
+                    testing::assert_true(&mut t, "epoll del client", e_del == noerr)
+                    e_cl := net::tcp_close(&mut es.conn)
+                    testing::assert_true(&mut t, "epoll close client", e_cl == noerr)
+                    fd_map.delete(ev.token)
+                    closed = closed + 1
+                } else {
+                    slots[idx] = es
+                }
+            }
+        }
+    }
+    testing::assert_eq_int(&mut t, "epoll accepted count", accepted, n_clients.clone())
+    testing::assert_eq_int(&mut t, "epoll closed count", closed, n_clients)
+    e_jeh := ech.join()
+    testing::assert_true(&mut t, "epoll client join", e_jeh == noerr)
+    e_ecl := net::poller_close(&mut ep)
+    testing::assert_true(&mut t, "epoll poller close", e_ecl == noerr)
+    ignored_evs, e_after_close := net::poller_wait(&ep, 8, 10)
+    e_ac_err := e_after_close != noerr
+    testing::assert_true(&mut t, "epoll wait closed err",
+            e_ac_err && ignored_evs.len() == 0)
+    e_elc := net::close_listener(&mut el)
+    testing::assert_true(&mut t, "epoll listener close", e_elc == noerr)
+
+    return testing::finish(&t)
+}
+'''
+
+
+TIER3_PLEB = r'''
+import std/html
+import std/image
+import std/image/png
+import std/os
+import std/path
+import std/regexp
+import std/str
+import std/sync
+import std/template
+import std/testing
+import std/time
+import std/window
+
+func sync_worker(
+    sem:  sync::Semaphore,
+    mtx:  sync::Mutex,
+    once: sync::Once,
+    wg:   sync::WaitGroup,
+    out:  channel<int>
+) err {
+    e1 := sync::sem_acquire(&sem)
+    if e1 != noerr { return e1 }
+    e2 := sync::mutex_lock(&mtx)
+    if e2 != noerr { return e2 }
+    claimed := if sync::once_claim(&once) { 1 } else { 0 }
+    e3      := out.send(claimed)
+    ok3     := e3 == noerr
+    e4      := sync::mutex_unlock(&mtx)
+    ok4     := e4 == noerr
+    e5      := sync::sem_release(&sem)
+    ok5     := e5 == noerr
+    e6      := sync::wg_done(&wg)
+    ok6     := e6 == noerr
+    if !ok3 { return e3 }
+    if !ok4 { return e4 }
+    if !ok5 { return e5 }
+    if !ok6 { return e6 }
+    return noerr
+}
+
+func main() err {
+    t := testing::new("tier3")
+    args, aerr := os::args()
+    testing::assert_true(&mut t, "args", aerr == noerr)
+    workdir  := args[0].clone()
+    x11_mode := args.len() > 1 && args[1] == "--x11"
+
+    # regexp (Thompson NFA + linear-time pathological check)
+    r1, e_r1 := regexp::compile("[a-z]+-[0-9]+")
+    testing::assert_true(&mut t, "re compile 1", e_r1 == noerr)
+    testing::assert_eq_bool(&mut t, "re match 1", regexp::is_match(&r1, "item-42!"), true)
+    testing::assert_eq_bool(&mut t, "re nonmatch 1", regexp::is_match(&r1, "ITEM_42"), false)
+    all1 := regexp::find_all(&r1, "a-1 and bb-22 and ccc-333")
+    testing::assert_eq_int(&mut t, "re find_all count", all1.len(), 3)
+    testing::assert_eq_str(&mut t, "re replace_all", regexp::replace_all(&r1, "x-1, y-2", "ID"), "ID, ID")
+    r_alt, e_ra := regexp::compile("^(cat|dog)+$")
+    testing::assert_true(&mut t, "re compile alt", e_ra == noerr)
+    testing::assert_eq_bool(&mut t, "re alt match", regexp::is_match(&r_alt, "catdogcat"), true)
+    testing::assert_eq_bool(&mut t, "re alt nonmatch", regexp::is_match(&r_alt, "catbird"), false)
+    # Pathological backtracking test: a?^25 a^25 on "a"^25 MUST finish in linear time!
+    pat := str::repeat("a?", 25) + str::repeat("a", 25)
+    txt := str::repeat("a", 25)
+    r_path, e_rp := regexp::compile(pat)
+    testing::assert_true(&mut t, "re compile pathological", e_rp == noerr)
+    t0, te0 := time::instant_now()
+    testing::assert_true(&mut t, "re time0", te0 == noerr)
+    matched := regexp::is_match(&r_path, txt)
+    t1, te1 := time::instant_now()
+    testing::assert_true(&mut t, "re time1", te1 == noerr)
+    testing::assert_eq_bool(&mut t, "re pathological match", matched, true)
+    testing::assert_true(&mut t, "re pathological linear time < 500ms", time::elapsed_ns(t0.ns, t1.ns) < 500000000)
+
+    # html & template
+    esc := html::escape("<script>alert(\"x&y\")</script>")
+    testing::assert_eq_str(&mut t, "html escape", esc.clone(), "&lt;script&gt;alert(&quot;x&amp;y&quot;)&lt;/script&gt;")
+    testing::assert_eq_str(&mut t, "html unescape", html::unescape(esc), "<script>alert(\"x&y\")</script>")
+    ctx := map<str, str>{"user": "<b>Ada</b>", "raw": "<em>ok</em>", "show": "yes"}
+    rendered, e_tpl := template::render_html("Hi {{ user }} {{{ raw }}}{{#if show}}!{{/if}}", &ctx)
+    testing::assert_true(&mut t, "template render_html", e_tpl == noerr)
+    testing::assert_eq_str(&mut t, "template auto-escape", rendered, "Hi &lt;b&gt;Ada&lt;/b&gt; <em>ok</em>!")
+
+    # multi-threaded sync (Semaphore, Mutex, Once, WaitGroup)
+    sem, e_sem := sync::sem_new(2)
+    mtx, e_mtx := sync::mutex_new()
+    once, e_once := sync::once_new()
+    wg, e_wg := sync::wg_new(4)
+    testing::assert_true(&mut t, "sem_new", e_sem == noerr)
+    testing::assert_true(&mut t, "mutex_new", e_mtx == noerr)
+    testing::assert_true(&mut t, "once_new", e_once == noerr)
+    testing::assert_true(&mut t, "wg_new", e_wg == noerr)
+    ch := sync::channel<int>(4)
+    h1 := sync::spawn(sync_worker, sem.clone(), mtx.clone(), once.clone(), wg.clone(), ch.clone())
+    h2 := sync::spawn(sync_worker, sem.clone(), mtx.clone(), once.clone(), wg.clone(), ch.clone())
+    h3 := sync::spawn(sync_worker, sem.clone(), mtx.clone(), once.clone(), wg.clone(), ch.clone())
+    h4 := sync::spawn(sync_worker, sem, mtx, once, wg.clone(), ch.clone())
+    e_wgw := sync::wg_wait(&mut wg)
+    e_j1  := h1.join()
+    e_j2  := h2.join()
+    e_j3  := h3.join()
+    e_j4  := h4.join()
+    testing::assert_true(&mut t, "wg_wait", e_wgw == noerr)
+    testing::assert_true(&mut t, "join 1", e_j1 == noerr)
+    testing::assert_true(&mut t, "join 2", e_j2 == noerr)
+    testing::assert_true(&mut t, "join 3", e_j3 == noerr)
+    testing::assert_true(&mut t, "join 4", e_j4 == noerr)
+    once_wins := 0
+    for i := 0; i < 4; i = i + 1 {
+        v, re := ch.recv()
+        testing::assert_true(&mut t, "ch recv", re == noerr)
+        once_wins = once_wins + v
+    }
+    testing::assert_eq_int(&mut t, "once won exactly once", once_wins, 1)
+
+    # image & image/png
+    img, e_img := image::new_rgba(64, 48)
+    testing::assert_true(&mut t, "image new_rgba", e_img == noerr)
+    image::clear(&mut img, image::rgba(16, 32, 48, 255))
+    image::fill_rect(&mut img, 4, 4, 20, 12, image::rgba(255, 64, 32, 255))
+    image::fill_circle(&mut img, 40, 24, 10, image::rgba(32, 220, 96, 255))
+    image::draw_line(&mut img, 0, 0, 63, 47, image::rgba(255, 255, 255, 255))
+    ppx := image::get_pixel(&img, 10, 10)
+    testing::assert_true(&mut t, "image pixel rect", ppx.r == 0xff && ppx.g == 0x40 && ppx.b == 0x20 && ppx.a == 0xff)
+    png_bytes, e_pe := png::encode(&img)
+    testing::assert_true(&mut t, "png encode", e_pe == noerr)
+    e_wpng := os::write_bytes(path::join(workdir.clone(), "pleb.png"), png_bytes.clone())
+    testing::assert_true(&mut t, "write pleb.png", e_wpng == noerr)
+    dec_img, e_pd := png::decode(&png_bytes)
+    testing::assert_true(&mut t, "png decode", e_pd == noerr)
+    testing::assert_true(&mut t, "png roundtrip", dec_img.width == 64 && dec_img.height == 48 &&
+            dec_img.pixels.len() == img.pixels.len())
+    py_png, e_ppng := os::read_bytes(path::join(workdir, "py.png"))
+    testing::assert_true(&mut t, "read py.png", e_ppng == noerr)
+    py_img, e_ppd := png::decode(&py_png)
+    testing::assert_true(&mut t, "decode py.png", e_ppd == noerr)
+    py_px := image::get_pixel(&py_img, 1, 0)
+    testing::assert_true(&mut t, "py.png pixel (1,0)", py_img.width == 4 && py_img.height == 4 &&
+            py_px.r == 0x0a && py_px.g == 0x14 && py_px.b == 0x1e && py_px.a == 0xff)
+
+    # window (headless always + live X11 when --x11 passed under xvfb-run)
+    hw, e_hw := window::open("headless-test", 64, 48, true)
+    testing::assert_true(&mut t, "window headless open", e_hw == noerr)
+    e_hp := window::present(&mut hw, &img)
+    testing::assert_true(&mut t, "window headless present", e_hp == noerr)
+    hevs, e_hev := window::poll_events(&mut hw)
+    testing::assert_true(&mut t, "window headless poll", e_hev == noerr)
+    testing::assert_eq_int(&mut t, "window headless frame_count", hw.frame_count.clone(), 1)
+    e_hcl := window::close(&mut hw)
+    testing::assert_true(&mut t, "window headless close", e_hcl == noerr)
+
+    if x11_mode {
+        xw, e_xw := window::open("pleb-x11-test", 64, 48, false)
+        testing::assert_true(&mut t, "window x11 open", e_xw == noerr)
+        e_xp := window::present(&mut xw, &img)
+        testing::assert_true(&mut t, "window x11 present", e_xp == noerr)
+        xevs, e_xev := window::poll_events(&mut xw)
+        testing::assert_true(&mut t, "window x11 poll", e_xev == noerr)
+        testing::assert_eq_int(&mut t, "window x11 frame_count", xw.frame_count.clone(), 1)
+        e_xcl := window::close(&mut xw)
+        testing::assert_true(&mut t, "window x11 close", e_xcl == noerr)
+    }
+
+    return testing::finish(&t)
+}
+'''
+
+
+def make_py_png(path: Path) -> None:
+    """Write a valid 4x4 8-bit RGBA PNG (filter=0) where every pixel is (10,20,30,255)."""
+    w, h = 4, 4
+    raw = bytearray()
+    for _y in range(h):
+        raw.append(0)
+        for _x in range(w):
+            raw.extend(bytes([10, 20, 30, 255]))
+
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    png_data = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(raw)))
+        + chunk(b"IEND", b"")
+    )
+    path.write_bytes(png_data)
+
+
+def verify_pleb_png(path: Path) -> None:
+    data = path.read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", "invalid PNG signature"
+    pos = 8
+    idat = bytearray()
+    w = h = 0
+    while pos + 12 <= len(data):
+        clen = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8]
+        cdata = data[pos + 8 : pos + 8 + clen]
+        crc = struct.unpack(">I", data[pos + 8 + clen : pos + 12 + clen])[0]
+        assert (zlib.crc32(ctype + cdata) & 0xFFFFFFFF) == crc, f"PNG CRC mismatch in {ctype}"
+        if ctype == b"IHDR":
+            w, h, depth, ctype_v, comp, filt, inter = struct.unpack(">IIBBBBB", cdata)
+            assert (w, h, depth, ctype_v, comp, filt, inter) == (64, 48, 8, 6, 0, 0, 0)
+        elif ctype == b"IDAT":
+            idat.extend(cdata)
+        elif ctype == b"IEND":
+            break
+        pos += 12 + clen
+    raw = zlib.decompress(bytes(idat))
+    stride = w * 4
+    assert len(raw) == h * (1 + stride), f"unexpected PNG raw scanline size {len(raw)}"
+    row_start = 10 * (1 + stride)
+    ftype = raw[row_start]
+    row = bytearray(raw[row_start + 1 : row_start + 1 + stride])
+    if ftype == 1:
+        for i in range(4, stride):
+            row[i] = (row[i] + row[i - 4]) & 0xFF
+    elif ftype != 0:
+        raise AssertionError(f"unexpected filter type {ftype}")
+    off = 10 * 4
+    assert list(row[off : off + 4]) == [255, 64, 32, 255], f"PNG pixel mismatch: {list(row[off:off+4])}"
+
+
+def build_and_run(
+    compiler: Path, src: str, name: str, tmp: Path, args: list[str], prefix: list[str] | None = None
+) -> str:
+    pleb_file = tmp / f"{name}.pleb"
+    bin_file = tmp / name
+    pleb_file.write_text(src, encoding="utf-8")
+    b = subprocess.run(
+        [str(compiler), "build", "-O1", "--no-cache", "-o", str(bin_file), str(pleb_file)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if b.returncode != 0:
+        raise RuntimeError(f"build failed for {name}:\nSTDOUT:\n{b.stdout}\nSTDERR:\n{b.stderr}")
+    cmd = (prefix or []) + [str(bin_file)] + args
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError(f"run failed for {name} (rc={r.returncode}):\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
+    return r.stdout
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    ns = parser.parse_args()
+    compiler = ns.compiler.resolve()
+
+    with tempfile.TemporaryDirectory(prefix="pleb-stdlib-test-") as td:
+        tmp = Path(td)
+        work = tmp / "work"
+        work.mkdir()
+
+        rep = b"pleb standard library compression test! " * 40
+        (work / "py.gz").write_bytes(gzip.compress(b"python-to-pleb gzip payload!"))
+        with tarfile.open(work / "py.tar", "w") as tf:
+            f1 = tmp / "from_py.txt"
+            f1.write_bytes(b"hello from python tarfile")
+            tf.add(f1, arcname="from_py.txt")
+        with zipfile.ZipFile(work / "py.zip", "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("py_deflated.txt", rep)
+        make_py_png(work / "py.png")
+
+        t0 = time.monotonic()
+        # 1. Tier 1
+        out1 = build_and_run(compiler, TIER1_PLEB, "tier1", tmp, [str(work)])
+        math_line = [ln for ln in out1.splitlines() if ln.startswith("MATH:")]
+        assert math_line, f"missing MATH output:\n{out1}"
+        got_math = [float(x) for x in math_line[0][5:].split(",")]
+        want_math = [
+            math.sqrt(2.0),
+            math.sin(1.0),
+            math.cos(1.0),
+            math.atan2(1.0, 2.0),
+            math.exp(1.5),
+            math.log(10.0),
+            math.pow(2.5, 3.2),
+        ]
+        for idx, (g, w) in enumerate(zip(got_math, want_math)):
+            assert abs(g - w) < 1e-10, f"math probe {idx} drift: got={g} want={w}"
+        print(f"  [ok] tier1 ({out1.splitlines()[-1]})")
+
+        # 2. Tier 2 Crypto, Encodings, Compression, Archives + Python interop
+        out2 = build_and_run(compiler, TIER2_CRYPTO_ENC_PLEB, "tier2_crypto", tmp, [str(work)])
+        assert gzip.decompress((work / "pleb.gz").read_bytes()) == rep, "pleb.gz Python verify failed"
+        with tarfile.open(work / "pleb.tar", "r") as tf:
+            names = tf.getnames()
+            assert names == ["hello.txt", "dir/sub.txt"], f"pleb.tar names={names}"
+            assert tf.extractfile("hello.txt").read() == b"hello tar"
+        with zipfile.ZipFile(work / "pleb.zip", "r") as zf:
+            assert zf.namelist() == ["a.txt", "b.txt"], f"pleb.zip names={zf.namelist()}"
+            assert zf.read("a.txt") == rep
+            assert zf.read("b.txt") == b"stored entry"
+        print(f"  [ok] tier2-crypto-enc ({out2.strip()})")
+
+        # 3. Tier 2 Networking, HTTP/1.1, TLS 1.3
+        out3 = build_and_run(compiler, TIER2_NET_PLEB, "tier2_net", tmp, [])
+        print(f"  [ok] tier2-net-http-tls ({out3.strip()})")
+
+        # 4. Tier 3 Regexp, HTML, Template, Sync, Image/PNG, Window (headless + Xvfb X11)
+        xvfb = shutil.which("xvfb-run")
+        t3_args = [str(work), "--x11"] if xvfb else [str(work)]
+        t3_prefix = [xvfb, "-a"] if xvfb else None
+        out4 = build_and_run(compiler, TIER3_PLEB, "tier3", tmp, t3_args, prefix=t3_prefix)
+        verify_pleb_png(work / "pleb.png")
+        x11_tag = "with Xvfb X11" if xvfb else "headless only"
+        print(f"  [ok] tier3 ({out4.strip()}, {x11_tag})")
+
+        elapsed = time.monotonic() - t0
+        print(
+            f"Stdlib verification OK: all 3 tiers + RFC/NIST vectors + Python interop + loopback HTTP/TLS + X11 passed ({elapsed:.1f}s)"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

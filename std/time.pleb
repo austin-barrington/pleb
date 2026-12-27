@@ -1,0 +1,300 @@
+import std/strconv
+
+# Wall-clock time, monotonic instants, durations, RFC 3339 calendar formatting, and periodic tickers.
+
+import host/time
+
+# Monotonic timestamp in nanoseconds, immune to wall-clock jumps.
+struct Instant {
+    ns: int,
+}
+
+# Civil UTC date and time broken down into calendar components.
+struct DateTime {
+    year:   int,
+    month:  int,
+    day:    int,
+    hour:   int,
+    minute: int,
+    second: int,
+    ns:     int,
+}
+
+# Periodic monotonic ticker firing at fixed intervals.
+struct Ticker {
+    interval_ns: int,
+    next_ns:     int,
+}
+
+# Returns the current Unix wall-clock timestamp in whole seconds.
+func now() (int, err) { return time::now() }
+
+# Returns the current Unix wall-clock timestamp in nanoseconds.
+func now_ns() (int, err) { return time::now_ns() }
+
+# Returns the current monotonic clock reading in nanoseconds.
+func monotonic_ns() (int, err) { return time::monotonic_ns() }
+
+# Constructs a Duration from an amount and time unit.
+func dur(amount: int, kind: unit) Duration {
+    scale := case kind{
+            ns => 1,
+            us => 1000,
+            ms => 1000000,
+            s => 1000000000,
+            min => 60000000000,
+            hr => 3600000000000,
+    }
+    return Duration{nanoseconds: amount * scale}
+}
+
+# Sleeps for the specified Duration.
+func sleep(duration: Duration) err { return time::sleep(duration) }
+
+# Convenience helper: milliseconds Duration.
+func ms(amount: int) Duration { return dur(amount, unit.ms) }
+
+# Convenience helper: seconds Duration.
+func secs(amount: int) Duration { return dur(amount, unit.s) }
+
+# Captures the current monotonic Instant.
+func instant_now() (Instant, err) {
+    ns, problem := time::monotonic_ns()
+    if problem != noerr { return Instant{ns: 0}, problem }
+    return Instant{ns: ns}, noerr
+}
+
+# Pure helper: non-negative elapsed nanoseconds between two monotonic readings.
+func elapsed_ns(earlier: int, later: int) int {
+    if later <= earlier { return 0 }
+    return later - earlier
+}
+
+# Returns the non-negative Duration from earlier to later.
+func since(later: Instant, earlier: Instant) Duration {
+    return Duration{nanoseconds: elapsed_ns(earlier.ns, later.ns)}
+}
+
+# Returns the Duration elapsed since start.
+func elapsed(start: Instant) (Duration, err) {
+    cur, problem := instant_now()
+    if problem != noerr { return Duration{nanoseconds: 0}, problem }
+    return since(cur, start), noerr
+}
+
+# Pure helper: returns true when year is a proleptic Gregorian leap year.
+func is_leap_year(year: int) bool {
+    if year % 400 == 0 { return true }
+    if year % 100 == 0 { return false }
+    return year % 4 == 0
+}
+
+# Pure helper: returns the number of days in (year, month), or 0 for invalid month.
+func days_in_month(year: int, month: int) int {
+    if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 ||
+            month == 12 {
+        return 31
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+    if month == 2 {
+        if is_leap_year(year) { return 29 }
+        return 28
+    }
+    return 0
+}
+
+# Pure helper: validates basic civil calendar component ranges.
+func valid_hms(hour: int, minute: int, second: int) bool {
+    return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59
+}
+
+# Floor division by positive divisor d (Euclidean floor).
+func floor_div(a: int, d: int) int {
+    d1 := d.clone()
+    if d1 == 0 { return 0 }
+    q  := a.clone() / d1
+    d2 := d
+    if d2 == 0 { return 0 }
+    r := a % d2
+    if r < 0 { return q - 1 }
+    return q
+}
+
+# Converts Unix seconds since 1970-01-01T00:00:00Z into UTC DateTime (Howard Hinnant algorithm).
+func from_unix(sec: int) DateTime {
+    days   := floor_div(sec.clone(), 86400)
+    rem    := sec - days.clone() * 86400
+    hour   := rem.clone() / 3600
+    rem2   := rem % 3600
+    minute := rem2.clone() / 60
+    second := rem2 % 60
+    z      := days + 719468
+    era    := floor_div(z.clone(), 146097)
+    doe    := z - era.clone() * 146097
+    yoe    := (doe.clone() - doe.clone() / 1460 + doe.clone() / 36524 - doe.clone() / 146096) / 365
+    y      := yoe.clone() + era * 400
+    doy    := doe - (365 * yoe.clone() + yoe.clone() / 4 - yoe / 100)
+    mp     := (5 * doy.clone() + 2) / 153
+    day    := doy - (153 * mp.clone() + 2) / 5 + 1
+    month  := if mp < 10 { mp.clone() + 3 } else { mp - 9 }
+    year   := if month <= 2 { y + 1 } else { y }
+    return DateTime{
+            year: year,
+            month: month,
+            day: day,
+            hour: hour,
+            minute: minute,
+            second: second,
+            ns: 0,
+    }
+}
+
+# Converts a UTC DateTime into Unix seconds since 1970-01-01T00:00:00Z.
+func to_unix(dt: DateTime) int {
+    y    := if dt.month <= 2 { dt.year - 1 } else { dt.year }
+    era  := floor_div(y.clone(), 400)
+    yoe  := y - era.clone() * 400
+    mp   := if dt.month > 2 { dt.month - 3 } else { dt.month + 9 }
+    doy  := (153 * mp + 2) / 5 + dt.day - 1
+    doe  := yoe.clone() * 365 + yoe.clone() / 4 - yoe / 100 + doy
+    days := era * 146097 + doe - 719468
+    return days * 86400 + dt.hour * 3600 + dt.minute * 60 + dt.second
+}
+
+func pad2(n: int) str {
+    s := n.to_str()
+    if s.len() < 2 { return "0" + s }
+    return s
+}
+
+func pad4(n: int) str {
+    s := n.to_str()
+    for s.len() < 4 { s = "0" + s }
+    return s
+}
+
+# Formats a UTC DateTime in RFC 3339 format ("YYYY-MM-DDTHH:MM:SSZ").
+func format_rfc3339(dt: DateTime) str {
+    return pad4(dt.year) + "-" + pad2(dt.month) + "-" + pad2(dt.day) + "T" +
+            pad2(dt.hour) + ":" + pad2(dt.minute) + ":" + pad2(dt.second) + "Z"
+}
+
+# Parses an RFC 3339 UTC timestamp ("YYYY-MM-DDTHH:MM:SSZ").
+func parse_rfc3339(text: str) (DateTime, err) {
+    empty := DateTime{year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0, ns: 0}
+    if text.len() != 20 { return empty, error("time: expected YYYY-MM-DDTHH:MM:SSZ") }
+    if text.slice(4, 5) != "-" || text.slice(7, 8) != "-" ||
+            (text.slice(10, 11) != "T" && text.slice(10, 11) != "t") ||
+            text.slice(13, 14) != ":" || text.slice(16, 17) != ":" ||
+            (text.slice(19, 20) != "Z" && text.slice(19, 20) != "z") {
+        return empty, error("time: invalid RFC 3339 separators")
+    }
+    yr, ey := strconv::atoi(text.slice(0, 4))
+    if ey != noerr { return empty, ey }
+    mo, em := strconv::atoi(text.slice(5, 7))
+    if em != noerr { return empty, em }
+    da, ed := strconv::atoi(text.slice(8, 10))
+    if ed != noerr { return empty, ed }
+    hr, eh := strconv::atoi(text.slice(11, 13))
+    if eh != noerr { return empty, eh }
+    mi, en := strconv::atoi(text.slice(14, 16))
+    if en != noerr { return empty, en }
+    se, es := strconv::atoi(text.slice(17, 19))
+    if es != noerr { return empty, es }
+    dim := days_in_month(yr.clone(), mo.clone())
+    if dim == 0 || da < 1 || da > dim || !valid_hms(hr.clone(), mi.clone(), se.clone()) {
+        return empty, error("time: calendar component out of range")
+    }
+    return DateTime{year: yr, month: mo, day: da, hour: hr, minute: mi, second: se, ns: 0}, noerr
+}
+
+# Creates a periodic monotonic Ticker with a strictly positive interval in nanoseconds.
+func ticker_new(interval_ns: int) (Ticker, err) {
+    if interval_ns <= 0 {
+        return Ticker{interval_ns: 0, next_ns: 0}, error("time: ticker interval must be positive")
+    }
+    now_v, problem := time::monotonic_ns()
+    if problem != noerr { return Ticker{interval_ns: 0, next_ns: 0}, problem }
+    return Ticker{interval_ns: interval_ns.clone(), next_ns: now_v + interval_ns}, noerr
+}
+
+# Waits until the next ticker deadline and advances the schedule.
+func ticker_wait(t: &mut Ticker) err {
+    cur, problem := time::monotonic_ns()
+    if problem != noerr { return problem }
+    if t.next_ns > cur {
+        serr := time::sleep(Duration{nanoseconds: t.next_ns.clone() - cur})
+        if serr != noerr { return serr }
+    }
+    t.next_ns = t.next_ns + t.interval_ns.clone()
+    return noerr
+}
+
+law leap_year_div_400 {
+    is_leap_year(2000) && is_leap_year(2400) && is_leap_year(1600)
+}
+proof {
+    done
+}
+
+law century_non_leap {
+    !is_leap_year(1900) && !is_leap_year(2100) && is_leap_year(2024) && !is_leap_year(2025)
+}
+proof {
+    done
+}
+
+law days_in_month_bounds {
+    days_in_month(2024, 1) == 31 && days_in_month(2024, 2) == 29 &&
+            days_in_month(2024, 3) == 31 && days_in_month(2024, 4) == 30 &&
+            days_in_month(2024, 5) == 31 && days_in_month(2024, 6) == 30 &&
+            days_in_month(2024, 7) == 31 && days_in_month(2024, 8) == 31 &&
+            days_in_month(2024, 9) == 30 && days_in_month(2024, 10) == 31 &&
+            days_in_month(2024, 11) == 30 && days_in_month(2024, 12) == 31 &&
+            days_in_month(2025, 0) == 0 && days_in_month(2025, 13) == 0
+}
+proof {
+    done
+}
+
+law feb_leap_vs_common {
+    days_in_month(2024, 2) == 29 && days_in_month(2025, 2) == 28 && days_in_month(2026, 13) == 0
+}
+proof {
+    done
+}
+
+law elapsed_ns_exact {
+    for a: int, b: int: if b <= a { elapsed_ns(a, b) == 0 } else { elapsed_ns(a, b) == b - a }
+}
+proof {
+    case b <= a {
+        done
+    }
+    case b > a {
+        done
+    }
+}
+
+law elapsed_ns_same_is_zero {
+    for t: int: elapsed_ns(t, t) == 0
+}
+proof {
+    done
+}
+
+law elapsed_ns_additive_samples {
+    elapsed_ns(10, 25) + elapsed_ns(25, 100) == elapsed_ns(10, 100) &&
+            elapsed_ns(0, 1000) + elapsed_ns(1000, 5000) == elapsed_ns(0, 5000) &&
+            elapsed_ns(50, 20) == 0
+}
+proof {
+    done
+}
+
+law valid_hms_boundaries {
+    valid_hms(0, 0, 0) && valid_hms(23, 59, 59) && !valid_hms(24, 0, 0) && !valid_hms(0, 60, 0)
+}
+proof {
+    done
+}

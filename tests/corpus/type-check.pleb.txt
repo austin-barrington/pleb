@@ -1,0 +1,144 @@
+Independent check cases. Materialize each section using the variant rules in check-conformance.py.
+=== ok integer literal
+func f() int { return N }
+=== ok float literal
+func f() float { return N.5 }
+=== ok hex byte
+func f() byte { return 0xN }
+=== E001@1:24:1 decimal assigned to byte
+func f() byte { return N }
+=== ok boolean comparison
+func f() bool { return N < 11 }
+=== ok multiplicative precedence
+func f() int { return N + 3 * 4 }
+=== E001@1:23:7 mixed numeric types
+func f() int { return N + 0.5 }
+=== E001@1:24:9 non-boolean logical operand
+func f() bool { return N && true }
+=== ok tuple projection
+func f() str { return (N, "a").1 }
+=== E012@1:23:10 tuple field range
+func f() str { return (N, "a").2 }
+=== ok multi-return
+func f() (int, str) { return N, "a" }
+=== E004@1:1:4 wrong return arity
+func f() (int, str) { return N, "a", true }
+=== ok bound tuple
+func f() str {
+ a, b := N, "a"
+ return b
+}
+=== E004@1:1:4 wrong destructuring
+func f() str {
+ a, b := N
+ return b
+}
+=== ok nominal return
+struct Data { number: int, }
+func f() Data { return Data{number: N} }
+=== E008@2:24:15 missing field
+struct Data { number: int, name: str, }
+func f() Data { return Data{number: N} }
+=== E008@2:30:11 misspelled field
+struct Data { number: int, }
+func f(x: Data) int { return x.numer + N }
+=== E001@2:37:1 invalid field value
+struct Data { number: str, }
+func f() Data { return Data{number: N} }
+=== ok alias expansion
+type Count = int
+func f() Count { return N }
+=== E001@1:1:4 alias cycle
+type A = list<B>
+type B = A
+const n = N
+=== E002@1:1:4 unknown type
+func f() Inte { return N }
+=== ok shadowing scopes
+func f(x: int) int {
+ if true { x := "s" }
+ return x + N
+}
+=== E002@1:29:5 unknown local
+func f(x: int) int { return y + N }
+=== E002@3:9:1 out-of-scope local
+func f() int {
+ if true { x := N }
+ return x
+}
+=== E001@2:1:4 constant assignment
+const n = N
+func f() { n = 0 }
+=== ok contextual empty lists
+func f() list<list<int>> { return [[], [N]] }
+=== E001@2:7:2 unclear list element
+func f() {
+ x := []
+ y := N
+}
+=== E001@1:33:5 mixed list elements
+func f() list<int> { return [N, "str"] }
+=== ok list length
+func f() int { return [N].len() }
+=== E010@1:23:12 unknown method
+func f() int { return [N].height() }
+=== E009@1:23:6 constant list bounds
+func f() int { return [N][1] }
+=== ok map lookup
+func f() int { return map<str, int>{"n": N}["n"] }
+=== E001@1:1:4 bad map key type
+func f() map<list<int>, int> { return map<list<int>, int>{[N]: N} }
+=== E001@1:52:1 bad map entry type
+func f() map<str, str> { return map<str, str>{"n": N} }
+=== ok option some
+func f() opt<int> { return opt.some(N) }
+=== ok contextual option none
+func f() opt<int> {
+ x := N
+ return opt.none
+}
+=== ok choice payload
+choice Flag { on(int), off, }
+func f() Flag { return Flag.on(N) }
+=== E013@2:24:11 unknown choice variant
+choice Flag { on(int), off, }
+func f() Flag { return Flag.out(N) }
+=== ok choice exhaustiveness
+choice Flag { on(int), off, }
+func f(f: Flag) int { return case f { on(i) => i + N, off => 0, } }
+=== E013@2:30:26 missing choice arm
+choice Flag { on(int), off, }
+func f(f: Flag) int { return case f { on(i) => i + N, } }
+=== ok functions as values
+func apply(g: func(int) int) int { return g(N) }
+=== E002@3:29:1 anonymous function capture
+func f() func() int {
+ n := N
+ return func() int { return n }
+}
+=== E004@1:29:7 call arity
+func f(a: int) int { return f(N, N) }
+=== ok borrow parameters
+func f(x: &int) {}
+func g() {
+ n := N
+ f(&n)
+}
+=== E001@4:4:2 borrow type mismatch
+func f(x: &mut int) {}
+func g() {
+ n := N
+ f(&n)
+}
+=== ok closed JSON payload
+import std/json
+func f() json { return json.jarr([json.jnum(N.5)]) }
+=== E002@1:1:4 no any type
+func f() any { return N }
+=== E002@1:23:10 no runtime type reflection
+func f() int { return type_of(N) }
+=== E010@1:23:11 no dynamic cast
+func f() int { return (N).as(int) }
+=== E007@1:1:6 unknown module
+import std/jsoon
+const n = N

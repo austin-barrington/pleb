@@ -1,0 +1,29 @@
+import std/io
+
+struct Counter {
+    count: int,
+    log:   list<str>,
+}
+
+func bump(counter: &mut Counter, note: str) {
+    counter.count = counter.count + 1
+    counter.log.push(note)
+}
+
+func twice(counter: &mut Counter) {
+    bump(counter, "first")
+    bump(counter, "second")
+}
+
+func grow(items: &mut list<int>, value: int) {
+    items.push(value)
+}
+
+func main() err {
+    counter := Counter{count: 0, log: []}
+    twice(&mut counter)
+    numbers: list<int>
+    grow(&mut numbers, 4)
+    grow(&mut numbers, 5)
+    return io::print(counter.to_str() + " " + numbers.to_str())
+}

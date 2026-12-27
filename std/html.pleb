@@ -1,0 +1,138 @@
+# HTML escaping, entity unescaping, and safe markup helpers.
+
+import std/bytes
+import std/math/bits
+import std/str
+
+# Pure helper: returns true when ASCII byte must be HTML-escaped (& < > " ').
+func needs_html_escape(b: int) bool {
+    return b == 38 || b == 60 || b == 62 || b == 34 || b == 39
+}
+
+# Pure helper: escaped entity byte length for an ASCII byte.
+func escaped_byte_len(b: int) int {
+    if b == 38 { return 5 }
+    if b == 60 || b == 62 { return 4 }
+    if b == 34 { return 6 }
+    if b == 39 { return 5 }
+    return 1
+}
+
+# Escapes HTML special characters (&, <, >, ", ') to prevent XSS injection.
+func escape(text: str) str {
+    bs := text.bytes()
+    chunks: list<str>
+    start := 0
+    n     := bs.len()
+    for i := 0; i < n; i = i + 1 {
+        b := bits::byte_to_int(bs[i.clone()].clone())
+        if needs_html_escape(b.clone()) {
+            if i > start { chunks.push(text.slice(start.clone(), i.clone())) }
+            if b == 38 {
+                chunks.push("&amp;")
+            } else if b == 60 {
+                chunks.push("&lt;")
+            } else if b == 62 {
+                chunks.push("&gt;")
+            } else if b == 34 {
+                chunks.push("&quot;")
+            } else {
+                chunks.push("&#39;")
+            }
+            start = i.clone() + 1
+        }
+    }
+    if start < n { chunks.push(text.slice(start, n)) }
+    return str::join("", chunks)
+}
+
+# Unescapes standard named/numeric HTML entities (&amp;, &lt;, &gt;, &quot;, &#39;, &#x27;).
+func unescape(text: str) str {
+    s := str::replace_all(text, "&lt;", "<")
+    s = str::replace_all(s, "&gt;", ">")
+    s = str::replace_all(s, "&quot;", "\"")
+    s = str::replace_all(s, "&#39;", "'")
+    s = str::replace_all(s, "&#x27;", "'")
+    return str::replace_all(s, "&amp;", "&")
+}
+
+# Wraps escaped inner content inside an HTML element tag.
+func element(tag_name: str, inner_text: str) str {
+    return "<" + tag_name.clone() + ">" + escape(inner_text) + "</" + tag_name + ">"
+}
+
+# Strips HTML tags from text, returning plain text content.
+func strip_tags(text: str) str {
+    bs     := text.bytes()
+    in_tag := false
+    out: list<byte>
+    for i := 0; i < bs.len(); i = i + 1 {
+        b := bits::byte_to_int(bs[i.clone()].clone())
+        if b == 60 {
+            in_tag = true
+        } else if b == 62 {
+            in_tag = false
+        } else if !in_tag {
+            out.push(bs[i.clone()].clone())
+        }
+    }
+    s, serr := bytes::to_str(out)
+    if serr != noerr { return "" }
+    return s
+}
+
+law html_special_chars_escaped {
+    needs_html_escape(38) && needs_html_escape(60) && needs_html_escape(62) &&
+            needs_html_escape(34) && needs_html_escape(39)
+}
+proof {
+    done
+}
+
+law html_plain_ascii_unescaped {
+    !needs_html_escape(65) && !needs_html_escape(97) && !needs_html_escape(48) &&
+            !needs_html_escape(32) && !needs_html_escape(47)
+}
+proof {
+    done
+}
+
+law escaped_byte_len_bounds {
+    for b: int: escaped_byte_len(b) >= 1 && escaped_byte_len(b) <= 6
+}
+proof {
+    case b == 38 {
+        done
+    }
+    case b != 38 {
+        case b == 60 {
+            done
+        }
+        case b != 60 {
+            case b == 62 {
+                done
+            }
+            case b != 62 {
+                case b == 34 {
+                    done
+                }
+                case b != 34 {
+                    case b == 39 {
+                        done
+                    }
+                    case b != 39 {
+                        done
+                    }
+                }
+            }
+        }
+    }
+}
+
+law escaped_entity_lengths_exact {
+    escaped_byte_len(38) == 5 && escaped_byte_len(60) == 4 && escaped_byte_len(62) == 4 &&
+            escaped_byte_len(34) == 6 && escaped_byte_len(39) == 5 && escaped_byte_len(65) == 1
+}
+proof {
+    done
+}

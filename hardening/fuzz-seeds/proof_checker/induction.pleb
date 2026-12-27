@@ -1,0 +1,12 @@
+law length_additive {
+    for xs: list<int>, ys: list<int>: (xs + ys).len() == xs.len() + ys.len()
+}
+proof {
+    induct xs {
+        case nil { done }
+        case cons(head, tail) {
+            ih(tail)
+            done
+        }
+    }
+}

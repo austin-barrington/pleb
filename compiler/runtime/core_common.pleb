@@ -1,0 +1,3830 @@
+# The runtime of the per-function backend (R10_NATIVE_CALLS.md), written
+# against the private intrinsics in raw.pleb.
+#
+# Compiled code passes each value to an entry point as two int arguments,
+# its tag and its payload word, and receives each result the same way.
+# Arguments are borrowed. Results are owned: an entry point retains any
+# object it returns. A mutating method receives a reference: the address of
+# the 16-byte cell that holds the receiver.
+#
+# Object layouts (every object starts with a reference count; a negative
+# count marks a static object that is never freed):
+#   str     count, length, bytes
+#   err     the payload is 0 for noerr, otherwise a str object
+#   tuple   count, n, n values
+#   list    count, length, capacity, 0, values
+#   map     count, length, capacity, 0, (key, value) pairs
+#   struct  count, n, descriptor, 0, n values
+#   choice  count, n, descriptor, variant, n values
+#   opt     the payload is 0 for none, otherwise count, 1, the value
+#   big     count -1, limb count, sign, capacity, limbs (see Big integers)
+# A struct descriptor is a static str "Name field field ..."; a choice
+# descriptor is a static str of its variant names.
+
+import raw
+
+const tag_unit    = 0
+const tag_int     = 1
+const tag_byte    = 2
+const tag_bool    = 3
+const tag_float   = 4
+const tag_str     = 5
+const tag_err     = 6
+const tag_tuple   = 7
+const tag_list    = 8
+const tag_map     = 9
+const tag_struct  = 10
+const tag_choice  = 11
+const tag_opt     = 12
+const tag_ref     = 13
+const tag_big     = 14
+const tag_fn      = 15
+const tag_channel = 16
+const tag_thread  = 17
+
+# Big integers. An int outside the 64-bit range is a tag_big object:
+#   count (-1: never freed), limb count, sign (1 when negative), capacity,
+#   limbs
+# with little-endian base-2^30 limbs and no high zero limbs. Ints are
+# canonical: a value in the 64-bit range is always an immediate tag_int, so
+# a big is never equal to an int. Limbs of 30 bits keep every intermediate
+# product and carry inside the 64-bit range, so this code cannot overflow.
+# Ints are not reference counted, so a big is never freed: the routines free
+# only their temporaries.
+
+const limb_base = 1073741824
+
+# IEEE-754 double-precision (f64) helpers using pure signed 64-bit integer
+# arithmetic and the big-integer helpers above.
+
+const i64_max_val    = 9223372036854775807
+const f64_exp_mask   = 9218868437227405312
+const f64_frac_mask  = 4503599627370495
+const f64_hidden_bit = 4503599627370496
+const f64_qnan_bits  = 9221120237041090560
+
+# ---------------------------------------------------------------------------
+# Phase 4: OS threads, futex-backed channels, and borrow-crossing checks.
+
+const thread_stack_size = 2097152
+
+# Strings.
+
+func new_str(length: int) int {
+    object := raw::alloc(16 + length)
+    raw::store(object.clone(), 0, 1)
+    raw::store(object.clone(), 8, length)
+    return object
+}
+
+func str_len(object: int) int {
+    return raw::load(object, 8)
+}
+
+func str_byte(object: int, index: int) int {
+    return raw::load_byte(object, 16 + index)
+}
+
+# A new string holding count bytes from address.
+func str_from(address: int, count: int) int {
+    object := new_str(count.clone())
+    raw::copy(object + 16, address, count)
+    return object
+}
+
+func same_str(left: int, right: int) bool {
+    length := str_len(left.clone())
+    if length != str_len(right.clone()) { return false }
+    return raw::same_bytes(left + 16, right + 16, length) == 1
+}
+
+# A UTF-8 continuation byte cannot start a character.
+func continuation(value: int) bool {
+    return value >= 128 && value < 192
+}
+
+# Builders collect bytes. A builder is a three-word block: buffer, length
+# and capacity.
+
+func builder() int {
+    block := raw::alloc(24)
+    raw::store(block.clone(), 0, raw::alloc(64))
+    raw::store(block.clone(), 8, 0)
+    raw::store(block.clone(), 16, 64)
+    return block
+}
+
+func reserve(block: int, extra: int) {
+    length   := raw::load(block.clone(), 8)
+    capacity := raw::load(block.clone(), 16)
+    if length + extra <= capacity { return }
+    bigger := capacity * 2
+    if bigger < length + extra { bigger = length + extra }
+    buffer := raw::load(block.clone(), 0)
+    fresh  := raw::alloc(bigger.clone())
+    raw::copy(fresh.clone(), buffer.clone(), length)
+    raw::free(buffer, capacity)
+    raw::store(block.clone(), 0, fresh)
+    raw::store(block, 16, bigger)
+}
+
+func add_bytes(block: int, source: int, count: int) {
+    reserve(block.clone(), count.clone())
+    length := raw::load(block.clone(), 8)
+    raw::copy(raw::load(block.clone(), 0) + length, source, count.clone())
+    raw::store(block, 8, length + count)
+}
+
+func add_byte(block: int, value: int) {
+    reserve(block.clone(), 1)
+    length := raw::load(block.clone(), 8)
+    raw::store_byte(raw::load(block.clone(), 0), length.clone(), value)
+    raw::store(block, 8, length + 1)
+}
+
+func add_str(block: int, object: int) {
+    add_bytes(block, object + 16, str_len(object.clone()))
+}
+
+func add_text(block: int, text: str) {
+    add_str(block, raw::word(text))
+}
+
+func add_int(block: int, value: int) {
+    if value == -9223372036854775807 - 1 {
+        add_text(block, "-9223372036854775808")
+        return
+    }
+    magnitude := value.clone()
+    if value < 0 {
+        add_byte(block.clone(), 45)
+        magnitude = 0 - value
+    }
+    digits := raw::alloc(24)
+    count  := 0
+    for {
+        raw::store_byte(digits.clone(), count.clone(), 48 + magnitude % 10)
+        count = count + 1
+        magnitude = magnitude / 10
+        if magnitude == 0 { break }
+    }
+    for index := count - 1; index >= 0; index = index - 1 {
+        add_byte(block.clone(), raw::load_byte(digits.clone(), index.clone()))
+    }
+    raw::free(digits, 24)
+}
+
+func hex_digit(value: int) int {
+    if value < 10 { return 48 + value }
+    return 87 + value
+}
+
+func add_hex_byte(block: int, value: int) {
+    add_text(block.clone(), "0x")
+    add_byte(block.clone(), hex_digit(value / 16))
+    add_byte(block, hex_digit(value % 16))
+}
+
+# The finished string. The builder is freed.
+func finish(block: int) int {
+    length := raw::load(block.clone(), 8)
+    buffer := raw::load(block.clone(), 0)
+    object := str_from(buffer.clone(), length)
+    raw::free(buffer, raw::load(block.clone(), 16))
+    raw::free(block, 24)
+    return object
+}
+
+# Word stacks, used as worklists. A stack is a three-word block like a
+# builder, holding words.
+
+func stack() int {
+    block := raw::alloc(24)
+    raw::store(block.clone(), 0, raw::alloc(256))
+    raw::store(block.clone(), 8, 0)
+    raw::store(block.clone(), 16, 256)
+    return block
+}
+
+func push(block: int, value: int) {
+    reserve(block.clone(), 8)
+    length := raw::load(block.clone(), 8)
+    raw::store(raw::load(block.clone(), 0), length.clone(), value)
+    raw::store(block, 8, length + 8)
+}
+
+func pop(block: int) int {
+    length := raw::load(block.clone(), 8) - 8
+    raw::store(block.clone(), 8, length.clone())
+    return raw::load(raw::load(block, 0), length)
+}
+
+func depth(block: int) int {
+    return raw::load(block, 8) / 8
+}
+
+func drop_stack(block: int) {
+    raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+    raw::free(block, 24)
+}
+
+func big_alloc(capacity: int) int {
+    object := raw::alloc(32 + 8 * capacity)
+    raw::store(object.clone(), 0, -1)
+    raw::store(object.clone(), 8, capacity.clone())
+    raw::store(object.clone(), 16, 0)
+    raw::store(object.clone(), 24, capacity.clone())
+    for index := 0; index < capacity; index = index + 1 { raw::store(object.clone(), 32 + 8 * index, 0) }
+    return object
+}
+
+func big_free(object: int) {
+    raw::free(object.clone(), 32 + 8 * raw::load(object, 24))
+}
+
+func limb_count(object: int) int {
+    return raw::load(object, 8)
+}
+
+func limb(object: int, index: int) int {
+    if index >= raw::load(object.clone(), 8) { return 0 }
+    return raw::load(object, 32 + 8 * index)
+}
+
+func set_limb(object: int, index: int, value: int) {
+    raw::store(object, 32 + 8 * index, value)
+}
+
+func negative_big(object: int) bool {
+    return raw::load(object, 16) == 1
+}
+
+# Drop high zero limbs, scanning from the capacity; zero is not negative.
+func trim_limbs(object: int) {
+    count := raw::load(object.clone(), 24)
+    for count > 0 && raw::load(object.clone(), 24 + 8 * count) == 0 { count = count - 1 }
+    raw::store(object.clone(), 8, count.clone())
+    if count == 0 { raw::store(object, 16, 0) }
+}
+
+# A temporary big holding the value of an int or a copy of a big.
+func big_from(tag: int, payload: int) int {
+    if tag == tag_big {
+        count := limb_count(payload.clone())
+        copy  := big_alloc(count.clone())
+        raw::copy(copy.clone() + 32, payload.clone() + 32, 8 * count)
+        raw::store(copy.clone(), 16, raw::load(payload, 16))
+        return copy
+    }
+    object := big_alloc(3)
+    if payload == -9223372036854775807 - 1 {
+        # 2^63 is 8 * 2^60.
+        set_limb(object.clone(), 2, 8)
+        raw::store(object.clone(), 16, 1)
+        return object
+    }
+    magnitude := payload.clone()
+    if payload < 0 {
+        magnitude = 0 - payload
+        raw::store(object.clone(), 16, 1)
+    }
+    set_limb(object.clone(), 0, magnitude % limb_base)
+    set_limb(object.clone(), 1, magnitude / limb_base % limb_base)
+    set_limb(object.clone(), 2, magnitude / limb_base / limb_base)
+    trim_limbs(object.clone())
+    return object
+}
+
+# The canonical value of a temporary big, which this consumes: an int when
+# it fits in 64 bits, otherwise the big itself.
+func big_result(object: int) (int, int) {
+    trim_limbs(object.clone())
+    count    := limb_count(object.clone())
+    negative := negative_big(object.clone())
+    top      := limb(object.clone(), 2)
+    if count == 3 && top == 8 && negative && limb(object.clone(), 0) == 0 && limb(object.clone(),
+            1) == 0 {
+        big_free(object)
+        return tag_int, -9223372036854775807 - 1
+    }
+    if count < 3 || count == 3 && top < 8 {
+        value := limb(object.clone(), 0) + limb(object.clone(), 1) * limb_base + top * limb_base *
+                limb_base
+        big_free(object)
+        if negative { return tag_int, 0 - value }
+        return tag_int, value
+    }
+    return tag_big, object
+}
+
+# -1, 0 or 1 as the magnitude of left is less than, equal to or greater
+# than that of right.
+func magnitude_order(left: int, right: int) int {
+    left_count  := limb_count(left.clone())
+    right_count := limb_count(right.clone())
+    if left_count != right_count {
+        if left_count < right_count { return -1 }
+        return 1
+    }
+    for index := left_count - 1; index >= 0; index = index - 1 {
+        a := limb(left.clone(), index.clone())
+        b := limb(right.clone(), index.clone())
+        if a != b {
+            if a < b { return -1 }
+            return 1
+        }
+    }
+    return 0
+}
+
+func magnitude_sum(left: int, right: int) int {
+    count := limb_count(left.clone())
+    if limb_count(right.clone()) > count { count = limb_count(right.clone()) }
+    result := big_alloc(count + 1)
+    carry  := 0
+    for index := 0; index <= count; index = index + 1 {
+        total := limb(left.clone(), index.clone()) + limb(right.clone(), index.clone()) + carry
+        set_limb(result.clone(), index.clone(), total % limb_base)
+        carry = total / limb_base
+    }
+    trim_limbs(result.clone())
+    return result
+}
+
+# Subtract the magnitude of right from target's, which is at least as large.
+func subtract_in_place(target: int, right: int) {
+    borrow := 0
+    count  := limb_count(target.clone())
+    for index := 0; index < count; index = index + 1 {
+        difference := limb(target.clone(), index.clone()) - limb(right.clone(), index.clone()) -
+                borrow
+        borrow = 0
+        if difference < 0 {
+            difference = difference + limb_base
+            borrow = 1
+        }
+        set_limb(target.clone(), index.clone(), difference)
+    }
+    trim_limbs(target)
+}
+
+func magnitude_difference(left: int, right: int) int {
+    count  := limb_count(left.clone())
+    result := big_alloc(count.clone())
+    raw::copy(result.clone() + 32, left + 32, 8 * count)
+    subtract_in_place(result.clone(), right)
+    return result
+}
+
+func magnitude_product(left: int, right: int) int {
+    left_count  := limb_count(left.clone())
+    right_count := limb_count(right.clone())
+    result      := big_alloc(left_count + right_count)
+    for i := 0; i < left_count; i = i + 1 {
+        factor := limb(left.clone(), i.clone())
+        carry  := 0
+        for j := 0; j < right_count; j = j + 1 {
+            total := factor * limb(right.clone(), j.clone()) + raw::load(result.clone(), 32 + 8 *
+                    (i + j)) + carry
+            set_limb(result.clone(), i + j, total % limb_base)
+            carry = total / limb_base
+        }
+        set_limb(result.clone(), i + right_count, carry)
+    }
+    trim_limbs(result.clone())
+    return result
+}
+
+# The signed sum of two temporaries, which this consumes.
+func signed_sum(left: int, right: int) int {
+    left_negative := negative_big(left.clone())
+    result        := 0
+    if left_negative == negative_big(right.clone()) {
+        result = magnitude_sum(left.clone(), right.clone())
+        if left_negative { raw::store(result.clone(), 16, 1) }
+    } else if magnitude_order(left.clone(), right.clone()) >= 0 {
+        result = magnitude_difference(left.clone(), right.clone())
+        if left_negative { raw::store(result.clone(), 16, 1) }
+    } else {
+        result = magnitude_difference(right.clone(), left.clone())
+        if !left_negative { raw::store(result.clone(), 16, 1) }
+    }
+    big_free(left)
+    big_free(right)
+    trim_limbs(result.clone())
+    return result
+}
+
+func flip_sign(object: int) {
+    if limb_count(object.clone()) > 0 { raw::store(object.clone(), 16, 1 - raw::load(object, 16)) }
+}
+
+# Whether left + right leaves the 64-bit range.
+func sum_overflows(left: int, right: int) bool {
+    if right > 0 { return left > 9223372036854775807 - right }
+    if right < 0 { return left < -9223372036854775807 - 1 - right }
+    return false
+}
+
+func big_add(left_tag: int, left: int, right_tag: int, right: int) (int, int) {
+    if left_tag == tag_int && right_tag == tag_int && !sum_overflows(left.clone(), right.clone()) {
+        return tag_int, left + right
+    }
+    return big_result(signed_sum(big_from(left_tag, left), big_from(right_tag, right)))
+}
+
+func big_sub(left_tag: int, left: int, right_tag: int, right: int) (int, int) {
+    negated := big_from(right_tag, right)
+    flip_sign(negated.clone())
+    return big_result(signed_sum(big_from(left_tag, left), negated))
+}
+
+func big_mul(left_tag: int, left: int, right_tag: int, right: int) (int, int) {
+    a      := big_from(left_tag, left)
+    b      := big_from(right_tag, right)
+    result := magnitude_product(a.clone(), b.clone())
+    if negative_big(a.clone()) != negative_big(b.clone()) && limb_count(result.clone()) > 0 { raw::store(result.clone(), 16, 1) }
+    big_free(a)
+    big_free(b)
+    return big_result(result)
+}
+
+# Truncating division, as in the seed: the quotient rounds toward zero and
+# the remainder takes the dividend's sign. Returns the quotient and the
+# remainder as temporaries; long division, one bit at a time.
+func big_divide(left_tag: int, left: int, right_tag: int, right: int) (int, int) {
+    a := big_from(left_tag, left)
+    b := big_from(right_tag, right)
+    if limb_count(b.clone()) == 0 { raw::fault("integer division by zero") }
+    count     := limb_count(a.clone())
+    quotient  := big_alloc(count.clone())
+    remainder := big_alloc(limb_count(b.clone()) + 1)
+    capacity  := raw::load(remainder.clone(), 24)
+    for index := count - 1; index >= 0; index = index - 1 {
+        word := limb(a.clone(), index.clone())
+        for power := 536870912; power > 0; power = power / 2 {
+            carry := word / power % 2
+            raw::store(remainder.clone(), 8, capacity.clone())
+            for position := 0; position < capacity; position = position + 1 {
+                doubled := limb(remainder.clone(), position.clone()) * 2 + carry
+                set_limb(remainder.clone(), position.clone(), doubled % limb_base)
+                carry = doubled / limb_base
+            }
+            trim_limbs(remainder.clone())
+            if magnitude_order(remainder.clone(), b.clone()) >= 0 {
+                subtract_in_place(remainder.clone(), b.clone())
+                set_limb(quotient.clone(), index.clone(), limb(quotient.clone(), index.clone()) +
+                        power)
+            }
+        }
+    }
+    trim_limbs(quotient.clone())
+    if negative_big(a.clone()) != negative_big(b.clone()) { flip_sign(quotient.clone()) }
+    if negative_big(a.clone()) { flip_sign(remainder.clone()) }
+    big_free(a)
+    big_free(b)
+    return quotient, remainder
+}
+
+func big_div(left_tag: int, left: int, right_tag: int, right: int) (int, int) {
+    quotient, remainder := big_divide(left_tag, left, right_tag, right)
+    big_free(remainder)
+    return big_result(quotient)
+}
+
+func big_rem(left_tag: int, left: int, right_tag: int, right: int) (int, int) {
+    quotient, remainder := big_divide(left_tag, left, right_tag, right)
+    big_free(quotient)
+    return big_result(remainder)
+}
+
+func big_neg(tag: int, payload: int) (int, int) {
+    object := big_from(tag, payload)
+    flip_sign(object.clone())
+    return big_result(object)
+}
+
+# -1, 0 or 1 as left is less than, equal to or greater than right.
+func int_order(left_tag: int, left: int, right_tag: int, right: int) int {
+    if left_tag == tag_int && right_tag == tag_int {
+        if left < right { return -1 }
+        if left > right { return 1 }
+        return 0
+    }
+    a          := big_from(left_tag, left)
+    b          := big_from(right_tag, right)
+    order      := magnitude_order(a.clone(), b.clone())
+    a_negative := negative_big(a.clone())
+    if a_negative != negative_big(b.clone()) {
+        order = if a_negative { -1 } else { 1 }
+    } else if a_negative {
+        order = 0 - order
+    }
+    big_free(a)
+    big_free(b)
+    return order
+}
+
+func big_lt(left_tag: int, left: int, right_tag: int, right: int) (int, int) {
+    if int_order(left_tag, left, right_tag, right) < 0 { return tag_bool, 1 }
+    return tag_bool, 0
+}
+
+func big_le(left_tag: int, left: int, right_tag: int, right: int) (int, int) {
+    if int_order(left_tag, left, right_tag, right) <= 0 { return tag_bool, 1 }
+    return tag_bool, 0
+}
+
+func big_gt(left_tag: int, left: int, right_tag: int, right: int) (int, int) {
+    if int_order(left_tag, left, right_tag, right) > 0 { return tag_bool, 1 }
+    return tag_bool, 0
+}
+
+func big_ge(left_tag: int, left: int, right_tag: int, right: int) (int, int) {
+    if int_order(left_tag, left, right_tag, right) >= 0 { return tag_bool, 1 }
+    return tag_bool, 0
+}
+
+# Two canonical bigs are equal when their signs and limbs are.
+func same_big(left: int, right: int) bool {
+    if negative_big(left.clone()) != negative_big(right.clone()) { return false }
+    return magnitude_order(left, right) == 0
+}
+
+# Append the decimal digits of a big, nine at a time.
+func add_big(block: int, object: int) {
+    work  := big_from(tag_big, object.clone())
+    parts := stack()
+    for limb_count(work.clone()) > 0 {
+        remainder := 0
+        for index := limb_count(work.clone()) - 1; index >= 0; index = index - 1 {
+            value := remainder * limb_base + limb(work.clone(), index.clone())
+            set_limb(work.clone(), index.clone(), value / 1000000000)
+            remainder = value % 1000000000
+        }
+        trim_limbs(work.clone())
+        push(parts.clone(), remainder)
+    }
+    if negative_big(object) { add_byte(block.clone(), 45) }
+    add_int(block.clone(), pop(parts.clone()))
+    for depth(parts.clone()) > 0 {
+        part := pop(parts.clone())
+        for power := 100000000; power > 0; power = power / 10 {
+            add_byte(block.clone(), 48 + part / power % 10)
+        }
+    }
+    drop_stack(parts)
+    big_free(work)
+}
+
+# Parse digits of the given radix from position to the end of a string
+# object, which the caller has checked. Returns the canonical value.
+func parse_digits(text: int, position: int, radix: int, negative: bool) (int, int) {
+    length   := str_len(text.clone())
+    object   := big_alloc((length - position) / 7 + 2)
+    capacity := raw::load(object.clone(), 24)
+    for cursor := position.clone(); cursor < length; cursor = cursor + 1 {
+        carry := digit_value(str_byte(text.clone(), cursor.clone()), radix.clone())
+        for index := 0; index < capacity; index = index + 1 {
+            value := raw::load(object.clone(), 32 + 8 * index) * radix + carry
+            set_limb(object.clone(), index.clone(), value % limb_base)
+            carry = value / limb_base
+        }
+    }
+    trim_limbs(object.clone())
+    if negative { flip_sign(object.clone()) }
+    return big_result(object)
+}
+
+# An integer literal outside the 64-bit range: its digits, without
+# underscores, in decimal or after "0x".
+func big_literal(tag: int, payload: int) (int, int) {
+    if str_len(payload.clone()) > 2 && str_byte(payload.clone(), 1) == 120 {
+        return parse_digits(payload, 2, 16, false)
+    }
+    return parse_digits(payload, 0, 10, false)
+}
+
+# Values.
+
+func deref_tag(tag: int, payload: int) int {
+    if tag == tag_ref { return raw::load(payload, 0) }
+    return tag
+}
+
+func deref_payload(tag: int, payload: int) int {
+    if tag == tag_ref { return raw::load(payload, 8) }
+    return payload
+}
+
+# The offset of the first value in an object and the number of values.
+func values_start(tag: int) int {
+    if tag == tag_tuple || tag == tag_opt { return 16 }
+    return 32
+}
+
+func values_count(tag: int, object: int) int {
+    if tag == tag_map { return 2 * raw::load(object, 8) }
+    return raw::load(object, 8)
+}
+
+func value_tag(object: int, offset: int) int {
+    return raw::load(object, offset)
+}
+
+func value_payload(object: int, offset: int) int {
+    return raw::load(object, offset + 8)
+}
+
+func heap(tag: int) bool {
+    return (tag >= tag_str && tag <= tag_opt) || tag == tag_channel || tag == tag_thread
+}
+
+# Make the object in the cell unshared, copying it if another reference
+# exists, and return it. A copied list or map has capacity for its values.
+func is_packed_list(object: int) bool {
+    return raw::load(object, 24) == 1
+}
+
+func new_byte_list(capacity: int) int {
+    object := raw::alloc(32 + capacity.clone())
+    raw::store(object.clone(), 0, 1)
+    raw::store(object.clone(), 8, 0)
+    raw::store(object.clone(), 16, capacity)
+    raw::store(object.clone(), 24, 1)
+    return object
+}
+
+func byte_list_from_raw(source: int, length: int) int {
+    out := new_byte_list(length.clone())
+    if length > 0 { raw::copy(out.clone() + 32, source, length.clone()) }
+    raw::store(out.clone(), 8, length)
+    return out
+}
+
+func bytes_add(object: int, value: int) int {
+    length   := raw::load(object.clone(), 8)
+    capacity := raw::load(object.clone(), 16)
+    grown    := object
+    if length >= capacity {
+        bigger := capacity * 2
+        if bigger < 16 { bigger = 16 }
+        fresh := raw::alloc(32 + bigger.clone())
+        raw::copy(fresh.clone(), grown.clone(), 32 + length.clone())
+        raw::store(fresh.clone(), 16, bigger)
+        raw::free(grown, 32 + capacity)
+        grown = fresh
+    }
+    raw::store_byte(grown.clone(), 32 + length.clone(), value)
+    raw::store(grown.clone(), 8, length + 1)
+    return grown
+}
+
+func bytes_copy_out(list: int, dst: int, length: int) {
+    if length <= 0 { return }
+    if is_packed_list(list.clone()) {
+        raw::copy(dst, list + 32, length)
+        return
+    }
+    offset := 40
+    for i := 0; i < length; i = i + 1 {
+        raw::store_byte(dst.clone(), i.clone(), raw::load(list.clone(), offset.clone()))
+        offset = offset + 16
+    }
+}
+
+func bytes_ptr_or_buf(list: int) (int, int, int) {
+    length := raw::load(list.clone(), 8)
+    if is_packed_list(list.clone()) {
+        return list + 32, length, 0
+    }
+    buf := raw::alloc(length.clone() + 1)
+    bytes_copy_out(list, buf.clone(), length.clone())
+    return buf, length, 1
+}
+
+func is_map_tombstone(object: int, offset: int) bool {
+    return value_tag(object.clone(), offset.clone()) == tag_unit &&
+            value_payload(object, offset) == -1
+}
+
+func map_live_len(object: int) int {
+    idx := raw::load(object.clone(), 24)
+    if idx != 0 { return raw::load(idx, 16) }
+    slot_count := raw::load(object.clone(), 8)
+    live       := 0
+    for i := 0; i < slot_count; i = i + 1 {
+        if !is_map_tombstone(object.clone(), 32 + 32 * i) { live = live + 1 }
+    }
+    return live
+}
+
+func unique(cell: int) int {
+    tag    := raw::load(cell.clone(), 0)
+    object := raw::load(cell.clone(), 8)
+    if raw::load(object.clone(), 0) == 1 { return object }
+    if tag == tag_list && is_packed_list(object.clone()) {
+        count := raw::load(object.clone(), 8)
+        copy  := raw::alloc(32 + count.clone())
+        raw::copy(copy.clone(), object.clone(), 32 + count.clone())
+        raw::store(copy.clone(), 0, 1)
+        raw::store(copy.clone(), 16, count)
+        raw::store(copy.clone(), 24, 1)
+        raw::release(tag, object)
+        raw::store(cell, 8, copy.clone())
+        return copy
+    }
+    if tag == tag_map {
+        live       := map_live_len(object.clone())
+        slot_count := raw::load(object.clone(), 8)
+        copy       := raw::alloc(32 + 32 * live.clone())
+        raw::store(copy.clone(), 0, 1)
+        raw::store(copy.clone(), 8, live.clone())
+        raw::store(copy.clone(), 16, live.clone())
+        raw::store(copy.clone(), 24, 0)
+        write := 0
+        for index := 0; index < slot_count; index = index + 1 {
+            src_off := 32 + 32 * index
+            if is_map_tombstone(object.clone(), src_off.clone()) { continue }
+            dst_off := 32 + 32 * write
+            kt      := value_tag(object.clone(), src_off.clone())
+            kp      := value_payload(object.clone(), src_off.clone())
+            vt      := value_tag(object.clone(), src_off.clone() + 16)
+            vp      := value_payload(object.clone(), src_off + 16)
+            raw::retain(kt.clone(), kp.clone())
+            raw::retain(vt.clone(), vp.clone())
+            raw::store(copy.clone(), dst_off.clone(), kt)
+            raw::store(copy.clone(), dst_off.clone() + 8, kp)
+            raw::store(copy.clone(), dst_off.clone() + 16, vt)
+            raw::store(copy.clone(), dst_off + 24, vp)
+            write = write + 1
+        }
+        if live >= 8 { map_hash_rebuild(copy.clone()) }
+        raw::release(tag, object)
+        raw::store(cell, 8, copy.clone())
+        return copy
+    }
+    start := values_start(tag.clone())
+    count := values_count(tag.clone(), object.clone())
+    copy  := raw::alloc(start + 16 * count)
+    raw::copy(copy.clone(), object.clone(), start.clone())
+    raw::store(copy.clone(), 0, 1)
+    if tag == tag_list { raw::store(copy.clone(), 16, raw::load(object.clone(), 8)) }
+    for index := 0; index < count; index = index + 1 {
+        offset   := start + 16 * index
+        item_tag := value_tag(object.clone(), offset.clone())
+        item     := value_payload(object.clone(), offset.clone())
+        raw::retain(item_tag.clone(), item.clone())
+        raw::store(copy.clone(), offset.clone(), item_tag)
+        raw::store(copy.clone(), offset + 8, item)
+    }
+    raw::release(tag, object)
+    raw::store(cell, 8, copy.clone())
+    return copy
+}
+
+func new_list(capacity: int) int {
+    object := raw::alloc(32 + 16 * capacity)
+    raw::store(object.clone(), 0, 1)
+    raw::store(object.clone(), 8, 0)
+    raw::store(object.clone(), 16, capacity)
+    raw::store(object.clone(), 24, 0)
+    return object
+}
+
+# Append an owned value to an unshared list or map entry array. `width` is
+# 16 for lists and 32 for maps. Returns the object, which may have moved.
+func append_slot(object: int, width: int) int {
+    length   := raw::load(object.clone(), 8)
+    capacity := raw::load(object.clone(), 16)
+    if length < capacity { return object }
+    bigger := capacity * 2
+    if bigger < 4 { bigger = 4 }
+    fresh := raw::alloc(32 + width * bigger)
+    raw::copy(fresh.clone(), object.clone(), 32 + width * length)
+    raw::store(fresh.clone(), 16, bigger)
+    raw::free(object, 32 + width * capacity)
+    return fresh
+}
+
+func list_add(object: int, tag: int, payload: int) int {
+    grown  := append_slot(object, 16)
+    length := raw::load(grown.clone(), 8)
+    raw::store(grown.clone(), 32 + 16 * length, tag)
+    raw::store(grown.clone(), 40 + 16 * length, payload)
+    raw::store(grown.clone(), 8, length + 1)
+    return grown
+}
+
+func new_opt(tag: int, payload: int) int {
+    object := raw::alloc(32)
+    raw::store(object.clone(), 0, 1)
+    raw::store(object.clone(), 8, 1)
+    raw::store(object.clone(), 16, tag)
+    raw::store(object.clone(), 24, payload)
+    return object
+}
+
+# An index as a machine word. The seed's indexes are usizes, so a big below
+# 2^64 is a valid index that no length reaches: it becomes the largest int.
+func check_index(tag: int, index: int) int {
+    if tag == tag_big {
+        if !negative_big(index.clone()) && limb_count(index.clone()) == 3 && limb(index.clone(), 2) < 16 { return 9223372036854775807 }
+        raw::fault("index is negative or out of range")
+    }
+    if tag != tag_int { raw::fault("expected an integer index") }
+    if index < 0 { raw::fault("index is negative or out of range") }
+    return index
+}
+
+# Equality of scalars and strings, used for map keys.
+func same_key(left_tag: int, left: int, right_tag: int, right: int) bool {
+    if left_tag != right_tag { return false }
+    if left_tag == tag_float { return float_eq(left, right) }
+    if left_tag == tag_fn || left_tag == tag_channel || left_tag == tag_thread { return false }
+    if left_tag == tag_str { return same_str(left, right) }
+    if left_tag == tag_big { return same_big(left, right) }
+    if left_tag == tag_err {
+        if left == right { return true }
+        if left == 0 || right == 0 { return false }
+        return same_str(left, right)
+    }
+    if heap(left_tag) { raw::fault("map keys must be scalars or strings") }
+    return left == right
+}
+
+# Fast non-negative modular hash (modulus < 2^32, multiplier 2^24) so products
+# never overflow signed 64-bit arithmetic or promote to bignums.
+func hash_i64_word(value: int) int {
+    hi := value.clone() / 4294967291
+    lo := value.clone() % 4294967291
+    if hi < 0 { hi = 0 - hi }
+    if lo < 0 { lo = 0 - lo }
+    sign_mix := if value < 0 { 1000033 } else { 0 }
+    h        := (lo * 16777619 + hi * 1000003 + sign_mix + 17) % 4294967291
+    return (h * 16777619 + 1) % 4294967291
+}
+
+func map_key_hash(tag: int, key: int) int {
+    if tag == tag_int { return hash_i64_word(key) }
+    if tag == tag_str {
+        length := str_len(key.clone())
+        h      := 2166136261
+        for i := 0; i < length; i = i + 1 {
+            h = (h * 16777619 + raw::load_byte(key.clone(), 16 + i) + 1) % 4294967291
+        }
+        return (h * 1000003 + length + 3) % 4294967291
+    }
+    if tag == tag_byte || tag == tag_bool {
+        return (key * 16777619 + tag * 1000003 + 7) % 4294967291
+    }
+    if tag == tag_float {
+        if float_is_nan(key.clone()) { return 1234567 }
+        if key == -9223372036854775807 - 1 { return hash_i64_word(0) }
+        return hash_i64_word(key)
+    }
+    if tag == tag_err {
+        if key == 0 { return 19 }
+        return map_key_hash(tag_str, key)
+    }
+    if tag == tag_big {
+        count := limb_count(key.clone())
+        h     := if negative_big(key.clone()) { 1000033 } else { 17 }
+        for i := 0; i < count; i = i + 1 {
+            h = (h * 16777619 + limb(key.clone(), i) + 1) % 4294967291
+        }
+        return (h * 1000003 + count + 5) % 4294967291
+    }
+    return 0
+}
+
+func map_hash_free(object: int) {
+    idx := raw::load(object.clone(), 24)
+    if idx != 0 {
+        raw::free(idx.clone(), raw::load(idx, 8))
+        raw::store(object, 24, 0)
+    }
+}
+
+func map_hash_buckets(length: int) int {
+    buckets := 16
+    target  := length * 2
+    for buckets < target { buckets = buckets * 2 }
+    return buckets
+}
+
+func map_hash_insert(idx: int, cap: int, object: int, pos: int) {
+    offset := 32 + 32 * pos.clone()
+    h      := map_key_hash(value_tag(object.clone(), offset.clone()), value_payload(object, offset))
+    slot   := h % cap.clone()
+    for probes := 0; probes < cap; probes = probes + 1 {
+        if raw::load(idx.clone(), 24 + 8 * slot.clone()) <= 0 {
+            raw::store(idx, 24 + 8 * slot, pos + 1)
+            return
+        }
+        slot = slot + 1
+        if slot >= cap { slot = 0 }
+    }
+}
+
+func map_hash_rebuild(object: int) {
+    slot_count := raw::load(object.clone(), 8)
+    live       := 0
+    for pos := 0; pos < slot_count; pos = pos + 1 {
+        if !is_map_tombstone(object.clone(), 32 + 32 * pos) { live = live + 1 }
+    }
+    map_hash_free(object.clone())
+    if slot_count < 8 && live < 8 { return }
+    buckets := map_hash_buckets(slot_count.clone())
+    size    := 24 + 8 * buckets.clone()
+    idx     := raw::alloc(size.clone())
+    raw::store(idx.clone(), 0, buckets.clone() - 1)
+    raw::store(idx.clone(), 8, size)
+    raw::store(idx.clone(), 16, live)
+    for s := 0; s < buckets; s = s + 1 { raw::store(idx.clone(), 24 + 8 * s, 0) }
+    for pos := 0; pos < slot_count; pos = pos + 1 {
+        if is_map_tombstone(object.clone(), 32 + 32 * pos) { continue }
+        map_hash_insert(idx.clone(), buckets.clone(), object.clone(), pos)
+    }
+    raw::store(object, 24, idx)
+}
+
+func map_compact(object: int) {
+    slot_count := raw::load(object.clone(), 8)
+    write      := 0
+    for read := 0; read < slot_count; read = read + 1 {
+        roff := 32 + 32 * read
+        if is_map_tombstone(object.clone(), roff.clone()) { continue }
+        if write != read {
+            raw::copy(object.clone() + 32 + 32 * write, object.clone() + roff, 32)
+        }
+        write = write + 1
+    }
+    raw::store(object.clone(), 8, write)
+    map_hash_rebuild(object)
+}
+
+# The (position, bucket_slot) of a key in a map, or (-1, -1).
+func map_find_slot(object: int, tag: int, key: int) (int, int) {
+    slot_count := raw::load(object.clone(), 8)
+    idx        := raw::load(object.clone(), 24)
+    if idx != 0 {
+        cap  := raw::load(idx.clone(), 0) + 1
+        slot := map_key_hash(tag.clone(), key.clone()) % cap.clone()
+        for probes := 0; probes < cap; probes = probes + 1 {
+            entry := raw::load(idx.clone(), 24 + 8 * slot.clone())
+            if entry == 0 { return -1, -1 }
+            if entry > 0 {
+                pos    := entry - 1
+                offset := 32 + 32 * pos.clone()
+                if !is_map_tombstone(object.clone(), offset.clone()) &&
+                        same_key(value_tag(object.clone(), offset.clone()),
+                        value_payload(object.clone(), offset), tag.clone(), key.clone()) {
+                    return pos, slot
+                }
+            }
+            slot = slot + 1
+            if slot >= cap { slot = 0 }
+        }
+        return -1, -1
+    }
+    for index := 0; index < slot_count; index = index + 1 {
+        offset := 32 + 32 * index
+        if is_map_tombstone(object.clone(), offset.clone()) { continue }
+        if same_key(value_tag(object.clone(), offset.clone()), value_payload(object.clone(),
+                offset), tag.clone(), key.clone()) {
+            return index, -1
+        }
+    }
+    return -1, -1
+}
+
+# The position of a key in a map, or -1.
+func map_find(object: int, tag: int, key: int) int {
+    pos, ignored := map_find_slot(object, tag, key)
+    return pos
+}
+
+func map_next_pos(tag: int, payload: int, start_tag: int, start: int) (int, int) {
+    object     := deref_payload(tag, payload)
+    slot_count := raw::load(object.clone(), 8)
+    for pos := start; pos < slot_count; pos = pos + 1 {
+        if !is_map_tombstone(object.clone(), 32 + 32 * pos) { return tag_int, pos }
+    }
+    return tag_int, -1
+}
+
+# Structural equality, following the seed's `same`.
+func same(left_tag: int, left: int, right_tag: int, right: int) bool {
+    work := stack()
+    push(work.clone(), left_tag)
+    push(work.clone(), left)
+    push(work.clone(), right_tag)
+    push(work.clone(), right)
+    equal := true
+    for depth(work.clone()) > 0 {
+        raw_b  := pop(work.clone())
+        raw_bt := pop(work.clone())
+        raw_a  := pop(work.clone())
+        raw_at := pop(work.clone())
+        at     := deref_tag(raw_at.clone(), raw_a.clone())
+        a      := deref_payload(raw_at, raw_a)
+        bt     := deref_tag(raw_bt.clone(), raw_b.clone())
+        b      := deref_payload(raw_bt, raw_b)
+        if at != bt {
+            equal = false
+            break
+        }
+        if at == tag_float {
+            if !float_eq(a, b) {
+                equal = false
+                break
+            }
+            continue
+        }
+        if at == tag_fn || at == tag_channel || at == tag_thread {
+            equal = false
+            break
+        }
+        if at == tag_str || at == tag_err || at == tag_big {
+            if !same_key(at.clone(), a.clone(), bt.clone(), b.clone()) {
+                equal = false
+                break
+            }
+            continue
+        }
+        if !heap(at.clone()) {
+            if a != b {
+                equal = false
+                break
+            }
+            continue
+        }
+        if a == b { continue }
+        if at == tag_opt {
+            if a == 0 || b == 0 {
+                equal = false
+                break
+            }
+        }
+        if at == tag_struct || at == tag_choice {
+            if !same_str(raw::load(a.clone(), 16), raw::load(b.clone(), 16)) || raw::load(a.clone(),
+                    24) != raw::load(b.clone(), 24) {
+                equal = false
+                break
+            }
+        }
+        count := values_count(at.clone(), a.clone())
+        if at == tag_map {
+            if map_live_len(a.clone()) != map_live_len(b.clone()) {
+                equal = false
+                break
+            }
+            # Entries match by key, in any order.
+            for index := 0; index < count / 2; index = index + 1 {
+                offset := 32 + 32 * index
+                if is_map_tombstone(a.clone(), offset.clone()) { continue }
+                key_tag  := value_tag(a.clone(), offset.clone())
+                key      := value_payload(a.clone(), offset.clone())
+                position := map_find(b.clone(), key_tag, key)
+                if position < 0 {
+                    equal = false
+                    break
+                }
+                push(work.clone(), value_tag(a.clone(), offset + 16))
+                push(work.clone(), value_payload(a.clone(), offset + 16))
+                push(work.clone(), value_tag(b.clone(), 48 + 32 * position))
+                push(work.clone(), value_payload(b.clone(), 48 + 32 * position))
+            }
+            if !equal { break }
+            continue
+        }
+        if count != values_count(at.clone(), b.clone()) {
+            equal = false
+            break
+        }
+        if at == tag_list {
+            pa := is_packed_list(a.clone())
+            pb := is_packed_list(b.clone())
+            if pa && pb {
+                if raw::same_bytes(a + 32, b + 32, count) == 0 {
+                    equal = false
+                    break
+                }
+                continue
+            }
+            if pa || pb {
+                for index := 0; index < count; index = index + 1 {
+                    if pa {
+                        bt2 := value_tag(b.clone(), 32 + 16 * index)
+                        bp2 := value_payload(b.clone(), 32 + 16 * index)
+                        if bt2 != tag_byte || raw::load_byte(a.clone(), 32 + index) != bp2 {
+                            equal = false
+                            break
+                        }
+                    } else {
+                        at2 := value_tag(a.clone(), 32 + 16 * index)
+                        ap2 := value_payload(a.clone(), 32 + 16 * index)
+                        if at2 != tag_byte || ap2 != raw::load_byte(b.clone(), 32 + index) {
+                            equal = false
+                            break
+                        }
+                    }
+                }
+                if !equal { break }
+                continue
+            }
+        }
+        start := values_start(at.clone())
+        for index := 0; index < count; index = index + 1 {
+            offset := start + 16 * index
+            push(work.clone(), value_tag(a.clone(), offset.clone()))
+            push(work.clone(), value_payload(a.clone(), offset.clone()))
+            push(work.clone(), value_tag(b.clone(), offset.clone()))
+            push(work.clone(), value_payload(b.clone(), offset))
+        }
+    }
+    drop_stack(work)
+    return equal
+}
+
+# Rendering, following the seed's `render`. The worklist holds triples:
+# (0, tag, payload) renders a value, (1, object, 0) a string object and
+# (2, address, count) a byte range.
+
+func push_value(work: int, tag: int, payload: int) {
+    push(work.clone(), 0)
+    push(work.clone(), tag)
+    push(work, payload)
+}
+
+func push_text(work: int, text: str) {
+    push(work.clone(), 1)
+    push(work.clone(), raw::word(text))
+    push(work, 0)
+}
+
+func push_range(work: int, address: int, count: int) {
+    push(work.clone(), 2)
+    push(work.clone(), address)
+    push(work, count)
+}
+
+# The address and length of word `index` in a descriptor.
+func descriptor_word(descriptor: int, index: int) (int, int) {
+    length  := str_len(descriptor.clone())
+    start   := 0
+    current := 0
+    for position := 0; position <= length; position = position + 1 {
+        if position == length || str_byte(descriptor.clone(), position.clone()) == 32 {
+            if current == index { return descriptor + 16 + start, position - start }
+            current = current + 1
+            start = position + 1
+        }
+    }
+    return descriptor + 16, 0
+}
+
+# Push the values of an object between an opening and closing text,
+# separated by ", ". Struct fields are labeled with their names.
+func push_items(work: int, tag: int, object: int, closing: str) {
+    push_text(work.clone(), closing)
+    start   := values_start(tag.clone())
+    count   := raw::load(object.clone(), 8)
+    emitted := false
+    if tag == tag_list && is_packed_list(object.clone()) {
+        for index := count - 1; index >= 0; index = index - 1 {
+            if emitted { push_text(work.clone(), ", ") }
+            push_value(work.clone(), tag_byte, raw::load_byte(object.clone(), 32 + index))
+            emitted = true
+        }
+        return
+    }
+    for index := count - 1; index >= 0; index = index - 1 {
+        if tag == tag_map {
+            offset := 32 + 32 * index
+            if is_map_tombstone(object.clone(), offset.clone()) { continue }
+            if emitted { push_text(work.clone(), ", ") }
+            push_value(work.clone(), value_tag(object.clone(), offset + 16),
+                    value_payload(object.clone(), offset + 16))
+            push_text(work.clone(), ": ")
+            push_value(work.clone(), value_tag(object.clone(), offset.clone()),
+                    value_payload(object.clone(), offset))
+            emitted = true
+        } else {
+            if emitted { push_text(work.clone(), ", ") }
+            offset := start + 16 * index
+            push_value(work.clone(), value_tag(object.clone(), offset.clone()),
+                    value_payload(object.clone(), offset))
+            if tag == tag_struct {
+                push_text(work.clone(), ": ")
+                address, length := descriptor_word(raw::load(object.clone(), 16), index + 1)
+                push_range(work.clone(), address, length)
+            }
+            emitted = true
+        }
+    }
+}
+
+func render_into(block: int, tag: int, payload: int) {
+    work := stack()
+    push_value(work.clone(), tag, payload)
+    for depth(work.clone()) > 0 {
+        b    := pop(work.clone())
+        a    := pop(work.clone())
+        kind := pop(work.clone())
+        if kind == 1 {
+            add_str(block.clone(), a)
+            continue
+        }
+        if kind == 2 {
+            add_bytes(block.clone(), a, b)
+            continue
+        }
+        value_kind := a.clone()
+        value      := b.clone()
+        if value_kind == tag_ref {
+            push_value(work.clone(), raw::load(value.clone(), 0), raw::load(value.clone(), 8))
+        } else if value_kind == tag_unit {
+            add_text(block.clone(), "()")
+        } else if value_kind == tag_int {
+            add_int(block.clone(), value)
+        } else if value_kind == tag_big {
+            add_big(block.clone(), value)
+        } else if value_kind == tag_byte {
+            add_hex_byte(block.clone(), value)
+        } else if value_kind == tag_bool {
+            if value == 1 { add_text(block.clone(), "true") } else { add_text(block.clone(), "false") }
+        } else if value_kind == tag_float {
+            add_float(block.clone(), value)
+        } else if value_kind == tag_fn {
+            add_text(block.clone(), "<function>")
+        } else if value_kind == tag_str {
+            add_str(block.clone(), value)
+        } else if value_kind == tag_err {
+            if value == 0 { add_text(block.clone(), "noerr") } else { add_str(block.clone(), value) }
+        } else if value_kind == tag_tuple {
+            push_items(work.clone(), value_kind, value, ")")
+            push_text(work.clone(), "(")
+        } else if value_kind == tag_list {
+            push_items(work.clone(), value_kind, value, "]")
+            push_text(work.clone(), "[")
+        } else if value_kind == tag_map {
+            push_items(work.clone(), value_kind, value, "}")
+            push_text(work.clone(), "{")
+        } else if value_kind == tag_struct {
+            push_items(work.clone(), value_kind, value.clone(), "}")
+            push_text(work.clone(), "{")
+            address, length := descriptor_word(raw::load(value, 16), 0)
+            push_range(work.clone(), address, length)
+        } else if value_kind == tag_choice {
+            if raw::load(value.clone(), 8) > 0 {
+                push_items(work.clone(), value_kind, value.clone(), ")")
+                push_text(work.clone(), "(")
+            }
+            address, length := descriptor_word(raw::load(value.clone(), 16), raw::load(value, 24))
+            push_range(work.clone(), address, length)
+        } else if value_kind == tag_opt {
+            if value == 0 {
+                add_text(block.clone(), "none")
+            } else {
+                push_text(work.clone(), ")")
+                push_value(work.clone(), value_tag(value.clone(), 16), value_payload(value, 16))
+                push_text(work.clone(), "some(")
+            }
+        } else {
+            add_text(block.clone(), "<function>")
+        }
+    }
+    drop_stack(work)
+}
+
+# Format with %s, %d, %f and %v, each rendering the next argument, and %%.
+# Returns the text and 0, or an error message object and 1.
+func format_text(format: int, arguments: int) (int, int) {
+    block  := builder()
+    length := str_len(format.clone())
+    used   := 0
+    count  := raw::load(arguments.clone(), 8)
+    for position := 0; position < length; position = position + 1 {
+        value := str_byte(format.clone(), position.clone())
+        if value != 37 {
+            add_byte(block.clone(), value)
+            continue
+        }
+        position = position + 1
+        if position >= length {
+            raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+            raw::free(block, 24)
+            return str_from(raw::word("unsupported format placeholder") + 16, 30), 1
+        }
+        next := str_byte(format.clone(), position.clone())
+        if next == 37 {
+            add_byte(block.clone(), 37)
+            continue
+        }
+        if next != 115 && next != 100 && next != 102 && next != 118 {
+            raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+            raw::free(block, 24)
+            return str_from(raw::word("unsupported format placeholder") + 16, 30), 1
+        }
+        if used >= count {
+            raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+            raw::free(block, 24)
+            return str_from(raw::word("too few format arguments") + 16, 24), 1
+        }
+        offset := 32 + 16 * used
+        render_into(block.clone(), value_tag(arguments.clone(), offset.clone()),
+                value_payload(arguments.clone(), offset))
+        used = used + 1
+    }
+    if used < count {
+        raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        return str_from(raw::word("too many format arguments") + 16, 25), 1
+    }
+    return finish(block), 0
+}
+
+# Entry points.
+
+func render(tag: int, payload: int) (int, int) {
+    block := builder()
+    render_into(block.clone(), tag, payload)
+    return tag_str, finish(block)
+}
+
+func equal(left_tag: int, left: int, right_tag: int, right: int) (int, int) {
+    if same(left_tag, left, right_tag, right) { return tag_bool, 1 }
+    return tag_bool, 0
+}
+
+# error(format, arguments...): the message, or the formatting problem.
+func error_text(format_tag: int, format: int, list_tag: int, list: int) (int, int) {
+    text, failed := format_text(format, list)
+    return tag_err, text
+}
+
+# fmt::sprintf: the text and noerr, or "" and the problem.
+func sprintf(format_tag: int, format: int, list_tag: int, list: int) (int, int, int, int) {
+    text, failed := format_text(format, list)
+    if failed == 1 { return tag_str, new_str(0), tag_err, text }
+    return tag_str, text, tag_err, 0
+}
+
+func index(base_tag: int, base: int, key_tag: int, key: int) (int, int) {
+    tag    := deref_tag(base_tag.clone(), base.clone())
+    object := deref_payload(base_tag, base)
+    if tag == tag_list {
+        position := check_index(key_tag, key)
+        if position >= raw::load(object.clone(), 8) { raw::fault("index or key is out of range") }
+        if is_packed_list(object.clone()) {
+            return tag_byte, raw::load_byte(object, 32 + position)
+        }
+        offset   := 32 + 16 * position
+        item_tag := value_tag(object.clone(), offset.clone())
+        item     := value_payload(object, offset)
+        raw::retain(item_tag.clone(), item.clone())
+        return item_tag, item
+    }
+    if tag == tag_map {
+        position := map_find(object.clone(), key_tag, key)
+        if position < 0 { raw::fault("index or key is out of range") }
+        offset   := 48 + 32 * position
+        item_tag := value_tag(object.clone(), offset.clone())
+        item     := value_payload(object, offset)
+        raw::retain(item_tag.clone(), item.clone())
+        return item_tag, item
+    }
+    raw::fault("index or key is out of range")
+    return tag_unit, 0
+}
+
+# A reference to field or element `offset` of the object in a cell, after
+# making the object unshared.
+# The checking build calls this for each step of a place walk just before
+# the place is written through: the object in the cell must still be
+# unshared, and the step's reference must lie among its values.
+func check_step(cell_tag: int, cell: int, ref_tag: int, ref: int) int {
+    tag    := raw::load(cell.clone(), 0)
+    object := raw::load(cell, 8)
+    if raw::load(object.clone(), 0) != 1 { raw::fault("storage check: an object on a place's path is shared") }
+    start := object + values_start(tag.clone())
+    if ref < start || ref >= start + 16 * values_count(tag, object) { raw::fault("storage check: a place's reference is outside its object") }
+    return 0
+}
+
+# The checking build calls this for each step of a place walk and each value
+# about to be stored through the place: the value must not be the object in
+# the step's cell, or the store would make the path point into itself.
+func check_stored(cell_tag: int, cell: int, tag: int, value: int) int {
+    if heap(tag) && value == raw::load(cell, 8) { raw::fault("storage check: a stored value is an object on the place's path") }
+    return 0
+}
+
+func place_field(cell_tag: int, cell: int, offset_tag: int, offset: int) (int, int) {
+    object := unique(cell)
+    return tag_ref, object + offset
+}
+
+func place_index(cell_tag: int, cell: int, key_tag: int, key: int) (int, int) {
+    tag    := raw::load(cell.clone(), 0)
+    object := unique(cell)
+    if tag == tag_list {
+        position := check_index(key_tag, key)
+        if position >= raw::load(object.clone(), 8) { raw::fault("invalid assignment projection") }
+        return tag_ref, object + 32 + 16 * position
+    }
+    if tag == tag_map {
+        position := map_find(object.clone(), key_tag, key)
+        if position < 0 { raw::fault("invalid assignment projection") }
+        return tag_ref, object + 48 + 32 * position
+    }
+    raw::fault("invalid assignment projection")
+    return tag_unit, 0
+}
+
+func len(tag: int, payload: int) (int, int) {
+    kind   := deref_tag(tag.clone(), payload.clone())
+    object := deref_payload(tag, payload)
+    if kind == tag_str || kind == tag_list { return tag_int, raw::load(object, 8) }
+    if kind == tag_map { return tag_int, map_live_len(object) }
+    if kind == tag_channel { return channel_len(tag_channel, object) }
+    raw::fault("unsupported method len")
+    return tag_int, 0
+}
+
+func bytes_set(
+    cell_tag: int,
+    cell:     int,
+    key_tag:  int,
+    key:      int,
+    val_tag:  int,
+    val:      int
+) (int, int) {
+    if raw::load(cell.clone(), 0) != tag_list { raw::fault("invalid assignment projection") }
+    object   := unique(cell)
+    position := check_index(key_tag, key)
+    if position >= raw::load(object.clone(), 8) { raw::fault("invalid assignment projection") }
+    if val_tag != tag_byte { raw::fault("bytes_set requires a byte value") }
+    if is_packed_list(object.clone()) {
+        raw::store_byte(object, 32 + position, val)
+    } else {
+        raw::store(object.clone(), 32 + 16 * position.clone(), tag_byte)
+        raw::store(object, 40 + 16 * position, val)
+    }
+    return tag_unit, 0
+}
+
+func push_item(cell_tag: int, cell: int, tag: int, payload: int) (int, int) {
+    if raw::load(cell.clone(), 0) != tag_list { raw::fault("unsupported method push") }
+    object := unique(cell.clone())
+    if is_packed_list(object.clone()) {
+        if tag == tag_byte {
+            raw::store(cell, 8, bytes_add(object, payload))
+            return tag_unit, 0
+        }
+        length   := raw::load(object.clone(), 8)
+        capacity := raw::load(object.clone(), 16)
+        generic  := new_list(length.clone() + 1)
+        for i := 0; i < length; i = i + 1 {
+            generic = list_add(generic, tag_byte, raw::load_byte(object.clone(), 32 + i))
+        }
+        raw::free(object, 32 + capacity)
+        raw::retain(tag.clone(), payload.clone())
+        raw::store(cell, 8, list_add(generic, tag, payload))
+        return tag_unit, 0
+    }
+    raw::retain(tag.clone(), payload.clone())
+    raw::store(cell, 8, list_add(object, tag, payload))
+    return tag_unit, 0
+}
+
+func pop_item(cell_tag: int, cell: int) (int, int) {
+    if raw::load(cell.clone(), 0) != tag_list { raw::fault("unsupported method pop") }
+    object := unique(cell)
+    length := raw::load(object.clone(), 8)
+    if length == 0 { return tag_opt, 0 }
+    if is_packed_list(object.clone()) {
+        val := raw::load_byte(object.clone(), 31 + length)
+        raw::store(object, 8, length - 1)
+        return tag_opt, new_opt(tag_byte, val)
+    }
+    offset := 16 + 16 * length
+    raw::store(object.clone(), 8, length - 1)
+    return tag_opt, new_opt(value_tag(object.clone(), offset.clone()), value_payload(object,
+            offset))
+}
+
+func reverse(cell_tag: int, cell: int) (int, int) {
+    if raw::load(cell.clone(), 0) != tag_list { raw::fault("unsupported method reverse") }
+    object := unique(cell)
+    length := raw::load(object.clone(), 8)
+    if is_packed_list(object.clone()) {
+        for low := 0; low < length / 2; low = low + 1 {
+            high := length - 1 - low
+            tmp  := raw::load_byte(object.clone(), 32 + low.clone())
+            raw::store_byte(object.clone(), 32 + low, raw::load_byte(object.clone(), 32 +
+                    high.clone()))
+            raw::store_byte(object.clone(), 32 + high, tmp)
+        }
+        return tag_unit, 0
+    }
+    for low := 0; low < length / 2; low = low + 1 {
+        high    := length - 1 - low
+        tag     := value_tag(object.clone(), 32 + 16 * low)
+        payload := value_payload(object.clone(), 32 + 16 * low)
+        raw::store(object.clone(), 32 + 16 * low, value_tag(object.clone(), 32 + 16 * high))
+        raw::store(object.clone(), 40 + 16 * low, value_payload(object.clone(), 32 + 16 * high))
+        raw::store(object.clone(), 32 + 16 * high, tag)
+        raw::store(object.clone(), 40 + 16 * high, payload)
+    }
+    return tag_unit, 0
+}
+
+# list<int>.sum: the total, which may be a big.
+func sum(tag: int, payload: int) (int, int) {
+    if deref_tag(tag.clone(), payload.clone()) != tag_list { raw::fault("unsupported method sum") }
+    object    := deref_payload(tag, payload)
+    length    := raw::load(object.clone(), 8)
+    total_tag := tag_int
+    total     := 0
+    for index := 0; index < length; index = index + 1 {
+        next_tag, next := big_add(total_tag, total, value_tag(object.clone(), 32 + 16 * index),
+                value_payload(object.clone(), 32 + 16 * index))
+        total_tag = next_tag
+        total = next
+    }
+    return total_tag, total
+}
+
+# list<int>.sorted_ints: a sorted copy, by heap sort.
+func sorted_ints(tag: int, payload: int) (int, int) {
+    if deref_tag(tag.clone(), payload.clone()) != tag_list { raw::fault("unsupported method sorted_ints") }
+    object := deref_payload(tag, payload)
+    length := raw::load(object.clone(), 8)
+    result := new_list(length.clone())
+    for index := 0; index < length; index = index + 1 {
+        result = list_add(result, value_tag(object.clone(), 32 + 16 * index),
+                value_payload(object.clone(), 32 + 16 * index))
+    }
+    for start := length / 2 - 1; start >= 0; start = start - 1 { sift(result.clone(), start.clone(), length.clone()) }
+    for end := length - 1; end > 0; end = end - 1 {
+        swap_items(result.clone(), 0, end.clone())
+        sift(result.clone(), 0, end.clone())
+    }
+    return tag_list, result
+}
+
+# std/list::sort_ints, natively; std/list::sum is the method routine.
+func sort_ints(tag: int, payload: int) (int, int) {
+    return sorted_ints(tag, payload)
+}
+
+# A new empty list, for the filter loop.
+func empty_ints() (int, int) {
+    return tag_list, new_list(0)
+}
+
+func empty_bytes() (int, int) {
+    return tag_list, new_byte_list(0)
+}
+
+# The order of two int items of a list, which may be bigs.
+func item_order(object: int, left: int, right: int) int {
+    return int_order(value_tag(object.clone(), 32 + 16 * left), value_payload(object.clone(), 32 +
+            16 * left),
+            value_tag(object.clone(), 32 + 16 * right), value_payload(object, 32 + 16 * right))
+}
+
+func swap_items(object: int, left: int, right: int) {
+    tag     := value_tag(object.clone(), 32 + 16 * left)
+    payload := value_payload(object.clone(), 32 + 16 * left)
+    raw::store(object.clone(), 32 + 16 * left, value_tag(object.clone(), 32 + 16 * right))
+    raw::store(object.clone(), 40 + 16 * left, value_payload(object.clone(), 32 + 16 * right))
+    raw::store(object.clone(), 32 + 16 * right, tag)
+    raw::store(object, 40 + 16 * right, payload)
+}
+
+# Move the int at start down the max-heap of the first size items.
+func sift(object: int, start: int, size: int) {
+    root := start
+    for 2 * root + 1 < size {
+        child := 2 * root + 1
+        if child + 1 < size && item_order(object.clone(), child.clone(), child + 1) < 0 {
+            child = child + 1
+        }
+        if item_order(object.clone(), root.clone(), child.clone()) >= 0 { return }
+        swap_items(object.clone(), root.clone(), child.clone())
+        root = child
+    }
+}
+
+func concat_lists(left_tag: int, left: int, right_tag: int, right: int) (int, int) {
+    left_length  := raw::load(left.clone(), 8)
+    right_length := raw::load(right.clone(), 8)
+    lp           := is_packed_list(left.clone())
+    rp           := is_packed_list(right.clone())
+    if (lp || left_length == 0) && (rp || right_length == 0) && (lp || rp) {
+        object := new_byte_list(left_length.clone() + right_length.clone())
+        if lp && left_length > 0 { raw::copy(object.clone() + 32, left + 32, left_length.clone()) }
+        if rp && right_length > 0 {
+            raw::copy(object.clone() + 32 + left_length.clone(), right + 32, right_length.clone())
+        }
+        raw::store(object.clone(), 8, left_length + right_length)
+        return tag_list, object
+    }
+    object := new_list(left_length + right_length)
+    for index := 0; index < left_length; index = index + 1 {
+        if lp {
+            object = list_add(object, tag_byte, raw::load_byte(left.clone(), 32 + index))
+        } else {
+            tag     := value_tag(left.clone(), 32 + 16 * index)
+            payload := value_payload(left.clone(), 32 + 16 * index)
+            raw::retain(tag.clone(), payload.clone())
+            object = list_add(object, tag, payload)
+        }
+    }
+    for index := 0; index < right_length; index = index + 1 {
+        if rp {
+            object = list_add(object, tag_byte, raw::load_byte(right.clone(), 32 + index))
+        } else {
+            tag     := value_tag(right.clone(), 32 + 16 * index)
+            payload := value_payload(right.clone(), 32 + 16 * index)
+            raw::retain(tag.clone(), payload.clone())
+            object = list_add(object, tag, payload)
+        }
+    }
+    return tag_list, object
+}
+
+func slice(
+    tag:        int,
+    payload:    int,
+    start_tag:  int,
+    start_word: int,
+    end_tag:    int,
+    end_word:   int
+) (int, int) {
+    kind   := deref_tag(tag.clone(), payload.clone())
+    object := deref_payload(tag, payload)
+    start  := check_index(start_tag, start_word)
+    end    := check_index(end_tag, end_word)
+    if kind == tag_str {
+        length := str_len(object.clone())
+        if start > end || end > length { raw::fault("string slice is outside UTF-8 boundaries") }
+        if start < length && continuation(str_byte(object.clone(), start.clone())) {
+            raw::fault("string slice is outside UTF-8 boundaries")
+        }
+        if end < length && continuation(str_byte(object.clone(), end.clone())) {
+            raw::fault("string slice is outside UTF-8 boundaries")
+        }
+        return tag_str, str_from(object + 16 + start, end - start)
+    }
+    if kind == tag_list {
+        if start > end || end > raw::load(object.clone(), 8) { raw::fault("list slice is out of range") }
+        if is_packed_list(object.clone()) {
+            size   := end - start
+            result := new_byte_list(size.clone())
+            if size > 0 { raw::copy(result.clone() + 32, object + 32 + start, size.clone()) }
+            raw::store(result.clone(), 8, size)
+            return tag_list, result
+        }
+        result := new_list(end - start)
+        for index := start.clone(); index < end; index = index + 1 {
+            item_tag := value_tag(object.clone(), 32 + 16 * index)
+            item     := value_payload(object.clone(), 32 + 16 * index)
+            raw::retain(item_tag.clone(), item.clone())
+            result = list_add(result, item_tag, item)
+        }
+        return tag_list, result
+    }
+    raw::fault("unsupported method slice")
+    return tag_unit, 0
+}
+
+# The byte position of needle in text at or after from, or -1.
+func find(text: int, needle: int, from: int) int {
+    length := str_len(text.clone())
+    size   := str_len(needle.clone())
+    for position := from.clone(); position + size <= length; position = position + 1 {
+        if raw::same_bytes(text + 16 + position, needle + 16, size.clone()) == 1 { return position }
+    }
+    return -1
+}
+
+func contains(tag: int, payload: int, item_tag: int, item: int) (int, int) {
+    kind   := deref_tag(tag.clone(), payload.clone())
+    object := deref_payload(tag, payload)
+    if kind == tag_str {
+        if find(object, item, 0) >= 0 { return tag_bool, 1 }
+        return tag_bool, 0
+    }
+    if kind == tag_list {
+        length := raw::load(object.clone(), 8)
+        if is_packed_list(object.clone()) {
+            if item_tag != tag_byte { return tag_bool, 0 }
+            for index := 0; index < length; index = index + 1 {
+                if raw::load_byte(object.clone(), 32 + index) == item { return tag_bool, 1 }
+            }
+            return tag_bool, 0
+        }
+        for index := 0; index < length; index = index + 1 {
+            if same(value_tag(object.clone(), 32 + 16 * index), value_payload(object.clone(), 32 +
+                    16 * index), item_tag.clone(), item.clone()) {
+                return tag_bool, 1
+            }
+        }
+        return tag_bool, 0
+    }
+    raw::fault("unsupported method contains")
+    return tag_bool, 0
+}
+
+func starts_with(tag: int, payload: int, prefix_tag: int, prefix: int) (int, int) {
+    size := str_len(prefix.clone())
+    if size > str_len(payload.clone()) { return tag_bool, 0 }
+    return tag_bool, raw::same_bytes(payload + 16, prefix + 16, size)
+}
+
+func ends_with(tag: int, payload: int, suffix_tag: int, suffix: int) (int, int) {
+    size   := str_len(suffix.clone())
+    length := str_len(payload.clone())
+    if size > length { return tag_bool, 0 }
+    return tag_bool, raw::same_bytes(payload + 16 + length - size, suffix + 16, size)
+}
+
+func bytes(tag: int, payload: int) (int, int) {
+    return tag_list, byte_list_from_raw(payload.clone() + 16, str_len(payload))
+}
+
+# The number of bytes in the UTF-8 character that starts with `lead`.
+func char_size(lead: int) int {
+    if lead >= 240 { return 4 }
+    if lead >= 224 { return 3 }
+    if lead >= 192 { return 2 }
+    return 1
+}
+
+func chars(tag: int, payload: int) (int, int) {
+    length   := str_len(payload.clone())
+    object   := new_list(length.clone())
+    position := 0
+    for position < length {
+        size := char_size(str_byte(payload.clone(), position.clone()))
+        if position + size > length { size = length - position }
+        object = list_add(object, tag_str, str_from(payload + 16 + position, size.clone()))
+        position = position + size
+    }
+    return tag_list, object
+}
+
+func split(tag: int, payload: int, separator_tag: int, separator: int) (int, int) {
+    length := str_len(payload.clone())
+    size   := str_len(separator.clone())
+    object := new_list(4)
+    if size == 0 {
+        # Rust splits around every character, with empty ends.
+        object = list_add(object, tag_str, new_str(0))
+        position := 0
+        for position < length {
+            width := char_size(str_byte(payload.clone(), position.clone()))
+            object = list_add(object, tag_str, str_from(payload + 16 + position, width.clone()))
+            position = position + width
+        }
+        object = list_add(object, tag_str, new_str(0))
+        return tag_list, object
+    }
+    start := 0
+    for {
+        position := find(payload.clone(), separator.clone(), start.clone())
+        if position < 0 { break }
+        object = list_add(object, tag_str, str_from(payload + 16 + start, position - start))
+        start = position + size
+    }
+    object = list_add(object, tag_str, str_from(payload + 16 + start, length - start))
+    return tag_list, object
+}
+
+# Unicode White_Space, which Rust's str::trim uses.
+func space(code: int) bool {
+    if code == 32 || (code >= 9 && code <= 13) { return true }
+    if code < 128 { return false }
+    return code == 133 || code == 160 || code == 5760 || (code >= 8192 && code <= 8202) ||
+            code == 8232 || code == 8233 || code == 8239 || code == 8287 || code == 12288
+}
+
+# The scalar value and byte width of the UTF-8 character at a position.
+func char_at(payload: int, position: int) (int, int) {
+    first := str_byte(payload.clone(), position.clone())
+    if first < 128 { return first, 1 }
+    width := 4
+    code  := first.clone() - 240
+    if first < 224 {
+        width = 2
+        code = first.clone() - 192
+    } else if first < 240 {
+        width = 3
+        code = first - 224
+    }
+    for index := 1; index < width; index = index + 1 {
+        code = code * 64 + str_byte(payload.clone(), position + index) - 128
+    }
+    return code, width
+}
+
+func trim(tag: int, payload: int) (int, int) {
+    start := 0
+    end   := str_len(payload.clone())
+    for start < end {
+        code, width := char_at(payload.clone(), start.clone())
+        if !space(code) { break }
+        start = start + width
+    }
+    for end > start {
+        begin := end - 1
+        for begin > start && str_byte(payload.clone(), begin.clone()) >= 128 &&
+                str_byte(payload.clone(), begin.clone()) < 192 {
+            begin = begin - 1
+        }
+        code, width := char_at(payload.clone(), begin.clone())
+        if !space(code) { break }
+        end = begin
+    }
+    return tag_str, str_from(payload + 16 + start, end - start)
+}
+
+func repeat(tag: int, payload: int, count_tag: int, count_word: int) (int, int) {
+    count  := check_index(count_tag, count_word)
+    length := str_len(payload.clone())
+    object := new_str(length * count)
+    for index := 0; index < count; index = index + 1 {
+        raw::copy(object + 16 + length * index, payload + 16, length.clone())
+    }
+    return tag_str, object
+}
+
+func digit_value(value: int, radix: int) int {
+    digit := -1
+    if value >= 48 && value <= 57 { digit = value - 48 }
+    if value >= 97 && value <= 102 { digit = value - 87 }
+    if value >= 65 && value <= 70 { digit = value - 55 }
+    if digit >= radix { return -1 }
+    return digit
+}
+
+# str.to_int, following the seed's Int::parse: an optional "-", an optional
+# "0x", then at least one digit. Values beyond i64 are bigs.
+func to_int(tag: int, payload: int) (int, int) {
+    length   := str_len(payload.clone())
+    position := 0
+    negative := false
+    if length > 0 && str_byte(payload.clone(), 0) == 45 {
+        negative = true
+        position = 1
+    }
+    radix := 10
+    if position + 1 < length && str_byte(payload.clone(), position.clone()) == 48 &&
+            str_byte(payload.clone(), position + 1) == 120 {
+        radix = 16
+        position = position + 2
+    }
+    if position >= length { return tag_opt, 0 }
+    for cursor := position.clone(); cursor < length; cursor = cursor + 1 {
+        if digit_value(str_byte(payload.clone(), cursor.clone()), radix.clone()) < 0 { return tag_opt, 0 }
+    }
+    first := position.clone()
+    value := 0
+    for position < length {
+        digit := digit_value(str_byte(payload.clone(), position.clone()), radix.clone())
+        # Text beyond the 64-bit range parses as a big. The bounds avoid
+        # overflowing here. Division truncates toward zero, which rounds the
+        # negative bound up and the positive bound down.
+        if negative {
+            bound := -9223372036854775807 - 1 + digit
+            bound = if radix == 16 { bound / 16 } else { bound / 10 }
+            if value < bound {
+                big_tag, big := parse_digits(payload, first, radix, true)
+                return tag_opt, new_opt(big_tag, big)
+            }
+            value = value * radix - digit
+        } else {
+            bound := 9223372036854775807 - digit
+            bound = if radix == 16 { bound / 16 } else { bound / 10 }
+            if value > bound {
+                big_tag, big := parse_digits(payload, first, radix, false)
+                return tag_opt, new_opt(big_tag, big)
+            }
+            value = value * radix + digit
+        }
+        position = position + 1
+    }
+    return tag_opt, new_opt(tag_int, value)
+}
+
+func to_byte(tag: int, payload: int) (int, int) {
+    if tag == tag_big || payload < 0 || payload > 255 { return tag_opt, 0 }
+    return tag_opt, new_opt(tag_byte, payload)
+}
+
+func keys(tag: int, payload: int) (int, int) {
+    object     := deref_payload(tag, payload)
+    slot_count := raw::load(object.clone(), 8)
+    result     := new_list(map_live_len(object.clone()))
+    for index := 0; index < slot_count; index = index + 1 {
+        offset := 32 + 32 * index
+        if is_map_tombstone(object.clone(), offset.clone()) { continue }
+        key_tag := value_tag(object.clone(), offset.clone())
+        key     := value_payload(object.clone(), offset)
+        raw::retain(key_tag.clone(), key.clone())
+        result = list_add(result, key_tag, key)
+    }
+    return tag_list, result
+}
+
+func get(tag: int, payload: int, key_tag: int, key: int) (int, int) {
+    kind   := deref_tag(tag.clone(), payload.clone())
+    object := deref_payload(tag, payload)
+    if kind == tag_list {
+        # list.get: none for an index outside the list.
+        if key_tag != tag_int || key < 0 || key >= raw::load(object.clone(), 8) { return tag_opt, 0 }
+        if is_packed_list(object.clone()) {
+            return tag_opt, new_opt(tag_byte, raw::load_byte(object, 32 + key))
+        }
+        element_tag := value_tag(object.clone(), 32 + 16 * key)
+        element     := value_payload(object, 32 + 16 * key)
+        raw::retain(element_tag.clone(), element.clone())
+        return tag_opt, new_opt(element_tag, element)
+    }
+    position := map_find(object.clone(), key_tag, key)
+    if position < 0 { return tag_opt, 0 }
+    offset   := 48 + 32 * position
+    item_tag := value_tag(object.clone(), offset.clone())
+    item     := value_payload(object, offset)
+    raw::retain(item_tag.clone(), item.clone())
+    return tag_opt, new_opt(item_tag, item)
+}
+
+func put(cell_tag: int, cell: int, key_tag: int, key: int, tag: int, payload: int) (int, int) {
+    if raw::load(cell.clone(), 0) != tag_map { raw::fault("unsupported method put") }
+    object := unique(cell.clone())
+    raw::retain(tag.clone(), payload.clone())
+    position := map_find(object.clone(), key_tag.clone(), key.clone())
+    if position >= 0 {
+        offset := 48 + 32 * position
+        raw::release(value_tag(object.clone(), offset.clone()), value_payload(object.clone(),
+                offset.clone()))
+        raw::store(object.clone(), offset.clone(), tag)
+        raw::store(object, offset + 8, payload)
+        return tag_unit, 0
+    }
+    raw::retain(key_tag.clone(), key.clone())
+    slot_count := raw::load(object.clone(), 8)
+    capacity   := raw::load(object.clone(), 16)
+    idx_before := raw::load(object.clone(), 24)
+    if slot_count >= capacity && idx_before != 0 {
+        if raw::load(idx_before, 16) * 2 <= slot_count { map_compact(object.clone()) }
+    }
+    grown  := append_slot(object, 32)
+    length := raw::load(grown.clone(), 8)
+    raw::store(grown.clone(), 32 + 32 * length, key_tag)
+    raw::store(grown.clone(), 40 + 32 * length, key)
+    raw::store(grown.clone(), 48 + 32 * length, tag)
+    raw::store(grown.clone(), 56 + 32 * length, payload)
+    raw::store(grown.clone(), 8, length.clone() + 1)
+    raw::store(cell, 8, grown.clone())
+    new_len := length.clone() + 1
+    idx     := raw::load(grown.clone(), 24)
+    if idx == 0 {
+        if new_len >= 8 { map_hash_rebuild(grown) }
+    } else {
+        live := raw::load(idx.clone(), 16) + 1
+        raw::store(idx.clone(), 16, live.clone())
+        cap := raw::load(idx.clone(), 0) + 1
+        if new_len * 2 > cap {
+            if (new_len - live) * 2 >= new_len {
+                map_compact(grown)
+            } else {
+                map_hash_rebuild(grown)
+            }
+        } else {
+            map_hash_insert(idx, cap, grown, length)
+        }
+    }
+    return tag_unit, 0
+}
+
+func delete(cell_tag: int, cell: int, key_tag: int, key: int) (int, int) {
+    if raw::load(cell.clone(), 0) != tag_map { raw::fault("unsupported method delete") }
+    object := unique(cell)
+    position, bucket_slot := map_find_slot(object.clone(), key_tag.clone(), key.clone())
+    if position < 0 { return tag_opt, 0 }
+    slot_count := raw::load(object.clone(), 8)
+    offset     := 32 + 32 * position.clone()
+    raw::release(value_tag(object.clone(), offset.clone()), value_payload(object.clone(),
+            offset.clone()))
+    removed := new_opt(value_tag(object.clone(), offset + 16), value_payload(object.clone(),
+            offset + 16))
+    idx := raw::load(object.clone(), 24)
+    if idx == 0 {
+        raw::copy(object + offset, object + offset + 32, 32 * (slot_count - position - 1))
+        raw::store(object, 8, slot_count - 1)
+        return tag_opt, removed
+    }
+    raw::store(object.clone(), offset.clone(), tag_unit)
+    raw::store(object.clone(), offset.clone() + 8, -1)
+    raw::store(object.clone(), offset.clone() + 16, tag_unit)
+    raw::store(object.clone(), offset + 24, 0)
+    raw::store(idx.clone(), 24 + 8 * bucket_slot, -1)
+    live := raw::load(idx.clone(), 16) - 1
+    raw::store(idx.clone(), 16, live.clone())
+    if live < 8 || (slot_count - live) * 2 >= slot_count { map_compact(object) }
+    return tag_opt, removed
+}
+
+# str::join from std/str.
+func join(separator_tag: int, separator: int, list_tag: int, list: int) (int, int) {
+    block  := builder()
+    length := raw::load(list.clone(), 8)
+    for index := 0; index < length; index = index + 1 {
+        if index != 0 { add_str(block.clone(), separator.clone()) }
+        add_str(block.clone(), value_payload(list.clone(), 32 + 16 * index))
+    }
+    return tag_str, finish(block)
+}
+
+# The key and value of map entry `index`, for range loops.
+func entry(tag: int, payload: int, index_tag: int, index: int) (int, int, int, int) {
+    object   := deref_payload(tag, payload)
+    offset   := 32 + 32 * index
+    key_tag  := value_tag(object.clone(), offset.clone())
+    key      := value_payload(object.clone(), offset.clone())
+    item_tag := value_tag(object.clone(), offset + 16)
+    item     := value_payload(object, offset + 16)
+    raw::retain(key_tag.clone(), key.clone())
+    raw::retain(item_tag.clone(), item.clone())
+    return key_tag, key, item_tag, item
+}
+
+# Host input and output, following the seed's builtins. Failures carry the
+# message of Rust's io::Error: the C library text and "(os error N)".
+
+func message(text: str) int {
+    object := raw::word(text)
+    return str_from(object.clone() + 16, str_len(object))
+}
+
+# Read an unsigned 32-bit little-endian word.
+func load_u32(address: int, offset: int) int {
+    b0 := raw::load_byte(address.clone(), offset.clone())
+    b1 := raw::load_byte(address.clone(), offset.clone() + 1)
+    b2 := raw::load_byte(address.clone(), offset.clone() + 2)
+    b3 := raw::load_byte(address, offset + 3)
+    return b0 + 256 * b1 + 65536 * b2 + 16777216 * b3
+}
+
+# A NUL-terminated copy of a string, freed with free_cstr, or 0 when the
+# string holds a NUL byte.
+func cstr(object: int) int {
+    length := str_len(object.clone())
+    for index := 0; index < length; index = index + 1 {
+        if str_byte(object.clone(), index.clone()) == 0 { return 0 }
+    }
+    copy := raw::alloc(length + 1)
+    raw::copy(copy.clone(), object + 16, length.clone())
+    raw::store_byte(copy.clone(), length, 0)
+    return copy
+}
+
+func free_cstr(copy: int, object: int) {
+    raw::free(copy, str_len(object) + 1)
+}
+
+func cstr_len(address: int) int {
+    length := 0
+    for raw::load_byte(address.clone(), length.clone()) != 0 { length = length + 1 }
+    return length
+}
+
+# Rust's UTF-8 validation: no overlong forms, surrogates or values above
+# U+10FFFF.
+func valid_utf8(address: int, length: int) bool {
+    position := 0
+    for position < length {
+        lead := raw::load_byte(address.clone(), position.clone())
+        if lead < 128 {
+            position = position + 1
+            continue
+        }
+        size := 0
+        low  := 128
+        high := 191
+        if lead >= 194 && lead <= 223 { size = 2 }
+        else if lead == 224 {
+            size = 3
+            low = 160
+        } else if lead >= 225 && lead <= 236 { size = 3 }
+        else if lead == 237 {
+            size = 3
+            high = 159
+        } else if lead >= 238 && lead <= 239 { size = 3 }
+        else if lead == 240 {
+            size = 4
+            low = 144
+        } else if lead >= 241 && lead <= 243 { size = 4 }
+        else if lead == 244 {
+            size = 4
+            high = 143
+        } else { return false }
+        if position + size > length { return false }
+        second := raw::load_byte(address.clone(), position + 1)
+        if second < low || second > high { return false }
+        for index := 2; index < size; index = index + 1 {
+            next := raw::load_byte(address.clone(), position + index)
+            if next < 128 || next > 191 { return false }
+        }
+        position = position + size
+    }
+    return true
+}
+
+# Text from bytes, with each invalid UTF-8 sequence replaced by U+FFFD as
+# Rust's from_utf8_lossy does.
+func lossy(address: int, length: int) int {
+    if valid_utf8(address.clone(), length.clone()) { return str_from(address, length) }
+    block    := builder()
+    position := 0
+    for position < length {
+        lead := raw::load_byte(address.clone(), position.clone())
+        if lead < 128 {
+            add_byte(block.clone(), lead)
+            position = position + 1
+            continue
+        }
+        size := 0
+        low  := 128
+        high := 191
+        if lead >= 194 && lead <= 223 { size = 2 }
+        else if lead == 224 {
+            size = 3
+            low = 160
+        } else if lead >= 225 && lead <= 236 { size = 3 }
+        else if lead == 237 {
+            size = 3
+            high = 159
+        } else if lead >= 238 && lead <= 239 { size = 3 }
+        else if lead == 240 {
+            size = 4
+            low = 144
+        } else if lead >= 241 && lead <= 243 { size = 4 }
+        else if lead == 244 {
+            size = 4
+            high = 143
+        }
+        taken := 1
+        good  := size > 0
+        for good && taken < size {
+            if position + taken >= length {
+                good = false
+                break
+            }
+            next   := raw::load_byte(address.clone(), position + taken)
+            bottom := if taken == 1 { low.clone() } else { 128 }
+            top    := if taken == 1 { high.clone() } else { 191 }
+            if next < bottom || next > top {
+                good = false
+                break
+            }
+            taken = taken + 1
+        }
+        if good {
+            add_bytes(block.clone(), address + position, size.clone())
+        } else {
+            add_byte(block.clone(), 239)
+            add_byte(block.clone(), 191)
+            add_byte(block.clone(), 189)
+        }
+        position = position + taken
+    }
+    return finish(block)
+}
+
+# Fingerprint the running compiler executable (/proc/self/exe) into a 64-hex
+# string using 8 independent prime-modulus lanes over 32-bit words (no bignums
+# or overflow). Returns "" if /proc/self/exe cannot be opened.
+func add_hex_u32(block: int, value: int) {
+    v := value
+    for shift := 28; shift >= 0; shift = shift - 4 {
+        nibble := v.clone()
+        for step := 0; step < shift; step = step + 4 { nibble = nibble / 16 }
+        add_byte(block.clone(), hex_digit(nibble % 16))
+    }
+}
+
+func float_abs_bits(bits: int) int {
+    if bits < 0 { return bits + i64_max_val + 1 }
+    return bits
+}
+
+func float_sign(bits: int) int {
+    if bits < 0 { return 1 }
+    return 0
+}
+
+func float_pack(sign: int, low63: int) int {
+    if sign == 1 { return low63 - i64_max_val - 1 }
+    return low63
+}
+
+func float_biased_exp(bits: int) int {
+    return float_abs_bits(bits) / f64_hidden_bit
+}
+
+func float_frac(bits: int) int {
+    return float_abs_bits(bits) % f64_hidden_bit
+}
+
+func float_is_nan(bits: int) bool {
+    return float_abs_bits(bits) > f64_exp_mask
+}
+
+func float_is_inf(bits: int) bool {
+    return float_abs_bits(bits) == f64_exp_mask
+}
+
+func float_eq(left: int, right: int) bool {
+    if float_is_nan(left.clone()) || float_is_nan(right.clone()) { return false }
+    if float_abs_bits(left.clone()) == 0 && float_abs_bits(right.clone()) == 0 { return true }
+    return left == right
+}
+
+# Exact IEEE-754 fmod(left, right) matching Rust's f64 % f64.
+func float_rem(left_tag: int, left: int, right_tag: int, right: int) (int, int) {
+    sign  := float_sign(left.clone())
+    abs_a := float_abs_bits(left.clone())
+    abs_b := float_abs_bits(right.clone())
+    if abs_a > f64_exp_mask || abs_b > f64_exp_mask || abs_a == f64_exp_mask || abs_b == 0 {
+        return tag_float, f64_qnan_bits
+    }
+    if abs_b == f64_exp_mask || abs_a < abs_b {
+        return tag_float, left
+    }
+    if abs_a == abs_b {
+        return tag_float, float_pack(sign, 0)
+    }
+    exp_a  := abs_a.clone() / f64_hidden_bit
+    mant_a := abs_a % f64_hidden_bit
+    if exp_a > 0 {
+        mant_a = mant_a + f64_hidden_bit
+    } else {
+        exp_a = 1
+        for mant_a < f64_hidden_bit {
+            mant_a = mant_a * 2
+            exp_a = exp_a - 1
+        }
+    }
+    exp_b  := abs_b.clone() / f64_hidden_bit
+    mant_b := abs_b % f64_hidden_bit
+    if exp_b > 0 {
+        mant_b = mant_b + f64_hidden_bit
+    } else {
+        exp_b = 1
+        for mant_b < f64_hidden_bit {
+            mant_b = mant_b * 2
+            exp_b = exp_b - 1
+        }
+    }
+    # Reduce mant_a * 2^(exp_a - exp_b) mod mant_b bit by bit.
+    if mant_a >= mant_b { mant_a = mant_a - mant_b }
+    steps := exp_a - exp_b.clone()
+    for step := 0; step < steps; step = step + 1 {
+        mant_a = mant_a * 2
+        if mant_a >= mant_b { mant_a = mant_a - mant_b }
+    }
+    if mant_a == 0 { return tag_float, float_pack(sign, 0) }
+    exp_r := exp_b
+    for mant_a < f64_hidden_bit && exp_r > 1 {
+        mant_a = mant_a * 2
+        exp_r = exp_r - 1
+    }
+    if exp_r == 1 && mant_a < f64_hidden_bit {
+        return tag_float, float_pack(sign, mant_a)
+    }
+    return tag_float, float_pack(sign, exp_r * f64_hidden_bit + (mant_a - f64_hidden_bit))
+}
+
+# Small helpers for arbitrary-precision float parsing & formatting.
+func big_one() int {
+    return big_from(tag_int, 1)
+}
+
+func big_copy(object: int) int {
+    return big_from(tag_big, object)
+}
+
+func big_mul_small_inplace(object: int, factor: int) int {
+    count := limb_count(object.clone())
+    if count == 0 || factor == 1 { return object }
+    if factor == 0 {
+        raw::store(object.clone(), 8, 0)
+        return object
+    }
+    cap := raw::load(object.clone(), 24)
+    out := object.clone()
+    if count + 1 > cap {
+        out = big_alloc(count + 4)
+        raw::copy(out.clone() + 32, object.clone() + 32, 8 * count)
+        raw::store(out.clone(), 8, count.clone())
+        big_free(object)
+    }
+    carry := 0
+    for i := 0; i < count; i = i + 1 {
+        total := limb(out.clone(), i.clone()) * factor.clone() + carry
+        set_limb(out.clone(), i.clone(), total % limb_base)
+        carry = total / limb_base
+    }
+    if carry > 0 {
+        set_limb(out.clone(), count.clone(), carry)
+        raw::store(out.clone(), 8, count + 1)
+    }
+    trim_limbs(out.clone())
+    return out
+}
+
+func big_add_small_inplace(object: int, addend: int) int {
+    if addend == 0 { return object }
+    count := limb_count(object.clone())
+    cap   := raw::load(object.clone(), 24)
+    out   := object.clone()
+    if count + 1 > cap {
+        out = big_alloc(count + 4)
+        raw::copy(out.clone() + 32, object.clone() + 32, 8 * count)
+        raw::store(out.clone(), 8, count.clone())
+        big_free(object)
+    }
+    carry := addend
+    for i := 0; i < count && carry > 0; i = i + 1 {
+        total := limb(out.clone(), i.clone()) + carry
+        set_limb(out.clone(), i.clone(), total % limb_base)
+        carry = total / limb_base
+    }
+    if carry > 0 {
+        set_limb(out.clone(), count.clone(), carry)
+        raw::store(out.clone(), 8, count + 1)
+    }
+    trim_limbs(out.clone())
+    return out
+}
+
+func big_mul_pow2(object: int, bits: int) int {
+    if bits <= 0 || limb_count(object.clone()) == 0 { return object }
+    full_limbs := bits.clone() / 30
+    rem_bits   := bits % 30
+    old_count  := limb_count(object.clone())
+    extra      := if rem_bits > 0 { 1 } else { 0 }
+    out        := big_alloc(old_count + full_limbs + extra)
+    if rem_bits == 0 {
+        raw::copy(out.clone() + 32 + 8 * full_limbs, object.clone() + 32, 8 * old_count)
+    } else {
+        scale := 1
+        for s := 0; s < rem_bits; s = s + 1 { scale = scale * 2 }
+        carry := 0
+        for i := 0; i < old_count; i = i + 1 {
+            total := limb(object.clone(), i.clone()) * scale.clone() + carry
+            set_limb(out.clone(), i + full_limbs.clone(), total % limb_base)
+            carry = total / limb_base
+        }
+        if carry > 0 { set_limb(out.clone(), old_count + full_limbs, carry) }
+    }
+    big_free(object)
+    trim_limbs(out.clone())
+    return out
+}
+
+func big_pow10(exp: int) int {
+    if exp <= 0 { return big_one() }
+    result    := big_one()
+    base      := big_from(tag_int, 10)
+    remaining := exp
+    for remaining > 0 {
+        if remaining % 2 == 1 {
+            next := magnitude_product(result.clone(), base.clone())
+            big_free(result)
+            result = next
+        }
+        remaining = remaining / 2
+        if remaining > 0 {
+            sq := magnitude_product(base.clone(), base.clone())
+            big_free(base)
+            base = sq
+        }
+    }
+    big_free(base)
+    return result
+}
+
+func big_bit_len(object: int) int {
+    count := limb_count(object.clone())
+    if count == 0 { return 0 }
+    top  := limb(object, count - 1)
+    bits := (count - 1) * 30
+    for top > 0 {
+        bits = bits + 1
+        top = top / 2
+    }
+    return bits
+}
+
+# Divide unsigned big `n` by unsigned big `d`, returning digit (0..9) and updating `n` in place.
+# Caller guarantees 0 <= n < 10 * d.
+func big_div_digit(n: int, d: int) int {
+    digit := 0
+    for step := 0; step < 10; step = step + 1 {
+        if magnitude_order(n.clone(), d.clone()) < 0 { break }
+        subtract_in_place(n.clone(), d.clone())
+        digit = digit + 1
+    }
+    return digit
+}
+
+# Render finite or non-finite f64 bits to `block`, matching Rust f64::to_string().
+func add_float(block: int, bits: int) {
+    sign     := float_sign(bits.clone())
+    abs_bits := float_abs_bits(bits.clone())
+    if abs_bits > f64_exp_mask {
+        add_text(block, "NaN")
+        return
+    }
+    if sign == 1 { add_byte(block.clone(), 45) }
+    if abs_bits == f64_exp_mask {
+        add_text(block, "inf")
+        return
+    }
+    if abs_bits == 0 {
+        add_byte(block, 48)
+        return
+    }
+    biased   := abs_bits.clone() / f64_hidden_bit
+    frac     := abs_bits % f64_hidden_bit
+    mant     := frac.clone()
+    e2       := -1074
+    low_half := false
+    if biased > 0 {
+        mant = f64_hidden_bit + frac.clone()
+        e2 = biased - 1075
+        if frac == 0 && biased > 1 { low_half = true }
+    }
+    even    := mant.clone() % 2 == 0
+    num     := mant * 4
+    m_minus := if low_half { 1 } else { 2 }
+    m_plus  := 2
+    p2      := e2 - 2
+    r       := big_from(tag_int, num)
+    mm      := big_from(tag_int, m_minus)
+    mp      := big_from(tag_int, m_plus)
+    s       := big_one()
+    if p2 >= 0 {
+        r = big_mul_pow2(r, p2.clone())
+        mm = big_mul_pow2(mm, p2.clone())
+        mp = big_mul_pow2(mp, p2)
+    } else {
+        s = big_mul_pow2(s, 0 - p2)
+    }
+    # Scale so that we extract digits starting at 10^k.
+    k := 0
+    # Scale down (increase k) while r + mp > 10 * s (or >= if even).
+    for {
+        sum := magnitude_sum(r.clone(), mp.clone())
+        s10 := big_mul_small_inplace(big_copy(s.clone()), 10)
+        cmp := magnitude_order(sum.clone(), s10.clone())
+        big_free(sum)
+        big_free(s10)
+        need_scale := if even { cmp >= 0 } else { cmp > 0 }
+        if !need_scale { break }
+        s = big_mul_small_inplace(s, 10)
+        k = k + 1
+    }
+    # Scale up (decrease k) while r + mp <= s (or < if even).
+    for {
+        sum := magnitude_sum(r.clone(), mp.clone())
+        cmp := magnitude_order(sum.clone(), s.clone())
+        big_free(sum)
+        need_scale := if even { cmp < 0 } else { cmp <= 0 }
+        if !need_scale { break }
+        r = big_mul_small_inplace(r, 10)
+        mm = big_mul_small_inplace(mm, 10)
+        mp = big_mul_small_inplace(mp, 10)
+        k = k - 1
+    }
+    # Generate shortest round-trip decimal digits.
+    digits  := raw::alloc(32)
+    count   := 0
+    dec_exp := k.clone() + 1
+    for count < 20 {
+        q       := big_div_digit(r.clone(), s.clone())
+        cmp_low := magnitude_order(r.clone(), mm.clone())
+        low_ok  := if even { cmp_low <= 0 } else { cmp_low < 0 }
+        sum_hi  := magnitude_sum(r.clone(), mp.clone())
+        cmp_hi  := magnitude_order(sum_hi.clone(), s.clone())
+        big_free(sum_hi)
+        high_ok := if even { cmp_hi >= 0 } else { cmp_hi > 0 }
+        if !low_ok && !high_ok {
+            raw::store_byte(digits.clone(), count.clone(), 48 + q)
+            count = count + 1
+            r = big_mul_small_inplace(r, 10)
+            mm = big_mul_small_inplace(mm, 10)
+            mp = big_mul_small_inplace(mp, 10)
+            continue
+        }
+        chosen := q.clone()
+        if low_ok && high_ok {
+            r2      := big_mul_small_inplace(big_copy(r.clone()), 2)
+            cmp_mid := magnitude_order(r2.clone(), s.clone())
+            big_free(r2)
+            if cmp_mid > 0 || (cmp_mid == 0 && q.clone() % 2 == 1) { chosen = q + 1 }
+        } else if high_ok {
+            chosen = q + 1
+        }
+        if chosen == 10 {
+            raw::store_byte(digits.clone(), count.clone(), 48)
+            count = count + 1
+            pos   := count - 2
+            carry := 1
+            for pos >= 0 && carry == 1 {
+                d := raw::load_byte(digits.clone(), pos.clone()) - 48 + 1
+                if d == 10 {
+                    raw::store_byte(digits.clone(), pos.clone(), 48)
+                    pos = pos - 1
+                } else {
+                    raw::store_byte(digits.clone(), pos.clone(), 48 + d)
+                    carry = 0
+                }
+            }
+            if carry == 1 {
+                for shift := count.clone(); shift > 0; shift = shift - 1 {
+                    raw::store_byte(digits.clone(), shift.clone(), raw::load_byte(digits.clone(),
+                            shift - 1))
+                }
+                raw::store_byte(digits.clone(), 0, 49)
+                count = count + 1
+                dec_exp = dec_exp + 1
+            }
+        } else {
+            raw::store_byte(digits.clone(), count.clone(), 48 + chosen)
+            count = count + 1
+        }
+        break
+    }
+    big_free(r)
+    big_free(mm)
+    big_free(mp)
+    big_free(s)
+    # Trim trailing zeros.
+    for count > 1 && raw::load_byte(digits.clone(), count - 1) == 48 { count = count - 1 }
+    # Render as plain decimal (matching Rust f64::to_string()).
+    if dec_exp >= count {
+        add_bytes(block.clone(), digits.clone(), count.clone())
+        for z := 0; z < dec_exp - count; z = z + 1 { add_byte(block.clone(), 48) }
+    } else if dec_exp > 0 {
+        add_bytes(block.clone(), digits.clone(), dec_exp.clone())
+        add_byte(block.clone(), 46)
+        add_bytes(block.clone(), digits.clone() + dec_exp.clone(), count - dec_exp)
+    } else {
+        add_byte(block.clone(), 48)
+        add_byte(block.clone(), 46)
+        for z := 0; z < 0 - dec_exp; z = z + 1 { add_byte(block.clone(), 48) }
+        add_bytes(block.clone(), digits.clone(), count)
+    }
+    raw::free(digits, 32)
+}
+
+func ascii_lower(b: int) int {
+    if b >= 65 && b <= 90 { return b + 32 }
+    return b
+}
+
+func match_word_ci(address: int, length: int, offset: int, text: str) bool {
+    word     := raw::word(text)
+    word_len := str_len(word.clone())
+    if length - offset != word_len { return false }
+    for i := 0; i < word_len; i = i + 1 {
+        if ascii_lower(raw::load_byte(address.clone(), offset + i.clone())) !=
+                str_byte(word.clone(), i.clone()) {
+            return false
+        }
+    }
+    return true
+}
+
+# Exact decimal-to-f64 parser matching Rust's str::parse::<f64>().
+# Returns (f64_bits, true) on success, (0, false) on invalid syntax.
+func parse_float_bytes(address: int, length: int) (int, bool) {
+    if length <= 0 { return 0, false }
+    pos   := 0
+    sign  := 0
+    first := raw::load_byte(address.clone(), 0)
+    if first == 45 {
+        sign = 1
+        pos = 1
+    } else if first == 43 {
+        pos = 1
+    }
+    if pos >= length { return 0, false }
+    if match_word_ci(address.clone(), length.clone(), pos.clone(), "inf") ||
+            match_word_ci(address.clone(), length.clone(), pos.clone(), "infinity") {
+        return float_pack(sign, f64_exp_mask), true
+    }
+    if match_word_ci(address.clone(), length.clone(), pos.clone(), "nan") {
+        return float_pack(sign, f64_qnan_bits), true
+    }
+    # Collect significand digits (strip leading zeros).
+    sig        := raw::alloc(length + 8)
+    sig_len    := 0
+    saw_digit  := false
+    saw_dot    := false
+    exp_adjust := 0
+    max_sig    := 780
+    for pos < length {
+        b := raw::load_byte(address.clone(), pos.clone())
+        if b >= 48 && b <= 57 {
+            saw_digit = true
+            if sig_len == 0 && b == 48 {
+                if saw_dot { exp_adjust = exp_adjust - 1 }
+            } else if sig_len < max_sig {
+                raw::store_byte(sig.clone(), sig_len.clone(), b)
+                sig_len = sig_len + 1
+                if saw_dot { exp_adjust = exp_adjust - 1 }
+            } else {
+                if !saw_dot { exp_adjust = exp_adjust + 1 }
+            }
+            pos = pos + 1
+        } else if b == 46 && !saw_dot {
+            saw_dot = true
+            pos = pos + 1
+        } else {
+            break
+        }
+    }
+    if !saw_digit {
+        raw::free(sig, length + 8)
+        return 0, false
+    }
+    exp_val := 0
+    if pos < length {
+        eb := raw::load_byte(address.clone(), pos.clone())
+        if eb == 101 || eb == 69 {
+            pos = pos + 1
+            exp_neg := false
+            if pos < length {
+                sb := raw::load_byte(address.clone(), pos.clone())
+                if sb == 45 {
+                    exp_neg = true
+                    pos = pos + 1
+                } else if sb == 43 {
+                    pos = pos + 1
+                }
+            }
+            saw_exp_digit := false
+            for pos < length {
+                db := raw::load_byte(address.clone(), pos.clone())
+                if db >= 48 && db <= 57 {
+                    saw_exp_digit = true
+                    if exp_val < 1000000 { exp_val = exp_val * 10 + (db - 48) }
+                    pos = pos + 1
+                } else {
+                    break
+                }
+            }
+            if !saw_exp_digit {
+                raw::free(sig, length + 8)
+                return 0, false
+            }
+            if exp_neg { exp_val = 0 - exp_val }
+        }
+    }
+    if pos != length {
+        raw::free(sig, length + 8)
+        return 0, false
+    }
+    # Trim trailing zeros in significand.
+    for sig_len > 0 && raw::load_byte(sig.clone(), sig_len - 1) == 48 {
+        sig_len = sig_len - 1
+        exp_adjust = exp_adjust + 1
+    }
+    if sig_len == 0 {
+        raw::free(sig, length + 8)
+        return float_pack(sign, 0), true
+    }
+    e10 := exp_val + exp_adjust
+    if sig_len + e10 > 315 {
+        raw::free(sig, length + 8)
+        return float_pack(sign, f64_exp_mask), true
+    }
+    if sig_len + e10 < -335 {
+        raw::free(sig, length + 8)
+        return float_pack(sign, 0), true
+    }
+    # Build exact big integer significand.
+    n := big_from(tag_int, 0)
+    for i := 0; i < sig_len; i = i + 1 {
+        n = big_mul_small_inplace(n, 10)
+        n = big_add_small_inplace(n, raw::load_byte(sig.clone(), i.clone()) - 48)
+    }
+    raw::free(sig, length + 8)
+    d := big_one()
+    if e10 > 0 {
+        p10  := big_pow10(e10)
+        prod := magnitude_product(n.clone(), p10.clone())
+        big_free(n)
+        big_free(p10)
+        n = prod
+    } else if e10 < 0 {
+        big_free(d)
+        d = big_pow10(0 - e10)
+    }
+    # Estimate binary exponent e2 such that 2^e2 <= n / d < 2^(e2 + 1).
+    nbits := big_bit_len(n.clone())
+    dbits := big_bit_len(d.clone())
+    e2    := nbits - dbits
+    if e2 >= 0 {
+        d = big_mul_pow2(d, e2.clone())
+    } else {
+        n = big_mul_pow2(n, 0 - e2.clone())
+    }
+    if magnitude_order(n.clone(), d.clone()) < 0 {
+        n = big_mul_small_inplace(n, 2)
+        e2 = e2 - 1
+    } else {
+        d2 := big_mul_small_inplace(big_copy(d.clone()), 2)
+        if magnitude_order(n.clone(), d2.clone()) >= 0 {
+            big_free(d)
+            d = d2
+            e2 = e2 + 1
+        } else {
+            big_free(d2)
+        }
+    }
+    if e2 > 1023 {
+        big_free(n)
+        big_free(d)
+        return float_pack(sign, f64_exp_mask), true
+    }
+    # Number of mantissa bits to extract (53 for normal, fewer for subnormal).
+    prec   := 53
+    biased := e2.clone() + 1023
+    if e2 < -1022 {
+        biased = 0
+        prec = 53 - (-1022 - e2)
+    }
+    if prec < 0 {
+        big_free(n)
+        big_free(d)
+        return float_pack(sign, 0), true
+    }
+    mant := 0
+    for bit := 0; bit < prec; bit = bit + 1 {
+        mant = mant * 2
+        if magnitude_order(n.clone(), d.clone()) >= 0 {
+            subtract_in_place(n.clone(), d.clone())
+            mant = mant + 1
+        }
+        if bit + 1 < prec { n = big_mul_small_inplace(n, 2) }
+    }
+    # Round bit and sticky bit: compare 2 * n with d (for prec == 0, compare n with d directly).
+    round_up := false
+    if prec == 0 {
+        # Halfway to smallest subnormal 2^-1074: round up iff strictly greater than 2^-1075.
+        round_up = magnitude_order(n.clone(), d.clone()) > 0
+        mant = 0
+    } else {
+        n = big_mul_small_inplace(n, 2)
+        cmp_round := magnitude_order(n.clone(), d.clone())
+        if cmp_round > 0 {
+            round_up = true
+        } else if cmp_round == 0 && mant.clone() % 2 == 1 {
+            round_up = true
+        }
+    }
+    big_free(n)
+    big_free(d)
+    if round_up { mant = mant + 1 }
+    if biased == 0 {
+        if mant == f64_hidden_bit {
+            return float_pack(sign, f64_hidden_bit), true
+        }
+        return float_pack(sign, mant), true
+    }
+    if mant == f64_hidden_bit * 2 {
+        mant = f64_hidden_bit
+        biased = biased + 1
+    }
+    if biased >= 2047 {
+        return float_pack(sign, f64_exp_mask), true
+    }
+    return float_pack(sign, biased * f64_hidden_bit + (mant - f64_hidden_bit)), true
+}
+
+func float_literal(tag: int, text: int) (int, int) {
+    bits, ok := parse_float_bytes(text.clone() + 16, str_len(text))
+    if !ok { raw::fault("invalid float literal") }
+    return tag_float, bits
+}
+
+func to_float(tag: int, payload: int) (int, int) {
+    if deref_tag(tag.clone(), payload.clone()) != tag_str { raw::fault("unsupported method to_float") }
+    object := deref_payload(tag, payload)
+    bits, ok := parse_float_bytes(object.clone() + 16, str_len(object))
+    if !ok { return tag_opt, 0 }
+    return tag_opt, new_opt(tag_float, bits)
+}
+
+# Byte-wise ordering of two strings: negative, zero or positive.
+func str_order(left: int, right: int) int {
+    left_length  := str_len(left.clone())
+    right_length := str_len(right.clone())
+    shorter      := left_length.clone()
+    if right_length < shorter { shorter = right_length.clone() }
+    for index := 0; index < shorter; index = index + 1 {
+        a := str_byte(left.clone(), index.clone())
+        b := str_byte(right.clone(), index.clone())
+        if a != b { return a - b }
+    }
+    return left_length - right_length
+}
+
+func str_lt(left_tag: int, left: int, right_tag: int, right: int) (int, int) {
+    if str_order(left, right) < 0 { return tag_bool, 1 }
+    return tag_bool, 0
+}
+
+func str_le(left_tag: int, left: int, right_tag: int, right: int) (int, int) {
+    if str_order(left, right) <= 0 { return tag_bool, 1 }
+    return tag_bool, 0
+}
+
+func str_gt(left_tag: int, left: int, right_tag: int, right: int) (int, int) {
+    if str_order(left, right) > 0 { return tag_bool, 1 }
+    return tag_bool, 0
+}
+
+func str_ge(left_tag: int, left: int, right_tag: int, right: int) (int, int) {
+    if str_order(left, right) >= 0 { return tag_bool, 1 }
+    return tag_bool, 0
+}
+
+# ---------------------------------------------------------------------------
+# Phase 3: host/* routines and additional string/list/map methods.
+
+func newline() (int, int) {
+    buf := raw::alloc(8)
+    raw::store_byte(buf.clone(), 0, 10)
+    object := str_from(buf.clone(), 1)
+    raw::free(buf, 8)
+    return tag_str, object
+}
+
+func u64_result(hi: int, lo: int) (int, int) {
+    # Combine two unsigned 32-bit halves into an unsigned 64-bit Pleb int.
+    if hi < 2147483648 {
+        return tag_int, hi * 4294967296 + lo
+    }
+    t1, v1 := big_mul(tag_int, hi, tag_int, 4294967296)
+    return big_add(t1, v1, tag_int, lo)
+}
+
+func hash_bytes_raw(address: int, length: int) (int, int) {
+    s0, s1 := hash_seed()
+    h0 := (s0.clone() + 2166136261) % 4294967291
+    h1 := (s1.clone() + 1732584193) % 4294967279
+    for i := 0; i < length; i = i + 1 {
+        b := raw::load_byte(address.clone(), i.clone())
+        h0 = (h0 * 16777619 + b.clone() + i.clone() + 1) % 4294967291
+        h1 = (h1 * 1000003 + b + i * 3 + 7) % 4294967279
+    }
+    h0 = (h0 * 1000033 + length.clone() + s1) % 4294967291
+    h1 = (h1 * 1000037 + length + s0) % 4294967279
+    return u64_result(h1 % 4294967296, h0 % 4294967296)
+}
+
+func hash_str(tag: int, payload: int) (int, int) {
+    return hash_bytes_raw(payload.clone() + 16, str_len(payload))
+}
+
+func hash_int(tag: int, payload: int) (int, int) {
+    block := builder()
+    render_into(block.clone(), tag, payload)
+    object := finish(block)
+    rt, rv := hash_bytes_raw(object.clone() + 16, str_len(object.clone()))
+    raw::release(tag_str, object)
+    return rt, rv
+}
+
+func hash_bytes(tag: int, payload: int) (int, int) {
+    length := raw::load(payload.clone(), 8)
+    if is_packed_list(payload.clone()) {
+        return hash_bytes_raw(payload + 32, length)
+    }
+    buf := raw::alloc(length.clone() + 1)
+    bytes_copy_out(payload, buf.clone(), length.clone())
+    rt, rv := hash_bytes_raw(buf.clone(), length.clone())
+    raw::free(buf, length + 1)
+    return rt, rv
+}
+
+# UTF-8 case conversion (ASCII + Latin-1 U+00C0..U+00DE / U+00E0..U+00FE).
+func add_utf8(block: int, code: int) {
+    if code < 128 {
+        add_byte(block, code)
+    } else if code < 2048 {
+        add_byte(block.clone(), 192 + code.clone() / 64)
+        add_byte(block, 128 + code % 64)
+    } else if code < 65536 {
+        add_byte(block.clone(), 224 + code.clone() / 4096)
+        add_byte(block.clone(), 128 + code.clone() / 64 % 64)
+        add_byte(block, 128 + code % 64)
+    } else {
+        add_byte(block.clone(), 240 + code.clone() / 262144)
+        add_byte(block.clone(), 128 + code.clone() / 4096 % 64)
+        add_byte(block.clone(), 128 + code.clone() / 64 % 64)
+        add_byte(block, 128 + code % 64)
+    }
+}
+
+func to_lower(tag: int, payload: int) (int, int) {
+    length := str_len(payload.clone())
+    block  := builder()
+    pos    := 0
+    for pos < length {
+        code, width := char_at(payload.clone(), pos.clone())
+        if (code >= 65 && code <= 90) || (code >= 192 && code <= 214) || (code >= 216 && code <=
+                222) {
+            code = code + 32
+        }
+        add_utf8(block.clone(), code)
+        pos = pos + width
+    }
+    return tag_str, finish(block)
+}
+
+func to_upper(tag: int, payload: int) (int, int) {
+    length := str_len(payload.clone())
+    block  := builder()
+    pos    := 0
+    for pos < length {
+        code, width := char_at(payload.clone(), pos.clone())
+        if (code >= 97 && code <= 122) || (code >= 224 && code <= 246) || (code >= 248 && code <=
+                254) {
+            code = code - 32
+        } else if code == 223 {
+            add_byte(block.clone(), 83)
+            add_byte(block.clone(), 83)
+            pos = pos + width
+            continue
+        }
+        add_utf8(block.clone(), code)
+        pos = pos + width
+    }
+    return tag_str, finish(block)
+}
+
+func head(tag: int, payload: int) (int, int) {
+    kind   := deref_tag(tag.clone(), payload.clone())
+    object := deref_payload(tag, payload)
+    if kind != tag_list { raw::fault("unsupported method head") }
+    if raw::load(object.clone(), 8) == 0 { return tag_opt, 0 }
+    if is_packed_list(object.clone()) {
+        return tag_opt, new_opt(tag_byte, raw::load_byte(object, 32))
+    }
+    item_tag := value_tag(object.clone(), 32)
+    item_pay := value_payload(object, 32)
+    raw::retain(item_tag.clone(), item_pay.clone())
+    return tag_opt, new_opt(item_tag, item_pay)
+}
+
+func values(tag: int, payload: int) (int, int) {
+    kind   := deref_tag(tag.clone(), payload.clone())
+    object := deref_payload(tag, payload)
+    if kind != tag_map { raw::fault("unsupported method values") }
+    slot_count := raw::load(object.clone(), 8)
+    result     := new_list(map_live_len(object.clone()))
+    for i := 0; i < slot_count; i = i + 1 {
+        offset := 32 + 32 * i
+        if is_map_tombstone(object.clone(), offset.clone()) { continue }
+        vt := value_tag(object.clone(), offset.clone() + 16)
+        vp := value_payload(object.clone(), offset + 16)
+        raw::retain(vt.clone(), vp.clone())
+        result = list_add(result, vt, vp)
+    }
+    return tag_list, result
+}
+
+# JSON lexer/formatter (port of runtime/json.rs).
+func json_err(cursor: int, reason: str) int {
+    block := builder()
+    add_text(block.clone(), "invalid JSON at byte ")
+    add_int(block.clone(), cursor + 1)
+    add_text(block.clone(), ": ")
+    add_text(block.clone(), reason)
+    return finish(block)
+}
+
+func json_obj(variant: int, has_payload: bool, pt: int, pp: int) int {
+    count := if has_payload { 1 } else { 0 }
+    obj   := raw::alloc(32 + 16 * count.clone())
+    raw::store(obj.clone(), 0, 1)
+    raw::store(obj.clone(), 8, count)
+    raw::store(obj.clone(), 16, raw::word("jnull jbool jnum jstr jarr jobj"))
+    raw::store(obj.clone(), 24, variant)
+    if has_payload {
+        raw::retain(pt.clone(), pp.clone())
+        raw::store(obj.clone(), 32, pt)
+        raw::store(obj.clone(), 40, pp)
+    }
+    return obj
+}
+
+func json_token_obj(kind: int, value_obj: int) int {
+    obj := raw::alloc(64)
+    raw::store(obj.clone(), 0, 1)
+    raw::store(obj.clone(), 8, 2)
+    raw::store(obj.clone(), 16, raw::word("JsonToken kind value"))
+    raw::store(obj.clone(), 24, 0)
+    raw::store(obj.clone(), 32, tag_int)
+    raw::store(obj.clone(), 40, kind)
+    raw::store(obj.clone(), 48, tag_choice)
+    raw::store(obj.clone(), 56, value_obj)
+    return obj
+}
+
+func json_hex_unit(address: int, length: int, cursor: int) (int, int, int) {
+    unit := 0
+    pos  := cursor
+    for step := 0; step < 4; step = step + 1 {
+        if pos >= length { return 0, pos.clone(), json_err(pos, "expected a four-digit Unicode escape") }
+        d := digit_value(raw::load_byte(address.clone(), pos.clone()), 16)
+        if d < 0 { return 0, pos.clone(), json_err(pos, "expected a four-digit Unicode escape") }
+        unit = unit * 16 + d
+        pos = pos + 1
+    }
+    return unit, pos, 0
+}
+
+func json_match(address: int, length: int, cursor: int, text: str) bool {
+    word := raw::word(text)
+    wlen := str_len(word.clone())
+    if length - cursor < wlen { return false }
+    return raw::same_bytes(address + cursor, word + 16, wlen) == 1
+}
+
+func json_tokens(text_tag: int, text: int) (int, int, int, int) {
+    address := text.clone() + 16
+    length  := str_len(text)
+    cursor  := 0
+    tokens  := new_list(8)
+    problem := 0
+    for problem == 0 {
+        for cursor < length {
+            ws := raw::load_byte(address.clone(), cursor.clone())
+            if ws == 32 || ws == 9 || ws == 13 || ws == 10 { cursor = cursor + 1 } else { break }
+        }
+        if cursor >= length { break }
+        b := raw::load_byte(address.clone(), cursor.clone())
+        if b == 110 {
+            if !json_match(address.clone(), length.clone(), cursor.clone(), "null") {
+                problem = json_err(cursor.clone(), "expected null")
+                break
+            }
+            cursor = cursor + 4
+            tokens = list_add(tokens, tag_struct, json_token_obj(0, json_obj(0, false, tag_unit,
+                    0)))
+        } else if b == 116 || b == 102 {
+            is_true := b == 116
+            if is_true {
+                if !json_match(address.clone(), length.clone(), cursor.clone(), "true") {
+                    problem = json_err(cursor.clone(), "expected true")
+                    break
+                }
+                cursor = cursor + 4
+                tokens = list_add(tokens, tag_struct, json_token_obj(0, json_obj(1, true, tag_bool,
+                        1)))
+            } else {
+                if !json_match(address.clone(), length.clone(), cursor.clone(), "false") {
+                    problem = json_err(cursor.clone(), "expected false")
+                    break
+                }
+                cursor = cursor + 5
+                tokens = list_add(tokens, tag_struct, json_token_obj(0, json_obj(1, true, tag_bool,
+                        0)))
+            }
+        } else if b == 34 {
+            cursor = cursor + 1
+            out    := builder()
+            closed := false
+            for cursor < length && problem == 0 {
+                ch := raw::load_byte(address.clone(), cursor.clone())
+                if ch == 34 {
+                    cursor = cursor + 1
+                    closed = true
+                    break
+                }
+                if ch < 32 {
+                    problem = json_err(cursor.clone(), "unescaped control character")
+                    break
+                }
+                if ch == 92 {
+                    cursor = cursor + 1
+                    if cursor >= length {
+                        problem = json_err(cursor.clone(), "unterminated escape")
+                        break
+                    }
+                    esc := raw::load_byte(address.clone(), cursor.clone())
+                    if esc >= 128 {
+                        problem = json_err(cursor.clone(), "invalid escape")
+                        break
+                    }
+                    cursor = cursor + 1
+                    if esc == 34 { add_byte(out.clone(), 34) }
+                    else if esc == 92 { add_byte(out.clone(), 92) }
+                    else if esc == 47 { add_byte(out.clone(), 47) }
+                    else if esc == 98 { add_byte(out.clone(), 8) }
+                    else if esc == 102 { add_byte(out.clone(), 12) }
+                    else if esc == 110 { add_byte(out.clone(), 10) }
+                    else if esc == 114 { add_byte(out.clone(), 13) }
+                    else if esc == 116 { add_byte(out.clone(), 9) }
+                    else if esc == 117 {
+                        first, p1, e1 := json_hex_unit(address.clone(), length.clone(),
+                                cursor.clone())
+                        cursor = p1
+                        if e1 != 0 {
+                            problem = e1
+                            break
+                        }
+                        if first >= 55296 && first <= 56319 {
+                            if !json_match(address.clone(), length.clone(), cursor.clone(), "\\u") {
+                                problem = json_err(cursor.clone(), "expected \\u")
+                                break
+                            }
+                            cursor = cursor + 2
+                            last, p2, e2 := json_hex_unit(address.clone(), length.clone(),
+                                    cursor.clone())
+                            cursor = p2
+                            if e2 != 0 {
+                                problem = e2
+                                break
+                            }
+                            if last < 56320 || last > 57343 {
+                                problem = json_err(cursor.clone(),
+                                        "expected a low UTF-16 surrogate")
+                                break
+                            }
+                            code := 65536 + (first - 55296) * 1024 + (last - 56320)
+                            add_utf8(out.clone(), code)
+                        } else if first >= 56320 && first <= 57343 {
+                            problem = json_err(cursor.clone(), "unpaired UTF-16 surrogate")
+                            break
+                        } else {
+                            add_utf8(out.clone(), first)
+                        }
+                    } else {
+                        problem = json_err(cursor.clone(), "invalid escape")
+                        break
+                    }
+                } else {
+                    size := char_size(ch)
+                    if cursor + size > length {
+                        problem = json_err(cursor.clone(), "unterminated string")
+                        break
+                    }
+                    add_bytes(out.clone(), address.clone() + cursor.clone(), size.clone())
+                    cursor = cursor + size
+                }
+            }
+            if problem == 0 && !closed {
+                problem = json_err(cursor.clone(), "unterminated string")
+            }
+            if problem != 0 {
+                raw::free(raw::load(out.clone(), 0), raw::load(out.clone(), 16))
+                raw::free(out, 24)
+                break
+            }
+            str_obj := finish(out)
+            tokens = list_add(tokens, tag_struct, json_token_obj(0, json_obj(3, true, tag_str,
+                    str_obj.clone())))
+            raw::release(tag_str, str_obj)
+        } else if b == 45 || (b >= 48 && b <= 57) {
+            start := cursor.clone()
+            if raw::load_byte(address.clone(), cursor.clone()) == 45 { cursor = cursor + 1 }
+            if cursor < length && raw::load_byte(address.clone(), cursor.clone()) == 48 {
+                cursor = cursor + 1
+            } else {
+                dstart := cursor.clone()
+                for cursor < length {
+                    db := raw::load_byte(address.clone(), cursor.clone())
+                    if db >= 48 && db <= 57 { cursor = cursor + 1 } else { break }
+                }
+                if cursor == dstart {
+                    problem = json_err(cursor.clone(), "expected digits")
+                    break
+                }
+            }
+            if cursor < length && raw::load_byte(address.clone(), cursor.clone()) == 46 {
+                cursor = cursor + 1
+                fstart := cursor.clone()
+                for cursor < length {
+                    db := raw::load_byte(address.clone(), cursor.clone())
+                    if db >= 48 && db <= 57 { cursor = cursor + 1 } else { break }
+                }
+                if cursor == fstart {
+                    problem = json_err(cursor.clone(), "expected digits after decimal point")
+                    break
+                }
+            }
+            if cursor < length {
+                eb := raw::load_byte(address.clone(), cursor.clone())
+                if eb == 101 || eb == 69 {
+                    cursor = cursor + 1
+                    if cursor < length {
+                        sb := raw::load_byte(address.clone(), cursor.clone())
+                        if sb == 43 || sb == 45 { cursor = cursor + 1 }
+                    }
+                    estart := cursor.clone()
+                    for cursor < length {
+                        db := raw::load_byte(address.clone(), cursor.clone())
+                        if db >= 48 && db <= 57 { cursor = cursor + 1 } else { break }
+                    }
+                    if cursor == estart {
+                        problem = json_err(cursor.clone(), "expected digits in exponent")
+                        break
+                    }
+                }
+            }
+            bits, ok := parse_float_bytes(address.clone() + start.clone(), cursor.clone() - start)
+            if !ok || float_is_nan(bits.clone()) || float_is_inf(bits.clone()) {
+                problem = json_err(cursor.clone(), "number cannot be represented as a finite float")
+                break
+            }
+            tokens = list_add(tokens, tag_struct, json_token_obj(0, json_obj(2, true, tag_float,
+                    bits)))
+        } else if b == 91 || b == 93 || b == 123 || b == 125 || b == 58 || b == 44 {
+            kind := 1
+            if b == 93 { kind = 2 }
+            else if b == 123 { kind = 3 }
+            else if b == 125 { kind = 4 }
+            else if b == 58 { kind = 5 }
+            else if b == 44 { kind = 6 }
+            cursor = cursor + 1
+            tokens = list_add(tokens, tag_struct, json_token_obj(kind, json_obj(0, false, tag_unit,
+                    0)))
+        } else {
+            problem = json_err(cursor.clone(), "expected a value or delimiter")
+            break
+        }
+    }
+    if problem != 0 {
+        raw::release(tag_list, tokens)
+        return tag_list, new_list(0), tag_err, problem
+    }
+    return tag_list, tokens, tag_err, 0
+}
+
+func json_scalar_text(val_tag: int, val: int) (int, int, int, int) {
+    if val_tag != tag_choice { return tag_str, new_str(0), tag_err, message("expected a JSON value") }
+    variant := raw::load(val.clone(), 24)
+    if variant == 0 {
+        return tag_str, message("null"), tag_err, 0
+    }
+    if variant == 1 {
+        if value_payload(val, 32) == 1 { return tag_str, message("true"), tag_err, 0 }
+        return tag_str, message("false"), tag_err, 0
+    }
+    if variant == 2 {
+        bits := value_payload(val, 32)
+        if float_is_nan(bits.clone()) || float_is_inf(bits.clone()) {
+            return tag_str, new_str(0), tag_err, message("JSON cannot represent non-finite floats")
+        }
+        block := builder()
+        add_float(block.clone(), bits)
+        return tag_str, finish(block), tag_err, 0
+    }
+    if variant == 3 {
+        text   := value_payload(val, 32)
+        length := str_len(text.clone())
+        block  := builder()
+        add_byte(block.clone(), 34)
+        for i := 0; i < length; i = i + 1 {
+            b := str_byte(text.clone(), i.clone())
+            if b == 34 { add_text(block.clone(), "\\\"") }
+            else if b == 92 { add_text(block.clone(), "\\\\") }
+            else if b < 32 {
+                add_text(block.clone(), "\\u00")
+                add_byte(block.clone(), hex_digit(b.clone() / 16))
+                add_byte(block.clone(), hex_digit(b % 16))
+            } else {
+                add_byte(block.clone(), b)
+            }
+        }
+        add_byte(block.clone(), 34)
+        return tag_str, finish(block), tag_err, 0
+    }
+    return tag_str, new_str(0), tag_err, message("expected a JSON scalar")
+}
+
+# Call comparator `fn_addr` on two elements at `a_idx`, `b_idx` of `list_obj`.
+# Returns -1, 0, or 1.
+func cmp_at(fn_addr: int, list_obj: int, a_idx: int, b_idx: int, out_buf: int) int {
+    at := value_tag(list_obj.clone(), 32 + 16 * a_idx)
+    ap := value_payload(list_obj.clone(), 32 + 16 * a_idx)
+    bt := value_tag(list_obj.clone(), 32 + 16 * b_idx)
+    bp := value_payload(list_obj, 32 + 16 * b_idx)
+    raw::call_cmp(fn_addr, at, ap, bt, bp, out_buf.clone())
+    rt := raw::load(out_buf.clone(), 0)
+    rp := raw::load(out_buf, 8)
+    if rt == tag_int {
+        if rp < 0 { return -1 }
+        if rp > 0 { return 1 }
+        return 0
+    }
+    if rt == tag_big {
+        if limb_count(rp.clone()) == 0 { return 0 }
+        if negative_big(rp) { return -1 }
+        return 1
+    }
+    raw::fault("sort comparator must return int")
+    return 0
+}
+
+# Mutating list.sort(comparator) matching runtime/core.rs::checked_sort:
+# stable insertion sort on a copy, then total-preorder check across all pairs.
+# Leaves the receiver untouched if the comparator is inconsistent.
+func sort_list(cell_tag: int, cell: int, cmp_tag: int, cmp_fn: int) (int, int) {
+    if raw::load(cell.clone(), 0) != tag_list { raw::fault("unsupported method sort") }
+    if cmp_tag != tag_fn { raw::fault("value is not callable") }
+    src    := raw::load(cell.clone(), 8)
+    length := raw::load(src.clone(), 8)
+    if length == 0 { return tag_err, 0 }
+    packed := is_packed_list(src.clone())
+    sorted := new_list(length.clone())
+    for i := 0; i < length; i = i + 1 {
+        if packed {
+            sorted = list_add(sorted, tag_byte, raw::load_byte(src.clone(), 32 + i))
+        } else {
+            it := value_tag(src.clone(), 32 + 16 * i)
+            ip := value_payload(src.clone(), 32 + 16 * i)
+            raw::retain(it.clone(), ip.clone())
+            sorted = list_add(sorted, it, ip)
+        }
+    }
+    out_buf := raw::alloc(16)
+    for i := 1; i < length; i = i + 1 {
+        j := i.clone()
+        for j > 0 {
+            if cmp_at(cmp_fn.clone(), sorted.clone(), j - 1, j.clone(), out_buf.clone()) <= 0 { break }
+            swap_items(sorted.clone(), j - 1, j.clone())
+            j = j - 1
+        }
+    }
+    classes  := raw::alloc(8 * length.clone())
+    class_id := 0
+    for idx := 0; idx < length; idx = idx + 1 {
+        if idx > 0 {
+            if cmp_at(cmp_fn.clone(), sorted.clone(), idx - 1, idx.clone(), out_buf.clone()) != 0 {
+                class_id = class_id + 1
+            }
+        }
+        raw::store(classes.clone(), 8 * idx, class_id.clone())
+    }
+    ok := true
+    for i := 0; i < length && ok; i = i + 1 {
+        ci := raw::load(classes.clone(), 8 * i)
+        for j := i.clone(); j < length; j = j + 1 {
+            cj       := raw::load(classes.clone(), 8 * j)
+            expected := if ci == cj { 0 } else { -1 }
+            rev      := if expected == 0 { 0 } else { 1 }
+            if cmp_at(cmp_fn.clone(), sorted.clone(), i.clone(), j.clone(), out_buf.clone()) !=
+                    expected {
+                ok = false
+                break
+            }
+            if i != j {
+                if cmp_at(cmp_fn.clone(), sorted.clone(), j.clone(), i.clone(), out_buf.clone()) !=
+                        rev {
+                    ok = false
+                    break
+                }
+            }
+        }
+    }
+    raw::free(classes, 8 * length)
+    raw::free(out_buf, 16)
+    if !ok {
+        raw::release(tag_list, sorted)
+        return tag_err, message("sort comparator does not define a consistent ordering")
+    }
+    final_obj := sorted
+    if packed {
+        final_obj = new_byte_list(length.clone())
+        for i := 0; i < length; i = i + 1 {
+            raw::store_byte(final_obj.clone(), 32 + i, value_payload(sorted.clone(), 32 + 16 * i))
+        }
+        raw::store(final_obj.clone(), 8, length)
+        raw::release(tag_list, sorted)
+    }
+    old_obj := raw::load(cell.clone(), 8)
+    raw::release(tag_list, old_obj)
+    raw::store(cell, 8, final_obj)
+    return tag_err, 0
+}
+
+func spin_lock(address: int) {
+    for raw::atomic_swap(address.clone(), 1) != 0 {
+        for raw::atomic_load(address.clone()) != 0 {
+        }
+    }
+}
+
+func spin_unlock(address: int) {
+    raw::atomic_store(address, 0)
+}
+
+# Check iteratively whether a value contains any tag_ref borrow.
+func contains_reference(tag: int, payload: int) bool {
+    if tag == tag_ref { return true }
+    if tag < tag_tuple || tag > tag_opt { return false }
+    work := stack()
+    push(work.clone(), tag)
+    push(work.clone(), payload)
+    found := false
+    for depth(work.clone()) > 0 {
+        p := pop(work.clone())
+        t := pop(work.clone())
+        if t == tag_ref {
+            found = true
+            break
+        }
+        if t < tag_tuple || t > tag_opt || p == 0 { continue }
+        if t == tag_list && raw::load(p.clone(), 24) == 1 { continue }
+        start := values_start(t.clone())
+        count := values_count(t, p.clone())
+        for i := 0; i < count; i = i + 1 {
+            off := start + 16 * i
+            push(work.clone(), value_tag(p.clone(), off.clone()))
+            push(work.clone(), value_payload(p.clone(), off))
+        }
+    }
+    drop_stack(work)
+    return found
+}
+
+# Channel object layout (96 bytes):
+#   +0 refcount, +8 lock, +16 seq (futex word), +24 capacity, +32 closed,
+#   +40 waiting, +48 def_tag, +56 def_pay, +64 items_ptr, +72 items_cap,
+#   +80 head, +88 count.
+func channel_new(cap_tag: int, cap: int, def_tag: int, def_pay: int) (int, int) {
+    capacity  := check_index(cap_tag, cap)
+    items_cap := if capacity > 0 { capacity.clone() } else { 1 }
+    obj       := raw::alloc(96)
+    items     := raw::alloc(16 * items_cap.clone())
+    raw::retain(def_tag.clone(), def_pay.clone())
+    raw::store(obj.clone(), 0, 1)
+    raw::store(obj.clone(), 8, 0)
+    raw::store(obj.clone(), 16, 0)
+    raw::store(obj.clone(), 24, capacity)
+    raw::store(obj.clone(), 32, 0)
+    raw::store(obj.clone(), 40, 0)
+    raw::store(obj.clone(), 48, def_tag)
+    raw::store(obj.clone(), 56, def_pay)
+    raw::store(obj.clone(), 64, items)
+    raw::store(obj.clone(), 72, items_cap)
+    raw::store(obj.clone(), 80, 0)
+    raw::store(obj.clone(), 88, 0)
+    return tag_channel, obj
+}
+
+func channel_notify(ch: int) {
+    next := (raw::load(ch.clone(), 16) + 1) % 2147483647
+    raw::atomic_store(ch.clone() + 16, next)
+    futex_wake_all(ch + 16)
+}
+
+func channel_send(ch_tag: int, ch: int, val_tag: int, val_pay: int) (int, int) {
+    if ch_tag != tag_channel { raw::fault("unsupported method send") }
+    if contains_reference(val_tag.clone(), val_pay.clone()) {
+        return tag_err, message("a borrow cannot cross a channel")
+    }
+    spin_lock(ch.clone() + 8)
+    for raw::load(ch.clone(), 32) == 0 {
+        cap     := raw::load(ch.clone(), 24)
+        waiting := raw::load(ch.clone(), 40)
+        count   := raw::load(ch.clone(), 88)
+        ready   := if cap == 0 { waiting > 0 && count == 0 } else { count < cap }
+        if ready {
+            items     := raw::load(ch.clone(), 64)
+            items_cap := raw::load(ch.clone(), 72)
+            head      := raw::load(ch.clone(), 80)
+            pos       := (head + count.clone()) % items_cap
+            raw::retain(val_tag.clone(), val_pay.clone())
+            raw::store(items.clone(), 16 * pos.clone(), val_tag)
+            raw::store(items, 16 * pos + 8, val_pay)
+            raw::store(ch.clone(), 88, count + 1)
+            next := (raw::load(ch.clone(), 16) + 1) % 2147483647
+            raw::atomic_store(ch.clone() + 16, next)
+            spin_unlock(ch.clone() + 8)
+            futex_wake_all(ch + 16)
+            return tag_err, 0
+        }
+        seq := raw::load(ch.clone(), 16)
+        spin_unlock(ch.clone() + 8)
+        futex_wait(ch.clone() + 16, seq)
+        spin_lock(ch.clone() + 8)
+    }
+    spin_unlock(ch + 8)
+    return tag_err, message("send on closed channel")
+}
+
+func channel_pop(ch: int) (bool, int, int) {
+    spin_lock(ch.clone() + 8)
+    raw::store(ch.clone(), 40, raw::load(ch.clone(), 40) + 1)
+    next := (raw::load(ch.clone(), 16) + 1) % 2147483647
+    raw::atomic_store(ch.clone() + 16, next)
+    futex_wake_all(ch.clone() + 16)
+    for raw::load(ch.clone(), 88) == 0 && raw::load(ch.clone(), 32) == 0 {
+        seq := raw::load(ch.clone(), 16)
+        spin_unlock(ch.clone() + 8)
+        futex_wait(ch.clone() + 16, seq)
+        spin_lock(ch.clone() + 8)
+    }
+    raw::store(ch.clone(), 40, raw::load(ch.clone(), 40) - 1)
+    count := raw::load(ch.clone(), 88)
+    if count > 0 {
+        items     := raw::load(ch.clone(), 64)
+        items_cap := raw::load(ch.clone(), 72)
+        head      := raw::load(ch.clone(), 80)
+        vt        := raw::load(items.clone(), 16 * head.clone())
+        vp        := raw::load(items, 16 * head.clone() + 8)
+        raw::store(ch.clone(), 80, (head + 1) % items_cap)
+        raw::store(ch.clone(), 88, count - 1)
+        next2 := (raw::load(ch.clone(), 16) + 1) % 2147483647
+        raw::atomic_store(ch.clone() + 16, next2)
+        spin_unlock(ch.clone() + 8)
+        futex_wake_all(ch + 16)
+        return true, vt, vp
+    }
+    spin_unlock(ch + 8)
+    return false, tag_unit, 0
+}
+
+func channel_recv(ch_tag: int, ch: int) (int, int, int, int) {
+    if ch_tag != tag_channel { raw::fault("unsupported method recv") }
+    got, vt, vp := channel_pop(ch.clone())
+    if got { return vt, vp, tag_err, 0 }
+    dt := raw::load(ch.clone(), 48)
+    dp := raw::load(ch, 56)
+    raw::retain(dt.clone(), dp.clone())
+    return dt, dp, tag_err, message("receive on closed channel")
+}
+
+func channel_iter_next(ch_tag: int, ch: int) (int, int, int, int) {
+    if ch_tag != tag_channel { raw::fault("cannot range over this value") }
+    got, vt, vp := channel_pop(ch)
+    if got { return tag_bool, 1, vt, vp }
+    return tag_bool, 0, tag_unit, 0
+}
+
+func channel_close(ch_tag: int, ch: int) (int, int) {
+    if ch_tag != tag_channel { raw::fault("unsupported method close") }
+    spin_lock(ch.clone() + 8)
+    if raw::load(ch.clone(), 32) != 0 {
+        spin_unlock(ch + 8)
+        return tag_err, message("channel is already closed")
+    }
+    raw::store(ch.clone(), 32, 1)
+    next := (raw::load(ch.clone(), 16) + 1) % 2147483647
+    raw::atomic_store(ch.clone() + 16, next)
+    spin_unlock(ch.clone() + 8)
+    futex_wake_all(ch + 16)
+    return tag_err, 0
+}
+
+func channel_open(ch_tag: int, ch: int) (int, int) {
+    if ch_tag != tag_channel { raw::fault("unsupported method open") }
+    spin_lock(ch.clone() + 8)
+    closed := raw::load(ch.clone(), 32)
+    spin_unlock(ch + 8)
+    return tag_bool, if closed == 0 { 1 } else { 0 }
+}
+
+func channel_len(ch_tag: int, ch: int) (int, int) {
+    if ch_tag != tag_channel { raw::fault("unsupported method len") }
+    spin_lock(ch.clone() + 8)
+    count := raw::load(ch.clone(), 88)
+    spin_unlock(ch + 8)
+    return tag_int, count
+}
+
+# Thread object layout (96 bytes):
+#   +0 refcount, +8 joined_flag, +16 done_futex, +24 fn_addr, +32 args_buf,
+#   +40 arg_count, +48 mode (0=Void,1=Fallible,2=Value,3=FalliblePair),
+#   +56 def_tag, +64 def_pay, +72 res_buf (32 bytes), +80 stack_base, +88 spawn_errno.
+func thread_entry(state_ptr: int) int {
+    fn_addr   := raw::load(state_ptr.clone(), 24)
+    args_buf  := raw::load(state_ptr.clone(), 32)
+    arg_count := raw::load(state_ptr.clone(), 40)
+    mode      := raw::load(state_ptr.clone(), 48)
+    res_buf   := raw::load(state_ptr.clone(), 72)
+    res_count := 0
+    if mode == 1 || mode == 2 { res_count = 1 }
+    if mode == 3 { res_count = 2 }
+    raw::call_thread_fn(fn_addr, args_buf, arg_count, res_buf, res_count)
+    raw::atomic_store(state_ptr.clone() + 16, 1)
+    futex_wake_all(state_ptr.clone() + 16)
+    raw::release(tag_thread, state_ptr)
+    return 0
+}
+
+func thread_spawn(
+    fn_tag:    int,
+    fn_addr:   int,
+    args_tag:  int,
+    args_list: int,
+    mode_tag:  int,
+    mode:      int,
+    def_tag:   int,
+    def_pay:   int
+) (int, int) {
+    if fn_tag != tag_fn { raw::fault("spawn requires a callable function") }
+    arg_count := raw::load(args_list.clone(), 8)
+    for i := 0; i < arg_count; i = i + 1 {
+        if contains_reference(value_tag(args_list.clone(), 32 + 16 * i),
+                value_payload(args_list.clone(), 32 + 16 * i)) {
+            raw::fault("a borrow cannot cross a thread boundary")
+        }
+    }
+    args_buf := raw::alloc(16 * (arg_count.clone() + 1))
+    for i := 0; i < arg_count; i = i + 1 {
+        at := value_tag(args_list.clone(), 32 + 16 * i)
+        ap := value_payload(args_list.clone(), 32 + 16 * i)
+        raw::retain(at.clone(), ap.clone())
+        raw::store(args_buf.clone(), 16 * i, at)
+        raw::store(args_buf.clone(), 16 * i + 8, ap)
+    }
+    res_buf := raw::alloc(32)
+    raw::store(res_buf.clone(), 0, 0)
+    raw::store(res_buf.clone(), 8, 0)
+    raw::store(res_buf.clone(), 16, 0)
+    raw::store(res_buf.clone(), 24, 0)
+    stack_base := os_alloc_stack(thread_stack_size)
+    obj        := raw::alloc(96)
+    raw::retain(def_tag.clone(), def_pay.clone())
+    raw::store(obj.clone(), 0, 2)
+    raw::store(obj.clone(), 8, 0)
+    raw::store(obj.clone(), 16, 0)
+    raw::store(obj.clone(), 24, fn_addr)
+    raw::store(obj.clone(), 32, args_buf)
+    raw::store(obj.clone(), 40, arg_count)
+    raw::store(obj.clone(), 48, mode)
+    raw::store(obj.clone(), 56, def_tag)
+    raw::store(obj.clone(), 64, def_pay)
+    raw::store(obj.clone(), 72, res_buf)
+    raw::store(obj.clone(), 80, if stack_base < 0 { 0 } else { stack_base.clone() })
+    raw::store(obj.clone(), 88, 0)
+    if stack_base < 0 {
+        raw::store(obj.clone(), 0, 1)
+        raw::store(obj.clone(), 88, stack_base)
+        return tag_thread, obj
+    }
+    tid := raw::spawn_thread(stack_base + thread_stack_size, raw::thread_entry_addr(), obj.clone())
+    if tid < 0 {
+        raw::store(obj.clone(), 0, 1)
+        raw::store(obj.clone(), 88, tid)
+    }
+    return tag_thread, obj
+}
+
+func thread_wait(th: int) int {
+    spawn_err := raw::load(th.clone(), 88)
+    if spawn_err < 0 { return os_error(spawn_err) }
+    for raw::atomic_load(th.clone() + 16) == 0 {
+        futex_wait(th.clone() + 16, 0)
+    }
+    return 0
+}
+
+func thread_join_err(th_tag: int, th: int) (int, int) {
+    if th_tag != tag_thread { raw::fault("unsupported method join") }
+    if raw::atomic_swap(th.clone() + 8, 1) != 0 {
+        return tag_err, message("thread has already been joined")
+    }
+    wait_err := thread_wait(th.clone())
+    if wait_err != 0 { return tag_err, wait_err }
+    mode := raw::load(th.clone(), 48)
+    if mode == 0 { return tag_err, 0 }
+    res_buf := raw::load(th, 72)
+    rt      := raw::load(res_buf.clone(), 0)
+    rp      := raw::load(res_buf, 8)
+    if contains_reference(rt.clone(), rp.clone()) {
+        return tag_err, message("a borrow cannot cross a thread boundary")
+    }
+    raw::retain(rt.clone(), rp.clone())
+    return rt, rp
+}
+
+func thread_join_val(th_tag: int, th: int) (int, int, int, int) {
+    if th_tag != tag_thread { raw::fault("unsupported method join") }
+    dt := raw::load(th.clone(), 56)
+    dp := raw::load(th.clone(), 64)
+    if raw::atomic_swap(th.clone() + 8, 1) != 0 {
+        raw::retain(dt.clone(), dp.clone())
+        return dt, dp, tag_err, message("thread has already been joined")
+    }
+    wait_err := thread_wait(th.clone())
+    if wait_err != 0 {
+        raw::retain(dt.clone(), dp.clone())
+        return dt, dp, tag_err, wait_err
+    }
+    mode    := raw::load(th.clone(), 48)
+    res_buf := raw::load(th.clone(), 72)
+    t0      := raw::load(res_buf.clone(), 0)
+    p0      := raw::load(res_buf.clone(), 8)
+    if contains_reference(t0.clone(), p0.clone()) {
+        raw::retain(dt.clone(), dp.clone())
+        return dt, dp, tag_err, message("a borrow cannot cross a thread boundary")
+    }
+    if mode == 2 {
+        raw::retain(t0.clone(), p0.clone())
+        return t0, p0, tag_err, 0
+    }
+    t1 := raw::load(res_buf.clone(), 16)
+    p1 := raw::load(res_buf, 24)
+    if contains_reference(t1.clone(), p1.clone()) {
+        raw::retain(dt.clone(), dp.clone())
+        return dt, dp, tag_err, message("a borrow cannot cross a thread boundary")
+    }
+    raw::retain(t0.clone(), p0.clone())
+    raw::retain(t1.clone(), p1.clone())
+    return t0, p0, t1, p1
+}
+
+# Destructor invoked by rt.release when a channel or thread refcount hits 0.
+func drop_sync(tag_word: int, obj: int) int {
+    if tag_word == tag_channel {
+        raw::release(raw::load(obj.clone(), 48), raw::load(obj.clone(), 56))
+        items     := raw::load(obj.clone(), 64)
+        items_cap := raw::load(obj.clone(), 72)
+        head      := raw::load(obj.clone(), 80)
+        count     := raw::load(obj.clone(), 88)
+        for i := 0; i < count; i = i + 1 {
+            pos := (head.clone() + i) % items_cap.clone()
+            raw::release(raw::load(items.clone(), 16 * pos.clone()), raw::load(items.clone(), 16 *
+                    pos + 8))
+        }
+        raw::free(items, 16 * items_cap)
+        raw::free(obj, 96)
+        return 0
+    }
+    if tag_word == tag_thread {
+        raw::release(raw::load(obj.clone(), 56), raw::load(obj.clone(), 64))
+        args_buf  := raw::load(obj.clone(), 32)
+        arg_count := raw::load(obj.clone(), 40)
+        for i := 0; i < arg_count; i = i + 1 {
+            raw::release(raw::load(args_buf.clone(), 16 * i), raw::load(args_buf.clone(), 16 * i +
+                    8))
+        }
+        raw::free(args_buf, 16 * (arg_count + 1))
+        res_buf := raw::load(obj.clone(), 72)
+        mode    := raw::load(obj.clone(), 48)
+        if mode == 1 || mode == 2 || mode == 3 {
+            raw::release(raw::load(res_buf.clone(), 0), raw::load(res_buf.clone(), 8))
+        }
+        if mode == 3 {
+            raw::release(raw::load(res_buf.clone(), 16), raw::load(res_buf.clone(), 24))
+        }
+        raw::free(res_buf, 32)
+        raw::free(obj, 96)
+    }
+    return 0
+}
+
+func hash_str256(tag: int, payload: int) (int, int) {
+    length := str_len(payload.clone())
+    state  := raw::alloc(32)
+    raw::store(state.clone(), 0, 1732584193)
+    raw::store(state.clone(), 8, 4023233417)
+    raw::store(state.clone(), 16, 2562383102)
+    raw::store(state.clone(), 24, 271733878)
+    raw::hash_buf256(payload + 16, length.clone(), state.clone())
+    out := raw::alloc(64)
+    hex := raw::word("0123456789abcdef")
+    for lane := 0; lane < 4; lane = lane + 1 {
+        w := raw::load(state.clone(), lane.clone() * 8)
+        if lane == 0 { w = raw::bit_xor(w, length.clone()) }
+        for nib := 0; nib < 16; nib = nib + 1 {
+            d := raw::bit_and(raw::bit_shr(w.clone(), (15 - nib.clone()) * 4), 15)
+            raw::store_byte(out.clone(), lane.clone() * 16 + nib, raw::load_byte(hex.clone() + 16,
+                    d))
+        }
+    }
+    raw::free(state, 32)
+    obj := str_from(out.clone(), 64)
+    raw::free(out, 64)
+    return tag_str, obj
+}

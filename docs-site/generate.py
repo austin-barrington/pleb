@@ -1,0 +1,641 @@
+#!/usr/bin/env python3
+"""Single-source-of-truth Odin-style documentation & LLM brief generator (Track 5).
+
+    python3 docs-site/generate.py [--pleb /path/to/pleb] [--out docs-site/dist]
+
+Generates:
+  Human site (Odin-inspired dark slate/indigo theme):
+    /index.html, /docs/index.html     - Language hub, Getting Started, Guide, Soundness & Benchmarks
+    /docs/errors/index.html           - Interactive searchable error/warning matrix (E001-E306, W101-W105)
+    /docs/guide/index.html            - Rendered GUIDE.md
+    /docs/spec/index.html             - Rendered SPEC.md + GRAMMAR.md + FMT.md
+    /docs/benchmarks/index.html       - Rendered docs/BENCHMARKS.md
+    /pkg/index.html                   - 3-column Odin-style package portal with instant `/` fuzzy search
+    /pkg/<slug>/index.html            - Per-module 3-column docs with Types/Constants/Functions/Laws & Verified Law Badges
+  Machine / LLM endpoints (strict token budgets):
+    /llms.txt                         - Root LLM index
+    /llm/lang-brief.md                - <= 1,500 tokens complete language + pitfall brief
+    /llm/std-index.md                 - <= 800 tokens 56-module index
+    /llm/pkg/<slug>.md                - Per-module compact markdown API + laws
+    /llm/errors.json                  - Machine-readable JSON error & warning catalog
+    /llm/full-brief.md                - Single-file combined brief for large-context sessions
+"""
+import argparse
+import html
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def mod_slug(mod_name: str) -> str:
+    return mod_name.replace("/", "-")
+
+
+def parse_errors_md(path: Path) -> list[dict]:
+    rows = []
+    category = ""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("## "):
+            category = line[3:].strip()
+        elif line.startswith("| E") or line.startswith("| W"):
+            parts = [p.strip() for p in line.strip("|").split("|")]
+            if len(parts) >= 4:
+                rows.append({
+                    "code": parts[0],
+                    "category": category,
+                    "name": parts[1],
+                    "message": parts[2].strip("`"),
+                    "suggestion": parts[3],
+                })
+    # Append W101-W105 lint warnings from FMT.md / compiler/lint.pleb
+    lint_warnings = [
+        ("W101", "W1xx — lint warnings", "non-snake function name", "function name is not snake_case", "rename function to snake_case"),
+        ("W102", "W1xx — lint warnings", "non-Pascal type name", "struct or choice name is not PascalCase", "rename type to PascalCase"),
+        ("W103", "W1xx — lint warnings", "non-snake variable name", "local or parameter name is not snake_case", "rename local variable to snake_case"),
+        ("W104", "W1xx — lint warnings", "non-snake constant name", "const name is not snake_case", "rename constant to snake_case"),
+        ("W105", "W1xx — lint warnings", "unused import", "imported module is never referenced", "remove unused import"),
+    ]
+    existing = {r["code"] for r in rows}
+    for code, cat, name, msg, sug in lint_warnings:
+        if code not in existing:
+            rows.append({"code": code, "category": cat, "name": name, "message": msg, "suggestion": sug})
+    return rows
+
+
+def md_to_html(md_text: str) -> str:
+    lines = md_text.splitlines()
+    out = []
+    in_code = False
+    code_lang = ""
+    code_buf = []
+    in_ul = False
+    in_table = False
+
+    def flush_list():
+        nonlocal in_ul
+        if in_ul:
+            out.append("</ul>")
+            in_ul = False
+
+    def flush_table():
+        nonlocal in_table
+        if in_table:
+            out.append("</tbody></table>")
+            in_table = False
+
+    def inline_fmt(s: str) -> str:
+        esc = html.escape(s)
+        esc = re.sub(r"`([^`]+)`", r"<code>\1</code>", esc)
+        esc = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", esc)
+        esc = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", esc)
+        return esc
+
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        if ln.startswith("```"):
+            flush_list()
+            flush_table()
+            if not in_code:
+                in_code = True
+                code_lang = ln[3:].strip()
+                code_buf = []
+            else:
+                cls = f' class="lang-{html.escape(code_lang)}"' if code_lang else ""
+                out.append(f"<pre><code{cls}>{html.escape(chr(10).join(code_buf))}</code></pre>")
+                in_code = False
+            i += 1
+            continue
+        if in_code:
+            code_buf.append(ln)
+            i += 1
+            continue
+        if ln.startswith("|") and "|" in ln[1:]:
+            flush_list()
+            cells = [c.strip() for c in ln.strip("|").split("|")]
+            if not in_table:
+                in_table = True
+                out.append("<table><thead><tr>" + "".join(f"<th>{inline_fmt(c)}</th>" for c in cells) + "</tr></thead><tbody>")
+                if i + 1 < len(lines) and set(lines[i + 1].replace("|", "").replace("-", "").replace(":", "").strip()) == set():
+                    i += 1
+            else:
+                out.append("<tr>" + "".join(f"<td>{inline_fmt(c)}</td>" for c in cells) + "</tr>")
+            i += 1
+            continue
+        flush_table()
+        if ln.startswith("# "):
+            flush_list()
+            out.append(f"<h1>{inline_fmt(ln[2:])}</h1>")
+        elif ln.startswith("## "):
+            flush_list()
+            hid = re.sub(r"[^a-z0-9]+", "-", ln[3:].lower()).strip("-")
+            out.append(f'<h2 id="{hid}">{inline_fmt(ln[3:])}</h2>')
+        elif ln.startswith("### "):
+            flush_list()
+            hid = re.sub(r"[^a-z0-9]+", "-", ln[4:].lower()).strip("-")
+            out.append(f'<h3 id="{hid}">{inline_fmt(ln[4:])}</h3>')
+        elif ln.startswith("- ") or ln.startswith("* "):
+            if not in_ul:
+                out.append("<ul>")
+                in_ul = True
+            out.append(f"<li>{inline_fmt(ln[2:])}</li>")
+        elif ln.strip() == "":
+            flush_list()
+        else:
+            flush_list()
+            out.append(f"<p>{inline_fmt(ln)}</p>")
+        i += 1
+    flush_list()
+    flush_table()
+    return "\n".join(out)
+
+
+CSS = """
+:root {
+  --bg: #0e1117; --bg-panel: #151a23; --bg-code: #1b2230;
+  --border: #263042; --text: #e6edf3; --muted: #8b949e;
+  --accent: #6c8cff; --accent-soft: #1f2b4d; --green: #3fb950;
+  --green-soft: #122a1c; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.6 system-ui, -apple-system, sans-serif; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+header.topbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 20px; padding: 12px 24px; background: var(--bg-panel); border-bottom: 1px solid var(--border); }
+header.topbar .brand { font-weight: 700; font-size: 18px; color: #fff; letter-spacing: 0.4px; }
+header.topbar nav { display: flex; gap: 16px; flex-wrap: wrap; }
+header.topbar .spacer { flex: 1; }
+header.topbar input.search { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; width: 240px; }
+.layout-3col { display: grid; grid-template-columns: 260px minmax(0, 1fr) 230px; min-height: calc(100vh - 53px); }
+.sidebar-left { background: var(--bg-panel); border-right: 1px solid var(--border); padding: 16px; overflow-y: auto; max-height: calc(100vh - 53px); position: sticky; top: 53px; }
+.sidebar-right { border-left: 1px solid var(--border); padding: 16px; overflow-y: auto; max-height: calc(100vh - 53px); position: sticky; top: 53px; font-size: 13px; }
+.main-content { padding: 28px 36px; max-width: 960px; }
+.container { max-width: 1080px; margin: 0 auto; padding: 28px 24px; }
+.pkg-link { display: flex; justify-content: space-between; align-items: center; padding: 5px 8px; border-radius: 5px; font-family: var(--mono); font-size: 13px; color: var(--text); }
+.pkg-link:hover, .pkg-link.active { background: var(--accent-soft); text-decoration: none; }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-family: var(--mono); }
+.badge-law { background: var(--green-soft); color: var(--green); border: 1px solid #245735; }
+.badge-kind { background: var(--accent-soft); color: var(--accent); margin-right: 8px; }
+.card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; margin: 18px 0; }
+.card { background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+.decl { border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; margin: 12px 0; background: var(--bg-panel); }
+.decl-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.decl-line { color: var(--muted); font-family: var(--mono); font-size: 12px; }
+pre { background: var(--bg-code); border: 1px solid var(--border); border-radius: 6px; padding: 12px 14px; overflow-x: auto; font-family: var(--mono); font-size: 13px; line-height: 1.5; }
+code { font-family: var(--mono); font-size: 13px; background: var(--bg-code); padding: 1px 5px; border-radius: 4px; }
+pre code { background: none; padding: 0; }
+table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 14px; }
+th, td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; }
+th { background: var(--bg-panel); }
+.outline-group { margin-bottom: 12px; }
+.outline-group h4 { margin: 0 0 6px; color: var(--muted); text-transform: uppercase; font-size: 11px; letter-spacing: 0.7px; }
+.outline-group a { display: block; padding: 2px 0; font-family: var(--mono); color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 1024px) { .layout-3col { grid-template-columns: 220px 1fr; } .sidebar-right { display: none; } }
+"""
+
+SEARCH_JS = """
+document.addEventListener("keydown", function(e) {
+  if (e.key === "/" && document.activeElement.tagName !== "INPUT") {
+    var box = document.getElementById("quick-search");
+    if (box) { e.preventDefault(); box.focus(); }
+  }
+});
+function filterItems(inputId, selector) {
+  var q = (document.getElementById(inputId).value || "").toLowerCase().trim();
+  document.querySelectorAll(selector).forEach(function(el) {
+    var hay = (el.getAttribute("data-search") || el.textContent).toLowerCase();
+    el.style.display = (!q || hay.indexOf(q) >= 0) ? "" : "none";
+  });
+}
+"""
+
+
+def page_shell(title: str, root_rel: str, body: str, active_nav: str = "") -> str:
+    def nav_link(href: str, label: str, key: str) -> str:
+        style = ' style="color:#fff;font-weight:600"' if active_nav == key else ""
+        return f'<a href="{root_rel}{href}"{style}>{label}</a>'
+
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{html.escape(title)} — Pleb</title>
+<style>{CSS}</style>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="{root_rel}index.html">Pleb</a>
+  <nav>
+    {nav_link("docs/index.html", "Docs", "docs")}
+    {nav_link("docs/guide/index.html", "Guide", "guide")}
+    {nav_link("docs/laws/index.html", "Laws", "laws")}
+    {nav_link("pkg/index.html", "Packages", "pkg")}
+    {nav_link("docs/errors/index.html", "Errors", "errors")}
+    {nav_link("docs/benchmarks/index.html", "Benchmarks", "benchmarks")}
+    <a href="{root_rel}llms.txt">llms.txt</a>
+  </nav>
+  <span class="spacer"></span>
+  <input id="quick-search" class="search" type="search" placeholder="Search (press /)..." oninput="filterItems('quick-search', '.searchable')">
+</header>
+{body}
+<script>{SEARCH_JS}</script>
+</body>
+</html>
+"""
+
+
+LANG_BRIEF_MD = """# Pleb Language Brief (LLM Reference)
+
+Pleb is a statically-typed, self-hosted systems/app language: Go-like syntax, Rust-style borrow checking with CoW value semantics, total `err` channel (S4), acyclic call graph (no recursion, S3), canonical `pleb fmt` (S7), and Lean `4.34.0`-replayed `law`/`proof` blocks.
+
+## Types & Literals
+- Primitives: `int` (arbitrary precision, i64 fast path), `float` (f64), `bool`, `byte` (`0x00`..`0xff`), `str` (UTF-8), `err` (`noerr`, `error("fmt %s %d", a, b)`).
+- String escapes: ONLY `\"` and `\\`. NEVER write `\n`, `\r`, `\t` in string literals (raises `E302`); use `str::newline()`, `str::cr()`, `str::tab()`, or byte literals `0x0a`/`0x0d`/`0x09`.
+- Containers (no user generics): `list<T>`, `map<K, V>`, `opt<T>` (`opt.none`, `opt.some(v)`), `channel<T>`, `handle<T>`.
+- Map literal requires explicit type: `m := map<str, int>{"a": 1}`. Empty typed container: `xs: list<int>`.
+- User types: `type Alias = T`, `struct S { f: T, }`, `choice C { v1, v2(int), }`. No `&`/`&mut` inside structs (`E033`) or returns (`E034`).
+- Match `choice` with expression-only `case x { v1 => expr1, v2(n) => expr2 }` (arms are expressions, NOT `{ stmt }` blocks).
+
+## Ownership, Borrowing & S4 Errors
+- Move by default; call `.clone()` to retain a value across a move (`E038`).
+- Cannot borrow a temporary (`&[1]`, `&s.bytes()` raises `E035`): bind to a local variable first.
+- Cannot simultaneously borrow `&mut xs` and `&xs` (`xs.push(xs[i].clone())` raises `E032`): bind `v := xs[i].clone()` then `xs.push(v)`.
+- Option narrowing (`E001`): always access `.value` inside `if o.is_some { v := o.value ... }` (bind once, never combine with `&&`, never access after early `if !o.is_some { return }`).
+- Total error channel (`E005`): every `err` variable MUST be compared directly against `noerr` (`e != noerr` / `e == noerr`) or returned from the same block. Never ignore an `err` or combine two `err` checks with `||` in a way that short-circuits checking the second.
+- Division/modulo (`E014`): divisor must be a nonzero literal or a bare local variable guarded by `if d == 0 { ... }`.
+- No recursion (`E106`): use `for` loops (`for i := 0; i < n; i = i + 1`, `for cond`, `for`, `for x in xs`).
+- Anonymous functions `func(x: int) int { return x + 1 }` cannot capture outer variables.
+
+## Laws & Proofs
+- Only loop-free functions without `map` types can appear in `law` (`E209`/`E208`).
+- Test-like form: `law name(x: int) { pred(x) }` (optional `proof { auto }` synthesizes explicit `case`/`cases`/`done` certificates replayed by Lean `4.34.0`).
+- Explicit form: `case <bool_cond> { ... }`, `cases <var> { case <ctor> { ... } }`, `induct <var> { ... }` with `ih(...)`. Match exact guard shapes (`< 1` vs `>= 1`).
+- `pleb test` reports `PROVED` laws and `PASS`/`FAIL` runtime `test_*` functions together.
+
+## Minimal Working Example
+
+```pleb
+import std/io
+
+func clamp_nonneg(x: int) int {
+    if x < 0 { return 0 }
+    return x
+}
+
+law clamp_nonneg_ge_zero(x: int) {
+    clamp_nonneg(x) >= 0
+}
+
+func main() err {
+    return io::print("ok " + clamp_nonneg(-5).to_str())
+}
+```
+
+## CLI & Modules (`pleb.toml` v2)
+- `pleb check [--lint|--certificates|--std]`, `pleb build [-O0|-O1|-O2]`, `pleb run`, `pleb test`, `pleb fmt`, `pleb doc [--format json --std]`.
+- `pleb init <module>`, `pleb get <mod>@<ver>`, `pleb mod {tidy,verify,vendor,graph,why}`.
+"""
+
+
+def build_std_index_md(modules: list[dict]) -> str:
+    short_desc = {
+        "std": "prelude",
+        "std/io": "files/stdio",
+        "std/process": "args/exec/exit",
+        "std/list": "list helpers",
+        "std/map": "map helpers",
+        "std/sync": "chan/spawn/Mutex/WG/Sem/Once",
+        "std/hash": "fast hashing",
+        "std/math/bits": "bitwise/rot/clz",
+        "std/unicode": "rune classes",
+        "std/utf8": "UTF-8 codec",
+        "std/bytes": "byte buffers",
+        "std/str": "strings/Builder",
+        "std/json": "JSON codec",
+        "std/sort": "sort/bsearch",
+        "std/slices": "slice utils",
+        "std/maps": "map utils",
+        "std/heap": "MinHeap/PQ",
+        "std/strconv": "int/float/bool parse",
+        "std/flag": "CLI flags",
+        "std/time": "Instant/RFC3339/sleep",
+        "std/fmt": "format/pad/hex",
+        "std/path": "POSIX paths/glob",
+        "std/os": "fd/stat/walk/env/pid",
+        "std/bufio": "buffered Reader/Writer",
+        "std/log": "structured logger",
+        "std/math": "IEEE754 trig/exp/sqrt",
+        "std/math/rand": "deterministic RNG",
+        "std/encoding/binary": "LE/BE/varint",
+        "std/encoding/hex": "hex codec",
+        "std/encoding/base64": "base64/URL codec",
+        "std/encoding/csv": "RFC4180 CSV",
+        "std/encoding/toml": "TOML codec",
+        "std/encoding/json": "typed JSON helpers",
+        "std/compress/zlib": "RFC1950 zlib",
+        "std/compress/flate": "RFC1951 DEFLATE",
+        "std/compress/gzip": "RFC1952 gzip/CRC32",
+        "std/archive/tar": "USTAR/PAX tar",
+        "std/archive/zip": "PKZIP archive",
+        "std/crypto/rand": "CSPRNG",
+        "std/crypto/sha256": "SHA-256",
+        "std/crypto/sha512": "SHA-512",
+        "std/crypto/hmac": "HMAC/HKDF",
+        "std/crypto/aes": "AES-128/256-GCM",
+        "std/crypto/chacha20": "ChaCha20-Poly1305",
+        "std/crypto/ed25519": "Ed25519/X25519",
+        "std/net": "TCP/UDP/Unix/poll/epoll",
+        "std/net/url": "RFC3986 URL",
+        "std/crypto/tls": "TLS 1.3 handshake",
+        "std/net/http": "HTTP/1.1 client/server/SSE",
+        "std/regexp": "Thompson NFA regex",
+        "std/html": "HTML escape/strip",
+        "std/template": "auto-escaped templates",
+        "std/testing": "test assertions/bench",
+        "std/image": "RGBA canvas/draw",
+        "std/image/png": "PNG codec",
+        "std/window": "X11/headless framebuffer",
+    }
+    lines = ["# Pleb Stdlib Index (56 modules; [N]=Lean laws)", ""]
+    for m in modules:
+        name = m["module"]
+        ln = len(m["laws"])
+        desc = short_desc.get(name, "module")
+        tag = f" [{ln}]" if ln else ""
+        lines.append(f"{name}{tag}: {desc}")
+    return "\n".join(lines) + "\n"
+
+
+def build_pkg_md(mod: dict) -> str:
+    name = mod["module"]
+    lines = [f"# `{name}`", ""]
+    if mod["summary"]:
+        lines.append(mod["summary"])
+        lines.append("")
+    if mod["laws"]:
+        lines.append(f"Verified laws (Lean 4.34.0 replayed): **{len(mod['laws'])}**")
+        lines.append("")
+    if mod["types"]:
+        lines.append("## Types")
+        for t in mod["types"]:
+            lines.append(f"- `{t['kind']} {t['name']}` (L{t['line']}): {t['doc'].splitlines()[0] if t['doc'] else ''}")
+        lines.append("")
+    if mod["functions"]:
+        lines.append("## Functions")
+        for f in mod["functions"]:
+            doc1 = f["doc"].splitlines()[0] if f["doc"] else ""
+            lines.append(f"- `{f['signature']}`" + (f" — {doc1}" if doc1 else ""))
+        lines.append("")
+    if mod["laws"]:
+        lines.append("## Verified Laws")
+        for lw in mod["laws"]:
+            lines.append(f"- `law {lw['name']}` (L{lw['line']})")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def render_pkg_sidebar(modules: list[dict], active_mod: str, root_rel: str) -> str:
+    items = []
+    for m in modules:
+        name = m["module"]
+        slug = mod_slug(name)
+        cls = "pkg-link searchable active" if name == active_mod else "pkg-link searchable"
+        ln = len(m["laws"])
+        badge = f'<span class="badge badge-law">{ln}</span>' if ln else ""
+        items.append(
+            f'<a class="{cls}" data-search="{html.escape(name)}" href="{root_rel}pkg/{slug}/index.html">'
+            f'<span>{html.escape(name)}</span>{badge}</a>'
+        )
+    return '<aside class="sidebar-left"><h3 style="margin-top:0">Packages (56)</h3>' + "\n".join(items) + "</aside>"
+
+
+def render_pkg_page(mod: dict, modules: list[dict]) -> str:
+    name = mod["module"]
+    root_rel = "../../"
+    left = render_pkg_sidebar(modules, name, root_rel)
+    law_count = len(mod["laws"])
+    badge = (
+        f'<span class="badge badge-law">✓ {law_count} Lean-replayed laws</span>'
+        if law_count
+        else '<span class="badge">bundled module</span>'
+    )
+    center = [
+        '<main class="main-content">',
+        f'<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap"><h1 style="margin:0">{html.escape(name)}</h1>{badge}</div>',
+        f'<p style="color:var(--muted)">{html.escape(mod["summary"] or "Bundled Pleb standard library module.")}</p>',
+        f'<p>LLM compact spec: <a href="{root_rel}llm/pkg/{mod_slug(name)}.md">/llm/pkg/{mod_slug(name)}.md</a></p>',
+    ]
+    outline = ['<aside class="sidebar-right">']
+
+    def add_section(sec_id: str, title: str, items: list[dict], is_law: bool = False):
+        if not items:
+            return
+        center.append(f'<h2 id="{sec_id}">{title} ({len(items)})</h2>')
+        outline.append(f'<div class="outline-group"><h4>{title}</h4>')
+        for it in items:
+            aid = f"{sec_id}-{it['name']}"
+            outline.append(f'<a href="#{html.escape(aid)}">{html.escape(it["name"])}</a>')
+            doc_html = f'<p style="margin:6px 0 8px">{html.escape(it["doc"])}</p>' if it["doc"] else ""
+            kind_badge = (
+                '<span class="badge badge-law">law</span>'
+                if is_law
+                else f'<span class="badge badge-kind">{html.escape(it["kind"])}</span>'
+            )
+            center.append(
+                f'<div class="decl searchable" id="{html.escape(aid)}" data-search="{html.escape(it["name"] + " " + it["signature"])}">'
+                f'<div class="decl-head"><div>{kind_badge}<strong>{html.escape(it["name"])}</strong></div>'
+                f'<span class="decl-line">line {it["line"]}</span></div>'
+                f'{doc_html}<pre><code>{html.escape(it["signature"])}</code></pre></div>'
+            )
+        outline.append("</div>")
+
+    add_section("types", "Types", mod["types"])
+    add_section("constants", "Constants", mod["constants"])
+    add_section("functions", "Functions", mod["functions"])
+    add_section("laws", "Verified Laws", mod["laws"], is_law=True)
+    center.append("</main>")
+    outline.append("</aside>")
+    body = f'<div class="layout-3col">{left}{"".join(center)}{"".join(outline)}</div>'
+    return page_shell(name, root_rel, body, active_nav="pkg")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pleb", type=Path, default=Path.home() / ".local" / "bin" / "pleb")
+    parser.add_argument("--out", type=Path, default=ROOT / "docs-site" / "dist")
+    ns = parser.parse_args()
+    pleb = ns.pleb.resolve()
+    out = ns.out.resolve()
+
+    res = subprocess.run(
+        [str(pleb), "doc", "--format", "json", "--std"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"pleb doc --format json --std failed:\n{res.stderr}")
+    doc_data = json.loads(res.stdout)
+    modules = doc_data["modules"]
+    errors_list = parse_errors_md(ROOT / "guide" / "ERRORS.md")
+
+    if out.exists():
+        shutil.rmtree(out)
+    for sub in ("docs", "docs/guide", "docs/laws", "docs/spec", "docs/errors", "docs/benchmarks", "pkg", "llm", "llm/pkg"):
+        (out / sub).mkdir(parents=True, exist_ok=True)
+
+    total_laws = sum(len(m["laws"]) for m in modules)
+    total_funcs = sum(len(m["functions"]) for m in modules)
+
+    # 1. Human landing & /docs/ hub
+    hub_body = f"""<div class="container">
+  <h1>Pleb Language Documentation</h1>
+  <p>Self-hosted compiled language combining Go clarity, Rust ownership, total S4 error handling,
+  canonical formatting (S7), and <strong>Lean 4.34.0-verified laws</strong>.</p>
+  <div class="card-grid">
+    <div class="card"><h3>56 Stdlib Modules</h3><p>{total_funcs} documented functions across networking, HTTP/1.1, TLS 1.3, crypto, compression, regex, PNG, and X11 windowing.</p><a href="{{rel}}pkg/index.html">Browse Packages →</a></div>
+    <div class="card"><h3>{total_laws} Stdlib Laws</h3><p>Verified by Pleb's kernel and independently replayed in Lean <code>4.34.0</code> using only standard axioms, alongside 77 compiler soundness theorems.</p><a href="{{rel}}docs/spec/index.html">Formal Spec →</a></div>
+    <div class="card"><h3>26 ms Incremental Builds</h3><p>SHA-256 content-addressed base snapshots + <code>-O1</code>/<code>-O2</code> packed <code>list&lt;byte&gt;</code> codegen with S1 RC elision and BCE.</p><a href="{{rel}}docs/benchmarks/index.html">Benchmarks & Ablation →</a></div>
+    <div class="card"><h3>LLM-First Briefs</h3><p>Token-budgeted <code>/llms.txt</code>, <code>/llm/lang-brief.md</code> (&le;1,500 tok), <code>/llm/std-index.md</code> (&le;800 tok), and per-module specs.</p><a href="{{rel}}llms.txt">Open /llms.txt →</a></div>
+  </div>
+  <h2>Quick Start</h2>
+  <pre><code class="lang-pleb">import std/io
+
+func main() err {{
+    return io::print("hello from Pleb!")
+}}</code></pre>
+  <h2>Documentation Map</h2>
+  <ul>
+    <li><a href="{{rel}}docs/guide/index.html">Language Guide</a> — types, ownership, S4 errors, laws, concurrency, and package manager</li>
+    <li><a href="{{rel}}docs/laws/index.html">Laws &amp; Proofs Guide</a> — writing human-readable laws instead of tests, every tactic, and Lean 4.34.0 replay</li>
+    <li><a href="{{rel}}pkg/index.html">Standard Library Portal (/pkg/)</a> — 3-column Odin-style browser with Verified Law Badges</li>
+    <li><a href="{{rel}}docs/errors/index.html">Error & Warning Reference</a> — all {len(errors_list)} codes (E001–E306, W101–W105)</li>
+    <li><a href="{{rel}}docs/spec/index.html">SPEC, GRAMMAR & FMT</a> — formal guarantees S1–S7</li>
+    <li><a href="{{rel}}docs/benchmarks/index.html">Benchmarks &amp; Safety-vs-Speed Ablation</a></li>
+  </ul>
+</div>"""
+    (out / "index.html").write_text(page_shell("Home", "./", hub_body.replace("{rel}", "./"), "docs"), encoding="utf-8")
+    (out / "docs" / "index.html").write_text(page_shell("Docs", "../", hub_body.replace("{rel}", "../"), "docs"), encoding="utf-8")
+
+    # 2. Rendered markdown docs pages
+    guide_html = '<div class="container">' + md_to_html((ROOT / "guide" / "GUIDE.md").read_text(encoding="utf-8")) + "</div>"
+    (out / "docs" / "guide" / "index.html").write_text(page_shell("Language Guide", "../../", guide_html, "guide"), encoding="utf-8")
+
+    laws_path = ROOT / "guide" / "LAWS.md"
+    laws_html = '<div class="container">' + md_to_html(laws_path.read_text(encoding="utf-8") if laws_path.exists() else "# Laws & Proofs") + "</div>"
+    (out / "docs" / "laws" / "index.html").write_text(page_shell("Laws & Proofs", "../../", laws_html, "laws"), encoding="utf-8")
+
+    spec_parts = []
+    for fname in ("SPEC.md", "GRAMMAR.md", "FMT.md"):
+        p = ROOT / "guide" / fname
+        if p.exists():
+            spec_parts.append(md_to_html(p.read_text(encoding="utf-8")))
+    (out / "docs" / "spec" / "index.html").write_text(
+        page_shell("Specification", "../../", '<div class="container">' + "<hr>".join(spec_parts) + "</div>", "docs"),
+        encoding="utf-8",
+    )
+
+    bm_path = ROOT / "docs" / "BENCHMARKS.md"
+    bm_html = '<div class="container">' + md_to_html(bm_path.read_text(encoding="utf-8") if bm_path.exists() else "# Benchmarks") + "</div>"
+    (out / "docs" / "benchmarks" / "index.html").write_text(page_shell("Benchmarks", "../../", bm_html, "benchmarks"), encoding="utf-8")
+
+    # 3. Searchable Errors page
+    err_rows_html = []
+    for e in errors_list:
+        skey = f"{e['code']} {e['name']} {e['message']} {e['suggestion']}"
+        err_rows_html.append(
+            f'<tr class="searchable" data-search="{html.escape(skey)}">'
+            f'<td><code>{html.escape(e["code"])}</code></td>'
+            f'<td>{html.escape(e["name"])}</td>'
+            f'<td><code>{html.escape(e["message"])}</code></td>'
+            f'<td>{html.escape(e["suggestion"])}</td></tr>'
+        )
+    errors_body = (
+        '<div class="container"><h1>Error &amp; Warning Codes</h1>'
+        '<p>Press <code>/</code> to filter all 41 compiler error codes and 5 linter warnings.</p>'
+        '<table><thead><tr><th>Code</th><th>Name</th><th>Example</th><th>Fix</th></tr></thead><tbody>'
+        + "\n".join(err_rows_html)
+        + "</tbody></table></div>"
+    )
+    (out / "docs" / "errors" / "index.html").write_text(page_shell("Errors", "../../", errors_body, "errors"), encoding="utf-8")
+
+    # 4. 3-column /pkg/ index & individual module pages
+    pkg_cards = []
+    for m in modules:
+        slug = mod_slug(m["module"])
+        ln = len(m["laws"])
+        badge = f'<span class="badge badge-law">✓ {ln} laws</span>' if ln else ""
+        s1 = (m["summary"].splitlines()[0] if m["summary"] else "Bundled stdlib module.")
+        pkg_cards.append(
+            f'<div class="card searchable" data-search="{html.escape(m["module"] + " " + s1)}">'
+            f'<div style="display:flex;justify-content:space-between;align-items:center">'
+            f'<a href="./{slug}/index.html"><strong>{html.escape(m["module"])}</strong></a>{badge}</div>'
+            f'<p style="color:var(--muted);font-size:13px;margin:8px 0 0">{html.escape(s1)}</p></div>'
+        )
+    pkg_index_body = (
+        f'<div class="layout-3col">{render_pkg_sidebar(modules, "", "../")}'
+        f'<main class="main-content"><h1>Standard Library Packages ({len(modules)})</h1>'
+        f'<p>{total_funcs} functions &middot; <span class="badge badge-law">✓ {total_laws} Lean-replayed laws</span></p>'
+        f'<div class="card-grid">{"".join(pkg_cards)}</div></main>'
+        f'<aside class="sidebar-right"><div class="outline-group"><h4>LLM Mirrors</h4>'
+        f'<a href="../llms.txt">/llms.txt</a>'
+        f'<a href="../llm/lang-brief.md">/llm/lang-brief.md</a>'
+        f'<a href="../llm/std-index.md">/llm/std-index.md</a>'
+        f'<a href="../llm/errors.json">/llm/errors.json</a></div></aside></div>'
+    )
+    (out / "pkg" / "index.html").write_text(page_shell("Packages", "../", pkg_index_body, "pkg"), encoding="utf-8")
+
+    for m in modules:
+        slug = mod_slug(m["module"])
+        pdir = out / "pkg" / slug
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "index.html").write_text(render_pkg_page(m, modules), encoding="utf-8")
+
+    # 5. Machine / LLM endpoints
+    std_index_md = build_std_index_md(modules)
+    (out / "llm" / "lang-brief.md").write_text(LANG_BRIEF_MD, encoding="utf-8")
+    (out / "llm" / "std-index.md").write_text(std_index_md, encoding="utf-8")
+    (out / "llm" / "errors.json").write_text(json.dumps({"errors": errors_list}, indent=2) + "\n", encoding="utf-8")
+
+    pkg_mds = []
+    llms_lines = [
+        "# Pleb Programming Language — LLM Documentation Index",
+        "",
+        "> Self-hosted compiled language with Go syntax, Rust ownership, total S4 `err` channel,",
+        "> acyclic call graph (S3), canonical `pleb fmt` (S7), and Lean 4.34.0-replayed `law`/`proof` blocks.",
+        "",
+        "## Core Briefs",
+        "- [Language Brief (/llm/lang-brief.md)](llm/lang-brief.md): complete syntax, ownership, S4 err, proof rules (<= 1,500 tokens)",
+        "- [Standard Library Index (/llm/std-index.md)](llm/std-index.md): all 56 bundled modules with law counts (<= 800 tokens)",
+        "- [Error Catalog (/llm/errors.json)](llm/errors.json): all 41 compiler error codes + W101-W105 lint warnings",
+        "- [Full Combined Brief (/llm/full-brief.md)](llm/full-brief.md): single-file language + stdlib bundle",
+        "",
+        "## Per-Module Specs",
+    ]
+    for m in modules:
+        slug = mod_slug(m["module"])
+        pmd = build_pkg_md(m)
+        (out / "llm" / "pkg" / f"{slug}.md").write_text(pmd, encoding="utf-8")
+        pkg_mds.append(pmd)
+        llms_lines.append(f"- [`{m['module']}`](llm/pkg/{slug}.md)")
+    (out / "llms.txt").write_text("\n".join(llms_lines) + "\n", encoding="utf-8")
+    (out / "llm" / "full-brief.md").write_text(
+        LANG_BRIEF_MD + "\n---\n\n" + std_index_md + "\n---\n\n" + "\n---\n\n".join(pkg_mds),
+        encoding="utf-8",
+    )
+
+    print(
+        f"Generated docs-site in {out}: {len(modules)} pkg pages, {total_laws} stdlib laws, "
+        f"{len(errors_list)} error codes, and /llms.txt + /llm/* endpoints"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

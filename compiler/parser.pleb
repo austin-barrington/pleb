@@ -1,0 +1,1554 @@
+import std/str
+
+import arena
+import lexer
+
+type Token = (str, str, int, int)
+# Kind, spelling, start, end, child node IDs.
+type Node = (str, str, int, int, list<int>)
+# Action, token spelling, start, end, and a stack index or precedence.
+type ParseTask = (str, str, int, int, int)
+
+# Keep the token buffer in a shared argument. Parser calls only write
+# back the cursor and the syntax tree.
+struct Parser {
+    cursor: int,
+    base:   int,
+    nodes:  list<Node>,
+}
+
+func token_at(tokens: &list<Token>, index: int) Token {
+    token := tokens.get(index)
+    if token.is_some { return token.value }
+    return ("eof", "", 0, 0)
+}
+
+func current(p: &mut Parser, tokens: &list<Token>) Token {
+    index := p.cursor.clone()
+    return token_at(tokens, index)
+}
+
+func take(p: &mut Parser, tokens: &list<Token>) Token {
+    token := current(p, tokens)
+    if token.0 != "eof" { p.cursor = p.cursor.clone() + 1 }
+    return token
+}
+
+# The stream returned by compact_trivia has at most two adjacent trivia tokens.
+func trivia_end(tokens: &list<Token>, start: int) int {
+    first := token_at(tokens, start.clone())
+    if !lexer::trivia_kind(first.0) { return start }
+    middle := start + 1
+    second := token_at(tokens, middle.clone())
+    if lexer::trivia_kind(second.0) { return middle + 1 }
+    return middle
+}
+
+func trivia(p: &mut Parser, tokens: &list<Token>) {
+    p.cursor = trivia_end(tokens, p.cursor.clone())
+}
+
+func expect(p: &mut Parser, tokens: &list<Token>, wanted: str) (Token, err) {
+    token := current(p, tokens)
+    if token.1 == wanted { return take(p, tokens), noerr }
+    return token.clone(), expected_error(token.clone(), wanted)
+}
+
+func end_line(p: &mut Parser, tokens: &list<Token>) err {
+    token := current(p, tokens)
+    if token.0 == "newline" || token.0 == "comment" || token.0 == "eof" {
+        trivia(p, tokens)
+        return noerr
+    }
+    return expected_error(token.clone(), "a newline")
+}
+
+# The seed's report of an unexpected token: what was wanted and what was found.
+func expected_error(token: Token, wanted: str) err {
+    found := debug_text(token.1.clone())
+    if token.0 == "eof" { found = "end of file" }
+    if token.0 == "newline" { found = "a newline" }
+    return error("E302 %d..%d expected %s, found %s ⇒ insert %s or correct the highlighted token",
+            token.2, token.3, wanted.clone(), found, wanted)
+}
+
+func nesting_error(token: Token) err {
+    return error("E302 %d..%d syntax nesting exceeds 48 levels ⇒ extract a nested expression or block into a separate function",
+            token.2, token.3)
+}
+
+# Text as Rust's `{:?}` shows a string: quoted, with quotes and backslashes
+# escaped.
+func debug_text(text: str) str {
+    escaped := str::join("\\\\", text.split("\\"))
+    return "\"" + str::join("\\\"", escaped.split("\"")) + "\""
+}
+
+func node(p: &mut Parser, kind: str, token: Token, children: list<int>) int {
+    id := p.base.clone() + p.nodes.len()
+    p.nodes.push((kind, token.1, token.2, token.3, children))
+    return id
+}
+
+func power(op: str) int {
+    if op == "||" { return 1 }
+    if op == "&&" { return 2 }
+    if ["==", "!=", "<", "<=", ">", ">="].contains(op.clone()) { return 3 }
+    if op == "+" || op == "-" { return 4 }
+    if op == "*" || op == "/" || op == "%" { return 5 }
+    return 0
+}
+
+func empty_token() Token { return ("", "", 0, 0) }
+
+func parse_task(action: str, token: Token, index: int) ParseTask {
+    return (action, token.1, token.2, token.3, index)
+}
+
+# Word tokens start with an ASCII letter (see lexer::letter). Test its
+# case with prefixes, which native code checks without slicing the text.
+func capitalized(text: str) bool {
+    return text.starts_with("A") || text.starts_with("B") || text.starts_with("C") ||
+            text.starts_with("D") || text.starts_with("E") || text.starts_with("F") ||
+            text.starts_with("G") || text.starts_with("H") || text.starts_with("I") ||
+            text.starts_with("J") || text.starts_with("K") || text.starts_with("L") ||
+            text.starts_with("M") || text.starts_with("N") || text.starts_with("O") ||
+            text.starts_with("P") || text.starts_with("Q") || text.starts_with("R") ||
+            text.starts_with("S") || text.starts_with("T") || text.starts_with("U") ||
+            text.starts_with("V") || text.starts_with("W") || text.starts_with("X") ||
+            text.starts_with("Y") || text.starts_with("Z")
+}
+
+func empty_parse_task() ParseTask { return ("", "", 0, 0, 0) }
+
+func task_token(task: ParseTask) Token {
+    return ("", task.1, task.2, task.3)
+}
+
+# Every caller propagates an expression error and discards its parse state.
+# Append directly to the current arena so each expression does not copy
+# all the nodes parsed earlier in its declaration.
+func expression(p: &mut Parser, tokens: &list<Token>) (int, err) {
+    tasks: list<ParseTask> = [("expression", "", 0, 0, 1)]
+    values: list<int>
+    # Pending "located" tasks, which the nesting limit does not count.
+    located := 0
+    # Opening a new expression adds at most six tasks before its
+    # primary token. Other continuations are scheduled by operators,
+    # separators, and delimiters. A call reduction counts with its
+    # closing delimiter because it only runs after that delimiter.
+    for step := 0; step < tokens.len() * 16 + 16; step = step + 1 {
+        # Read the top task through a checked lookup so the native lowering
+        # can see that every later use of it follows a present entry.
+        if tasks.len() == 0 { break }
+        top := tasks.get(tasks.len() - 1)
+        task := if top.is_some { top.value } else { empty_parse_task() }
+        action := task.0.clone()
+        # These continuations complete the current primary header. The
+        # expression nesting limit applies once its header has finished.
+        if tasks.len() - located > 192 && !["map-type", "anonymous-type", "anonymous-parameters",
+                "anonymous-parameter-separator", "anonymous-parameter-type"].contains(action.clone()) {
+            token := current(p, tokens)
+            return 0, nesting_error(token.clone())
+        }
+        # A postfix argument task still has its completion task below it.
+        # Read that task's base index before popping the current one.
+        postfix_base := if action == "postfix-sequence" || action == "postfix-separator" {
+            tasks[tasks.len() - 2].4.clone()
+        } else { 0 }
+        tasks.pop()
+        if action == "expression" {
+            # A full expression (not a binary operand) records its span,
+            # as the seed's Expr::Located does, for the checker's diagnostics.
+            if task.4 == 1 {
+                tasks.push(parse_task("located", current(p, tokens), 0))
+                located = located + 1
+            }
+            tasks.push(parse_task("infix", empty_token(), task.4.clone()))
+            tasks.push(parse_task("prefix", empty_token(), 0))
+        } else if action == "located" {
+            located = located - 1
+            last := token_at(tokens, p.cursor.clone() - 1)
+            target := values[values.len() - 1].clone()
+            node(p, "located", ("", "", task.2.clone(), last.3), [target])
+        } else if action == "infix" {
+            token      := current(p, tokens)
+            precedence := power(token.1.clone())
+            if precedence >= task.4 {
+                take(p, tokens)
+                trivia(p, tokens)
+                tasks.push(task.clone())
+                tasks.push(parse_task("binary", token, 0))
+                tasks.push(parse_task("expression", empty_token(), precedence + 1))
+            }
+        } else if action == "prefix" {
+            token := current(p, tokens)
+            if token.1 == "-" || token.1 == "!" || token.1 == "&" {
+                take(p, tokens)
+                mutating := current(p, tokens).1 == "mut"
+                if token.1 == "&" && mutating {
+                    qualifier := take(p, tokens)
+                    token.1 = "&mut"
+                    token.3 = qualifier.3
+                }
+                tasks.push(parse_task("unary", token, 0))
+                tasks.push(parse_task("prefix", empty_token(), 0))
+            } else {
+                tasks.push(parse_task("postfix", empty_token(), 0))
+                tasks.push(parse_task("primary", empty_token(), 0))
+            }
+        } else if action == "primary" {
+            start := p.cursor.clone()
+            token := take(p, tokens)
+            if token.0 == "number" || token.0 == "string" || token.1 == "noerr" ||
+                    token.1 == "true" || token.1 == "false" {
+                values.push(node(p, "literal", token, []))
+            } else if token.1 == "if" {
+                tasks.push(parse_task("if-yes", token, values.len()))
+                tasks.push(parse_task("expression", empty_token(), 1))
+            } else if token.1 == "case" || token.1 == "match" {
+                tasks.push(parse_task("record-open", token, values.len()))
+                tasks.push(parse_task("expression", empty_token(), 1))
+            } else if token.1 == "map" && current(p, tokens).1 == "<" {
+                p.cursor = start
+                tasks.push(parse_task("map-type", token, values.len()))
+            } else if token.0 == "word" && current(p, tokens).1 == "{" && capitalized(token.1.clone()) {
+                tasks.push(parse_task("record-open", token, values.len()))
+            } else if token.0 == "word" && current(p, tokens).1 == "::" {
+                saved := p.cursor.clone()
+                take(p, tokens)
+                member := current(p, tokens)
+                if member.0 == "word" && capitalized(member.1.clone()) {
+                    take(p, tokens)
+                    if current(p, tokens).1 == "{" {
+                        qualified: Token = ("word", token.1 + "::" + member.1, token.2, member.3)
+                        tasks.push(parse_task("record-open", qualified, values.len()))
+                    } else {
+                        p.cursor = saved
+                        values.push(node(p, "name", token, []))
+                    }
+                } else {
+                    p.cursor = saved
+                    values.push(node(p, "name", token, []))
+                }
+            } else if token.1 == "func" {
+                opener, open_error := expect(p, tokens, "(")
+                if open_error != noerr { return 0, open_error }
+                base := values.len()
+                tasks.push(parse_task("anonymous-type", token, base.clone()))
+                tasks.push(parse_task("anonymous-parameters", opener, base))
+            } else if token.0 == "word" || token.1 == "error" {
+                values.push(node(p, "name", token, []))
+            } else if token.1 == "(" || token.1 == "[" {
+                tasks.push(parse_task("sequence", token, values.len()))
+            } else {
+                return 0, expected_error(token.clone(), "an expression")
+            }
+        } else if action == "anonymous-parameters" || action == "anonymous-parameter-separator" {
+            trivia(p, tokens)
+            next_parameter := action == "anonymous-parameters"
+            if !next_parameter.clone() && current(p, tokens).1 == "," {
+                take(p, tokens)
+                trivia(p, tokens)
+                next_parameter = true
+            }
+            if next_parameter && p.cursor < tokens.len() && current(p, tokens).1 != ")" {
+                name, name_error := named(p, tokens, "a parameter name")
+                if name_error != noerr { return 0, name_error }
+                colon, colon_error := expect(p, tokens, ":")
+                if colon_error != noerr { return 0, colon_error }
+                tasks.push(("anonymous-parameter-separator", task.1, task.2, task.3, task.4))
+                tasks.push(parse_task("anonymous-parameter-type", name, 0))
+                continue
+            }
+            closer, close_error := expect(p, tokens, ")")
+            if close_error != noerr { return 0, close_error }
+            bindings := values.slice(task.4.clone(), values.len())
+            values = values.slice(0, task.4)
+            values.push(node(p, "parameters", ("", "", task.2, closer.3), bindings))
+        } else if action == "anonymous-type" {
+            token := task_token(task.clone())
+            if current(p, tokens).1 == "{" {
+                values.push(node(p, "no-result", empty_token(), []))
+            } else {
+                ty, type_error := type_expression(p, tokens)
+                if type_error != noerr { return 0, type_error }
+                values.push(ty)
+            }
+            marker, body_error := expect(p, tokens, "{")
+            if body_error != noerr { return 0, body_error }
+            trivia(p, tokens)
+            tasks.push(parse_task("anonymous-end", token, task.4))
+            tasks.push(parse_task("anon-stmt", empty_token(), 0))
+        } else if action == "anon-stmt" {
+            trivia(p, tokens)
+            token := current(p, tokens)
+            if token.1 == "}" {
+                continue
+            }
+            if token.0 == "eof" {
+                return 0, expected_error(token.clone(), "an expression")
+            }
+            if token.1 == "return" {
+                take(p, tokens)
+                next := current(p, tokens)
+                if next.0 == "newline" || next.0 == "comment" || next.1 == "}" {
+                    values.push(node(p, "return", token, []))
+                    line_error := statement_end(p, tokens)
+                    if line_error != noerr { return 0, line_error }
+                    tasks.push(parse_task("anon-stmt", empty_token(), 0))
+                } else {
+                    tasks.push(parse_task("anon-stmt", empty_token(), 0))
+                    tasks.push(parse_task("anon-stmt-end", empty_token(), 0))
+                    tasks.push(parse_task("anon-list-done", token, values.len()))
+                    tasks.push(parse_task("anon-list-sep", empty_token(), 0))
+                    tasks.push(parse_task("expression", empty_token(), 1))
+                }
+            } else if token.1 == "break" || token.1 == "continue" {
+                take(p, tokens)
+                values.push(node(p, token.1.clone(), token, []))
+                line_error := statement_end(p, tokens)
+                if line_error != noerr { return 0, line_error }
+                tasks.push(parse_task("anon-stmt", empty_token(), 0))
+            } else if token.1 == "if" {
+                take(p, tokens)
+                tasks.push(parse_task("anon-stmt", empty_token(), 0))
+                tasks.push(parse_task("anon-stmt-end", empty_token(), 0))
+                tasks.push(parse_task("anon-if-body", token, values.len()))
+                tasks.push(parse_task("expression", empty_token(), 1))
+            } else if token.1 == "for" {
+                take(p, tokens)
+                first := current(p, tokens)
+                if first.1 == "{" {
+                    take(p, tokens)
+                    trivia(p, tokens)
+                    tasks.push(parse_task("anon-stmt", empty_token(), 0))
+                    tasks.push(parse_task("anon-stmt-end", empty_token(), 0))
+                    tasks.push(parse_task("anon-for-end", token.clone(), values.len()))
+                    tasks.push(parse_task("anon-block-close", token, values.len()))
+                    tasks.push(parse_task("anon-stmt", empty_token(), 0))
+                } else {
+                    after, second, has_range := range_header(tokens, p.cursor.clone())
+                    if has_range {
+                        p.cursor = after
+                        has_second := second.0 == "word"
+                        values.push(node(p, "range-name", first, []))
+                        if has_second.clone() { values.push(node(p, "range-name", second, [])) }
+                        tasks.push(parse_task("anon-stmt", empty_token(), 0))
+                        tasks.push(parse_task("anon-stmt-end", empty_token(), 0))
+                        tasks.push(parse_task("anon-for-body", token, values.len() - (if has_second { 2 } else { 1 })))
+                        tasks.push(parse_task("expression", empty_token(), 1))
+                    } else {
+                        tasks.push(parse_task("anon-stmt", empty_token(), 0))
+                        tasks.push(parse_task("anon-stmt-end", empty_token(), 0))
+                        tasks.push(parse_task("anon-for-body", token, values.len()))
+                        tasks.push(parse_task("expression", empty_token(), 1))
+                    }
+                }
+            } else {
+                saved := p.cursor.clone()
+                after := binding_end(tokens, saved.clone())
+                marker := token_at(tokens, after.clone())
+                single := after > saved && after <= saved.clone() + 2
+                if marker.1 == ":=" && after > saved {
+                    p.cursor = after.clone() + 1
+                    trivia(p, tokens)
+                    if single {
+                        tasks.push(parse_task("anon-stmt", empty_token(), 0))
+                        tasks.push(parse_task("anon-stmt-end", empty_token(), 0))
+                        tasks.push(parse_task("anon-bind-end", token, values.len()))
+                        tasks.push(parse_task("expression", empty_token(), 1))
+                    } else {
+                        names := binding_names(p, tokens, saved, after)
+                        base := values.len()
+                        for n in names { values.push(n) }
+                        tasks.push(parse_task("anon-stmt", empty_token(), 0))
+                        tasks.push(parse_task("anon-stmt-end", empty_token(), 0))
+                        tasks.push(parse_task("anon-group-end", token, base))
+                        tasks.push(parse_task("anon-list-done", empty_token(), values.len()))
+                        tasks.push(parse_task("anon-list-sep", empty_token(), 0))
+                        tasks.push(parse_task("expression", empty_token(), 1))
+                    }
+                } else if marker.1 == ":" && single {
+                    p.cursor = after + 1
+                    ty, problem := type_expression(p, tokens)
+                    if problem != noerr { return 0, problem }
+                    values.push(ty)
+                    if current(p, tokens).1 == "=" {
+                        take(p, tokens)
+                        trivia(p, tokens)
+                        tasks.push(parse_task("anon-stmt", empty_token(), 0))
+                        tasks.push(parse_task("anon-stmt-end", empty_token(), 0))
+                        tasks.push(parse_task("anon-typed-end", token, values.len() - 1))
+                        tasks.push(parse_task("expression", empty_token(), 1))
+                    } else {
+                        ty_id := values[values.len() - 1].clone()
+                        values.pop()
+                        values.push(node(p, "typed-binding", token, [ty_id]))
+                        line_error := statement_end(p, tokens)
+                        if line_error != noerr { return 0, line_error }
+                        tasks.push(parse_task("anon-stmt", empty_token(), 0))
+                    }
+                } else {
+                    tasks.push(parse_task("anon-stmt", empty_token(), 0))
+                    tasks.push(parse_task("anon-stmt-end", empty_token(), 0))
+                    tasks.push(parse_task("anon-assign-or-expr", token, values.len()))
+                    tasks.push(parse_task("expression", empty_token(), 1))
+                }
+            }
+        } else if action == "anon-stmt-end" {
+            line_error := statement_end(p, tokens)
+            if line_error != noerr { return 0, line_error }
+        } else if action == "anon-list-sep" {
+            if current(p, tokens).1 == "," {
+                take(p, tokens)
+                trivia(p, tokens)
+                tasks.push(parse_task("anon-list-sep", empty_token(), 0))
+                tasks.push(parse_task("expression", empty_token(), 1))
+            }
+        } else if action == "anon-list-done" {
+            items := values.slice(task.4.clone(), values.len())
+            values = values.slice(0, task.4.clone())
+            root := task_token(task.clone())
+            if root.1 == "return" {
+                values.push(node(p, "return", root, items))
+            } else {
+                values.push(node(p, "binding-values", empty_token(), items))
+            }
+        } else if action == "anon-bind-end" {
+            val := values[values.len() - 1].clone()
+            values = values.slice(0, task.4.clone())
+            values.push(node(p, "bind", task_token(task.clone()), [val]))
+        } else if action == "anon-group-end" {
+            items := values.slice(task.4.clone(), values.len())
+            values = values.slice(0, task.4.clone())
+            values.push(node(p, "binding-group", task_token(task.clone()), items))
+        } else if action == "anon-typed-end" {
+            items := values.slice(task.4.clone(), values.len())
+            values = values.slice(0, task.4.clone())
+            values.push(node(p, "typed-binding", task_token(task.clone()), items))
+        } else if action == "anon-assign-or-expr" {
+            if current(p, tokens).1 == "=" {
+                marker := take(p, tokens)
+                trivia(p, tokens)
+                tasks.push(parse_task("anon-assign-end", marker, task.4.clone()))
+                tasks.push(parse_task("expression", empty_token(), 1))
+            } else {
+                left := values[values.len() - 1].clone()
+                values = values.slice(0, task.4.clone())
+                values.push(node(p, "expression-statement", task_token(task.clone()), [left]))
+            }
+        } else if action == "anon-assign-end" {
+            items := values.slice(task.4.clone(), values.len())
+            values = values.slice(0, task.4.clone())
+            values.push(node(p, "assign", task_token(task.clone()), items))
+        } else if action == "anon-if-body" {
+            opener, open_err := expect(p, tokens, "{")
+            if open_err != noerr { return 0, open_err }
+            trivia(p, tokens)
+            tasks.push(parse_task("anon-if-else", task_token(task.clone()), task.4.clone()))
+            tasks.push(parse_task("anon-block-close", opener, values.len()))
+            tasks.push(parse_task("anon-stmt", empty_token(), 0))
+        } else if action == "anon-if-else" {
+            saved := p.cursor.clone()
+            trivia(p, tokens)
+            if current(p, tokens).1 == "else" {
+                take(p, tokens)
+                if current(p, tokens).1 == "if" {
+                    take(p, tokens)
+                    tasks.push(parse_task("anon-if-end", task_token(task.clone()), task.4.clone()))
+                    tasks.push(parse_task("anon-if-body", task_token(task.clone()), values.len()))
+                    tasks.push(parse_task("expression", empty_token(), 1))
+                } else {
+                    opener, open_err := expect(p, tokens, "{")
+                    if open_err != noerr { return 0, open_err }
+                    trivia(p, tokens)
+                    tasks.push(parse_task("anon-if-end", task_token(task.clone()), task.4.clone()))
+                    tasks.push(parse_task("anon-block-close", opener, values.len()))
+                    tasks.push(parse_task("anon-stmt", empty_token(), 0))
+                }
+            } else {
+                p.cursor = saved
+                items := values.slice(task.4.clone(), values.len())
+                values = values.slice(0, task.4.clone())
+                values.push(node(p, "if", task_token(task.clone()), items))
+            }
+        } else if action == "anon-if-end" {
+            items := values.slice(task.4.clone(), values.len())
+            values = values.slice(0, task.4.clone())
+            values.push(node(p, "if", task_token(task.clone()), items))
+        } else if action == "anon-for-body" {
+            opener, open_err := expect(p, tokens, "{")
+            if open_err != noerr { return 0, open_err }
+            trivia(p, tokens)
+            tasks.push(parse_task("anon-for-end", task_token(task.clone()), task.4.clone()))
+            tasks.push(parse_task("anon-block-close", opener, values.len()))
+            tasks.push(parse_task("anon-stmt", empty_token(), 0))
+        } else if action == "anon-for-end" {
+            items := values.slice(task.4.clone(), values.len())
+            values = values.slice(0, task.4.clone())
+            values.push(node(p, "for", task_token(task.clone()), items))
+        } else if action == "anon-block-close" {
+            finish, close_err := expect(p, tokens, "}")
+            if close_err != noerr { return 0, close_err }
+            stmts := values.slice(task.4.clone(), values.len())
+            values = values.slice(0, task.4.clone())
+            values.push(node(p, "block", finish, stmts))
+        } else if action == "map-type" || action == "anonymous-parameter-type" {
+            ty, type_error := type_expression(p, tokens)
+            if type_error != noerr { return 0, type_error }
+            token := task_token(task.clone())
+            if action == "anonymous-parameter-type" {
+                values.push(node(p, "parameter", token, [ty]))
+                continue
+            }
+            values.push(ty)
+            tasks.push(parse_task("record-open", token, task.4))
+        } else if action == "if-yes" || action == "if-no" {
+            if action == "if-no" {
+                trivia(p, tokens)
+                end, yes_error := expect(p, tokens, "}")
+                if yes_error != noerr { return 0, yes_error }
+                trivia(p, tokens)
+                otherwise, else_error := expect(p, tokens, "else")
+                if else_error != noerr {
+                    return 0, error("E105 %d..%d if expression requires an else branch ⇒ add else with a value for the false case", otherwise.2, otherwise.3)
+                }
+            }
+            open, block_error := expect(p, tokens, "{")
+            if block_error != noerr { return 0, block_error }
+            trivia(p, tokens)
+            next := if action == "if-yes" { "if-no" } else { "if-end" }
+            tasks.push(parse_task(next, task_token(task.clone()), task.4))
+            tasks.push(parse_task("expression", empty_token(), 1))
+        } else if action == "if-end" || action == "anonymous-end" {
+            trivia(p, tokens)
+            finish, problem := expect(p, tokens, "}")
+            if problem != noerr { return 0, problem }
+            root := task_token(task.clone())
+            root.3 = finish.3
+            children := values.slice(task.4.clone(), values.len())
+            values = values.slice(0, task.4)
+            kind := if action == "if-end" { "if-expression" } else { "anonymous-function" }
+            values.push(node(p, kind, root, children))
+        } else if action == "record-open" || action == "record-separator" ||
+                action == "record-key" || action == "record-pair" {
+            record := task_token(task.clone())
+            spelling := record.1.clone()
+            record_kind := if spelling == "case" || spelling == "match" { "case" } else {
+                if spelling == "map" { "map" } else { "struct" }
+            }
+            if action == "record-open" || action == "record-separator" {
+                marker := if action == "record-open" { "{" } else { if current(p, tokens).1 == "}" { "}" } else { "," } }
+                if marker != "}" {
+                    separator, problem := expect(p, tokens, marker)
+                    if problem != noerr { return 0, problem }
+                }
+                trivia(p, tokens)
+                if current(p, tokens).1 == "}" {
+                    finish := take(p, tokens)
+                    record.3 = finish.3
+                    children := values.slice(task.4.clone(), values.len())
+                    values = values.slice(0, task.4)
+                    values.push(node(p, record_kind.clone(), record, children))
+                } else if record_kind == "struct" {
+                    field, field_error := named(p, tokens, "a field name")
+                    if field_error != noerr { return 0, field_error }
+                    values.push(node(p, "field-name", field, []))
+                    tasks.push(parse_task("record-key", record, task.4))
+                } else {
+                    tasks.push(parse_task("record-key", record, task.4))
+                    tasks.push(parse_task("expression", empty_token(), 1))
+                }
+            } else if action == "record-key" {
+                marker := if record_kind == "case" { "=>" } else { ":" }
+                separator, problem := expect(p, tokens, marker)
+                if problem != noerr { return 0, problem }
+                trivia(p, tokens)
+                tasks.push(parse_task("record-pair", record, task.4))
+                tasks.push(parse_task("expression", empty_token(), 1))
+            } else {
+                right := values[values.len() - 1].clone()
+                left := values[values.len() - 2].clone()
+                values.pop()
+                values.pop()
+                values.push(node(p, "record-entry", empty_token(), [left, right]))
+                tasks.push(parse_task("record-separator", record, task.4))
+            }
+        } else if action == "postfix" {
+            token := current(p, tokens)
+            if token.1 == "." || token.1 == "::" {
+                take(p, tokens)
+                member := take(p, tokens)
+                if member.0 != "word" && (token.1 != "." || member.0 != "number") {
+                    return 0, expected_error(member.clone(), "an identifier")
+                }
+                base := values[values.len() - 1].clone()
+                values.pop()
+                projection: Token = ("", token.1 + member.1, token.2, member.3)
+                values.push(node(p, "projection", projection, [base]))
+                tasks.push(task)
+            } else if token.1 == "(" || token.1 == "[" {
+                index    := p.cursor.clone() - 1
+                previous := token_at(tokens, index)
+                if token.1 == "(" && previous.3 != token.2 {
+                    return 0, error("E306 %d..%d space before call parenthesis ⇒ remove the space before the opening parenthesis", token.2, token.3)
+                }
+                take(p, tokens)
+                task_kind := if token.1 == "(" { "call" } else { "index" }
+                tasks.push(parse_task("postfix", empty_token(), 0))
+                tasks.push(parse_task(task_kind, token.clone(), values.len() - 1))
+                tasks.push(parse_task("postfix-sequence", token, values.len()))
+            } else if token.1 == "<" && values.len() > 0 {
+                last_id := values[values.len() - 1].clone()
+                top := arena::get(&p.nodes, last_id.clone() - p.base.clone())
+                is_channel := false
+                if top.0 == "projection" && (top.1 == "::channel" || top.1 == ".channel") {
+                    recv := arena::get(&p.nodes, top.4[0].clone() - p.base.clone())
+                    if recv.0 == "name" && recv.1 == "sync" { is_channel = true }
+                }
+                if is_channel {
+                    take(p, tokens)
+                    ty, type_error := type_expression(p, tokens)
+                    if type_error != noerr { return 0, type_error }
+                    closer, close_error := expect(p, tokens, ">")
+                    if close_error != noerr { return 0, close_error }
+                    values.pop()
+                    values.push(node(p, "type-apply", ("", "<", token.2, closer.3), [last_id, ty]))
+                    tasks.push(task)
+                }
+            }
+        } else if action == "sequence" || action == "separator" ||
+                action == "postfix-sequence" || action == "postfix-separator" {
+            postfix := action == "postfix-sequence" || action == "postfix-separator"
+            separator := action == "separator" || action == "postfix-separator"
+            opener := task_token(task.clone())
+            closer := if opener.1 == "(" { ")" } else { "]" }
+            token := current(p, tokens)
+            if token.0 == "newline" || token.0 == "comment" {
+                take(p, tokens)
+                tasks.push(task)
+                continue
+            }
+            if separator.clone() && token.1 == "," {
+                take(p, tokens)
+                sequence := if postfix.clone() { "postfix-sequence" } else { "sequence" }
+                tasks.push(parse_task(sequence, opener, task.4))
+                continue
+            } else if separator && token.1 != closer {
+                return 0, expected_error(token.clone(), closer)
+            }
+            if token.1 == closer {
+                take(p, tokens)
+                size := values.len()
+                args := values.slice(task.4.clone(), size.clone())
+                kind := if opener.1 == "(" { "tuple" } else { "list" }
+                location := opener.clone()
+                opener.3 = token.3
+                group := node(p, kind, opener, args)
+                selected := group
+                if postfix.clone() {
+                    if location.1 == "[" && size - 1 != task.4 {
+                        return 0, expected_error((task.0.clone(), task.1.clone(), task.2.clone(), task.3.clone()), "one index")
+                    }
+                    # The base and arguments are adjacent in the old stack.
+                    # Keep the group node for its original ID and source span.
+                    children := values.slice(postfix_base, size)
+                    form := if location.1 == "(" { "call" } else { "index" }
+                    selected = node(p, form, location, children)
+                }
+                values = values.slice(0, task.4)
+                values.push(selected)
+            } else {
+                next := if postfix { "postfix-separator" } else { "separator" }
+                tasks.push(parse_task(next, opener, task.4.clone()))
+                tasks.push(parse_task("expression", empty_token(), 1))
+            }
+        } else if action == "call" || action == "index" {
+            root := values[values.len() - 1].clone()
+            values = values.slice(0, task.4)
+            values.push(root)
+        } else {
+            right := values[values.len() - 1].clone()
+            operands := [right]
+            if action == "binary" {
+                left := values[values.len() - 2].clone()
+                values.pop()
+                operands = [left] + operands
+            }
+            values.pop()
+            values.push(node(p, action, task_token(task.clone()), operands))
+        }
+    }
+    if tasks.len() != 0 {
+        token := current(p, tokens)
+        return 0, nesting_error(token.clone())
+    }
+    if values.len() != 0 { return values[values.len() - 1].clone(), noerr }
+    return 0, error("expected an expression")
+}
+
+# Consume one token per iteration. Build paths from token text so spaces
+# around a slash never become part of the module name.
+func imports(tokens: &list<Token>) ((list<str>, int), err) {
+    paths: list<str>
+    cursor := 0
+    path := ""
+    need_word := false
+    in_path := false
+    for cursor < tokens.len() {
+        token := tokens[cursor.clone()].clone()
+        if need_word {
+            # Word tokens start with an ASCII letter. Uppercase letters
+            # sort before "a".
+            if token.0 != "word" || token.1 < "a" {
+                return ([], 0), expected_error(token.clone(), "an import name")
+            }
+            path = path + token.1
+            need_word = false
+        } else if in_path {
+            if token.1 == "/" {
+                path = path + "/"
+                need_word = true
+            } else {
+                if token.0 != "newline" && token.0 != "comment" && token.0 != "eof" {
+                    return ([], 0), expected_error(token.clone(), "a newline")
+                }
+                paths.push(path.clone())
+                path = ""
+                in_path = false
+                if token.0 == "eof" { break }
+            }
+        } else if token.1 == "import" {
+            in_path = true
+            need_word = true
+        } else if token.0 != "newline" && token.0 != "comment" {
+            break
+        }
+        cursor = cursor + 1
+    }
+    return (paths, cursor), noerr
+}
+
+func import_paths(source: str) (list<str>, err) {
+    tokens, problem := lexer::import_tokens(source)
+    if problem != noerr { return [], problem }
+    header, import_error := imports(&tokens)
+    return header.0, import_error
+}
+
+func named(p: &mut Parser, tokens: &list<Token>, description: str) (Token, err) {
+    token   := take(p, tokens)
+    content := token.1.clone()
+    # The lexer only emits a word for an ASCII letter followed by word
+    # characters. The interval covers every word with a lowercase initial.
+    # As the seed's local(): a lowercase keyword is not an identifier, and
+    # anything else is not lowercase. The description is for readers only.
+    if content >= "a" && content < "{" {
+        if token.0 == "word" { return token, noerr }
+        return empty_token(), expected_error(token.clone(), "an identifier")
+    }
+    return empty_token(), expected_error(token.clone(), "a lowercase identifier")
+}
+
+func statement_end(p: &mut Parser, tokens: &list<Token>) err {
+    if current(p, tokens).1 == "}" { return noerr }
+    return end_line(p, tokens)
+}
+
+func binding(p: &mut Parser, tokens: &list<Token>, name: Token, separator: str, kind: str) (int, err) {
+    marker, binding_error := expect(p, tokens, separator)
+    if binding_error != noerr { return 0, binding_error }
+    trivia(p, tokens)
+    value, value_error := expression(p, tokens)
+    if value_error != noerr { return 0, value_error }
+    return node(p, kind, name, [value]), noerr
+}
+
+func expression_list(p: &mut Parser, tokens: &list<Token>) (list<int>, err) {
+    values: list<int>
+    complete := false
+    # Each successful expression consumes at least one token. The extra
+    # attempt retains the usual syntax error for a missing last value.
+    for step := 0; step < tokens.len() + 1; step = step + 1 {
+        value, problem := expression(p, tokens)
+        if problem != noerr { return [], problem }
+        values.push(value)
+        if current(p, tokens).1 != "," {
+            complete = true
+            break
+        }
+        take(p, tokens)
+        trivia(p, tokens)
+    }
+    if complete { return values, noerr }
+    token := current(p, tokens)
+    return [], expected_error(token.clone(), "an expression")
+}
+
+func binding_end(tokens: &list<Token>, start: int) int {
+    cursor := start
+    for cursor < tokens.len() {
+        if token_at(tokens, cursor.clone()).0 != "word" { break }
+        cursor = cursor + 1
+        if token_at(tokens, cursor.clone()).1 != "," { break }
+        cursor = cursor + 1
+    }
+    return cursor
+}
+
+func binding_names(p: &mut Parser, tokens: &list<Token>, start: int, end: int) list<int> {
+    names: list<int>
+    cursor := start
+    for cursor < tokens.len() {
+        if cursor >= end { break }
+        names.push(node(p, "binding-name", token_at(tokens, cursor.clone()), []))
+        cursor = cursor + 2
+    }
+    return names
+}
+
+func simple_statement(p: &mut Parser, tokens: &list<Token>) (int, err) {
+    token := current(p, tokens)
+    if token.1 == "return" {
+        take(p, tokens)
+        next := current(p, tokens)
+        if next.0 == "newline" || next.0 == "comment" || next.1 == "}" {
+            return node(p, "return", token, []), noerr
+        }
+        values, problem := expression_list(p, tokens)
+        if problem != noerr { return 0, problem }
+        return node(p, "return", token, values), noerr
+    }
+    if token.1 == "break" || token.1 == "continue" {
+        take(p, tokens)
+        return node(p, token.1.clone(), token, []), noerr
+    }
+    saved := p.cursor.clone()
+    after := binding_end(tokens, saved.clone())
+    marker := token_at(tokens, after.clone())
+    single := after > saved && after <= saved.clone() + 2
+    if marker.1 == ":=" && after > saved {
+        p.cursor = after.clone() + 1
+        trivia(p, tokens)
+        values, problem := expression_list(p, tokens)
+        if problem != noerr { return 0, problem }
+        if single && values.len() == 1 {
+            return node(p, "bind", token, values), noerr
+        }
+        bindings := binding_names(p, tokens, saved, after)
+        bindings.push(node(p, "binding-values", empty_token(), values))
+        return node(p, "binding-group", token, bindings), noerr
+    }
+    if marker.1 == ":" && single {
+        p.cursor = after + 1
+        ty, problem := type_expression(p, tokens)
+        if problem != noerr { return 0, problem }
+        children := [ty]
+        if current(p, tokens).1 == "=" {
+            take(p, tokens)
+            trivia(p, tokens)
+            value, value_error := expression(p, tokens)
+            if value_error != noerr { return 0, value_error }
+            children.push(value)
+        }
+        return node(p, "typed-binding", token, children), noerr
+    }
+    left, left_error := expression(p, tokens)
+    if left_error != noerr { return 0, left_error }
+    if current(p, tokens).1 == "=" {
+        marker := take(p, tokens)
+        trivia(p, tokens)
+        right, right_error := expression(p, tokens)
+        if right_error != noerr { return 0, right_error }
+        return node(p, "assign", marker, [left, right]), noerr
+    }
+    return node(p, "expression-statement", token, [left]), noerr
+}
+
+# Advance only when lookahead recognizes a range header.
+func range_header(tokens: &list<Token>, start: int) (int, Token, bool) {
+    first := token_at(tokens, start.clone())
+    empty := empty_token()
+    if first.0 != "word" { return 0, empty, false }
+
+    position := start + 1
+    following := token_at(tokens, position.clone())
+    if following.1 == "in" { return position + 1, empty, true }
+    if following.1 != "," { return 0, empty, false }
+
+    second := token_at(tokens, position.clone() + 1)
+    if second.1 == "in" { return position + 2, empty, true }
+    if second.0 != "word" { return 0, empty, false }
+    position = position + 2
+    marker := token_at(tokens, position.clone())
+    if marker.1 == "," {
+        position = position + 1
+        marker = token_at(tokens, position.clone())
+    }
+    if marker.1 == "in" { return position + 1, second, true }
+    return 0, empty, false
+}
+
+func range_loop_header(p: &mut Parser, tokens: &list<Token>, first: Token, second: Token) (list<int>, err) {
+    children := [node(p, "range-name", first, [])]
+    if second.0 == "word" { children.push(node(p, "range-name", second, [])) }
+    value, problem := expression(p, tokens)
+    if problem != noerr { return [], problem }
+    children.push(value)
+    return children, noerr
+}
+
+func ordinary_loop_header(p: Parser, tokens: &list<Token>) (Parser, list<int>, err) {
+    omitted := node(&mut p, "omitted", empty_token(), [])
+    clauses: list<int>
+    phase := "initial"
+    counted := false
+    # The two separators and the opener cover the three counted clauses.
+    for step := 0; step < tokens.len(); step = step + 1 {
+        if phase == "condition" {
+            condition := omitted.clone()
+            if current(&mut p, tokens).1 != ";" {
+                value, problem := expression(&mut p, tokens)
+                if problem != noerr { return Parser{cursor: 0, base: 0, nodes: []}, [], problem }
+                condition = value
+            }
+            separator, problem := expect(&mut p, tokens, ";")
+            if problem != noerr { return Parser{cursor: 0, base: 0, nodes: []}, [], problem }
+            clauses.push(condition)
+            trivia(&mut p, tokens)
+            phase = "post"
+            continue
+        }
+
+        marker := current(&mut p, tokens)
+        if phase == "post" && marker.1 == "{" { break }
+        statement := omitted.clone()
+        if phase == "post" || marker.1 != ";" {
+            parsed, problem := simple_statement(&mut p, tokens)
+            if problem != noerr { return Parser{cursor: 0, base: 0, nodes: []}, [], problem }
+            statement = parsed
+        }
+        clauses.push(statement.clone())
+        if phase == "post" {
+            result := arena::get(&p.nodes, statement - p.base.clone())
+            if result.0 != "assign" {
+                return Parser{cursor: 0, base: 0, nodes: []}, [], error("expected a loop post assignment")
+            }
+            break
+        }
+        if current(&mut p, tokens).1 != ";" { break }
+        take(&mut p, tokens)
+        trivia(&mut p, tokens)
+        counted = true
+        phase = "condition"
+    }
+
+    if counted {
+        if clauses.len() == 2 { clauses.push(omitted) }
+        return p, clauses, noerr
+    }
+    result := arena::get(&p.nodes, clauses[0].clone() - p.base.clone())
+    if result.0 != "expression-statement" {
+        return Parser{cursor: 0, base: 0, nodes: []}, [], error("expected a loop condition or semicolon")
+    }
+    return p, result.4, noerr
+}
+
+func loop_header(p: &mut Parser, tokens: &list<Token>) (list<int>, err) {
+    first := current(p, tokens)
+    if first.1 == "{" { return [], noerr }
+
+    after, second, has_range := range_header(tokens, p.cursor.clone())
+    if has_range {
+        p.cursor = after
+        return range_loop_header(p, tokens, first, second)
+    }
+    snapshot := Parser{cursor: p.cursor.clone(), base: p.base.clone(), nodes: p.nodes.clone()}
+    parsed, header, problem := ordinary_loop_header(snapshot, tokens)
+    if problem != noerr { return [], problem }
+    p.cursor = parsed.cursor
+    p.nodes = parsed.nodes
+    return header, noerr
+}
+
+func function_body_state(p: Parser, tokens: &list<Token>) (Parser, list<int>, err) {
+    # Each frame points to its header in children. The matching statements
+    # entry points to the first statement after that header.
+    frames: list<ParseTask> = [("function-body", "", 0, 0, 0)]
+    statements := [0]
+    children: list<int>
+    completed: list<int>
+    trivia(&mut p, tokens)
+    # A step consumes a token, attaches a completed block, or closes an
+    # else-if frame introduced by an earlier token.
+    for step := 0; step < tokens.len() * 3 + 1; step = step + 1 {
+        frame := frames[frames.len() - 1].clone()
+        if completed.len() != 0 {
+            item := completed[0].clone()
+            completed.pop()
+            if frame.0 == "else-chain" {
+                frames.pop()
+                statements.pop()
+                alternative := node(&mut p, "block", empty_token(), [item])
+                fields := children.slice(frame.4.clone(), children.len()) + [alternative]
+                children = children.slice(0, frame.4.clone())
+                completed.push(node(&mut p, "if", task_token(frame), fields))
+                continue
+            }
+            children.push(item)
+            line_error := statement_end(&mut p, tokens)
+            if line_error != noerr { return Parser{cursor: 0, base: 0, nodes: []}, [], line_error }
+            trivia(&mut p, tokens)
+            continue
+        }
+        token := current(&mut p, tokens)
+        if token.0 == "eof" {
+            return Parser{cursor: 0, base: 0, nodes: []}, [], expected_error(token.clone(), "an expression")
+        }
+        if frames.len() > 48 {
+            return Parser{cursor: 0, base: 0, nodes: []}, [], nesting_error(token.clone())
+        }
+        if token.1 == "}" {
+            take(&mut p, tokens)
+            start := statements[statements.len() - 1].clone()
+            frames.pop()
+            statements.pop()
+            if frame.0 == "function-body" { break }
+            body := node(&mut p, "block", token, children.slice(start.clone(), children.len()))
+            children = children.slice(0, start)
+            children.push(body)
+            label := frame.0.clone()
+            if label == "if" {
+                after := p.cursor.clone()
+                trivia(&mut p, tokens)
+                if current(&mut p, tokens).1 == "else" {
+                    take(&mut p, tokens)
+                    if current(&mut p, tokens).1 == "if" {
+                        frames.push(("else-chain", frame.1, frame.2, frame.3, frame.4))
+                        statements.push(children.len())
+                        continue
+                    }
+                    opener, problem := expect(&mut p, tokens, "{")
+                    if problem != noerr { return Parser{cursor: 0, base: 0, nodes: []}, [], problem }
+                    frames.push(("else", frame.1, frame.2, frame.3, frame.4))
+                    statements.push(children.len())
+                    trivia(&mut p, tokens)
+                    continue
+                }
+                p.cursor = after
+            }
+            kind := if label == "else" { "if" } else { label }
+            fields := children.slice(frame.4.clone(), children.len())
+            children = children.slice(0, frame.4.clone())
+            completed.push(node(&mut p, kind, task_token(frame), fields))
+            continue
+        }
+        if token.1 == "if" || token.1 == "for" {
+            take(&mut p, tokens)
+            base := children.len()
+            if token.1 == "if" {
+                condition, problem := expression(&mut p, tokens)
+                if problem != noerr { return Parser{cursor: 0, base: 0, nodes: []}, [], problem }
+                children.push(condition)
+            } else {
+                fields, problem := loop_header(&mut p, tokens)
+                if problem != noerr { return Parser{cursor: 0, base: 0, nodes: []}, [], problem }
+                # A loop header contains at most an initializer, condition,
+                # and post assignment. Append each present field in order.
+                first := fields.get(0)
+                second := fields.get(1)
+                third := fields.get(2)
+                if first.is_some { children.push(first.value) }
+                if second.is_some { children.push(second.value) }
+                if third.is_some { children.push(third.value) }
+            }
+            opener, problem := expect(&mut p, tokens, "{")
+            if problem != noerr { return Parser{cursor: 0, base: 0, nodes: []}, [], problem }
+            frames.push(parse_task(token.1.clone(), token, base))
+            statements.push(children.len())
+            trivia(&mut p, tokens)
+            continue
+        }
+        statement, problem := simple_statement(&mut p, tokens)
+        if problem != noerr { return Parser{cursor: 0, base: 0, nodes: []}, [], problem }
+        children.push(statement)
+        line_error := statement_end(&mut p, tokens)
+        if line_error != noerr { return Parser{cursor: 0, base: 0, nodes: []}, [], line_error }
+        trivia(&mut p, tokens)
+    }
+    if frames.len() == 0 { return p, children, noerr }
+    return Parser{cursor: 0, base: 0, nodes: []}, [], error("unterminated function body")
+}
+
+func function_body(p: &mut Parser, tokens: &list<Token>) (list<int>, err) {
+    snapshot := Parser{cursor: p.cursor.clone(), base: p.base.clone(), nodes: p.nodes.clone()}
+    parsed, statements, problem := function_body_state(snapshot, tokens)
+    if problem != noerr { return [], problem }
+    p.cursor = parsed.cursor
+    p.nodes = parsed.nodes
+    return statements, noerr
+}
+
+func starts_type(token: Token) bool {
+    return token.0 == "word" || token.1 == "(" || token.1 == "&" || token.1 == "func"
+}
+
+func type_delimiter(spelling: str) str {
+    if spelling == "func" { return "(" }
+    if ["list", "map", "opt", "channel", "handle"].contains(spelling) { return "<" }
+    return ""
+}
+
+func type_state(p: Parser, tokens: &list<Token>) (Parser, int, err) {
+    tasks: list<ParseTask> = [("type", "", 0, 0, 0)]
+    values: list<int>
+    # A step consumes a token, schedules a type that consumes one on
+    # the next step, or completes a task scheduled by an earlier step.
+    # Four steps per token cover all three cases.
+    for step := 0; step < tokens.len() * 4 + 1; step = step + 1 {
+        if tasks.len() > 48 {
+            token := current(&mut p, tokens)
+            return Parser{cursor: 0, base: 0, nodes: []}, 0, nesting_error(token.clone())
+        }
+        if tasks.len() == 0 { break }
+        top := tasks.get(tasks.len() - 1)
+        task := if top.is_some { top.value } else { empty_parse_task() }
+        tasks.pop()
+        action := task.0.clone()
+        if action == "type" {
+            token := take(&mut p, tokens)
+            delimiter := type_delimiter(token.1.clone())
+            if token.1 == "&" {
+                if current(&mut p, tokens).1 == "mut" {
+                    qualifier := take(&mut p, tokens)
+                    token.1 = "&mut"
+                    token.3 = qualifier.3
+                }
+                tasks.push(parse_task("reference", token, values.len()))
+                tasks.push(("type", "", 0, 0, 0))
+            } else if token.1 == "(" || delimiter != "" {
+                if delimiter != "" {
+                    opener, problem := expect(&mut p, tokens, delimiter)
+                    if problem != noerr { return Parser{cursor: 0, base: 0, nodes: []}, 0, problem }
+                }
+                tasks.push(parse_task("arguments", token, values.len()))
+            } else if token.0 == "word" {
+                if current(&mut p, tokens).1 == "::" {
+                    take(&mut p, tokens)
+                    member := take(&mut p, tokens)
+                    if member.0 != "word" {
+                        return Parser{cursor: 0, base: 0, nodes: []}, 0, expected_error(member.clone(), "a type name")
+                    }
+                    qualified: Token = ("word", token.1 + "::" + member.1, token.2, member.3)
+                    values.push(node(&mut p, "type-name", qualified, []))
+                } else {
+                    values.push(node(&mut p, "type-name", token, []))
+                }
+            } else {
+                return Parser{cursor: 0, base: 0, nodes: []}, 0, expected_error(token.clone(), "a type")
+            }
+        } else if action == "arguments" || action == "type-separator" {
+            opener: Token = ("", task.1.clone(), task.2.clone(), task.3.clone())
+            container := opener.1 != "(" && opener.1 != "func"
+            close     := if container { ">" } else { ")" }
+            token := current(&mut p, tokens)
+            if token.0 == "newline" || token.0 == "comment" {
+                take(&mut p, tokens)
+                tasks.push(task)
+                continue
+            }
+            if action == "type-separator" && token.1 == "," {
+                take(&mut p, tokens)
+                tasks.push(parse_task("arguments", opener, task.4))
+                continue
+            } else if action == "type-separator" && token.1 != close {
+                return Parser{cursor: 0, base: 0, nodes: []}, 0, expected_error(token.clone(), close)
+            }
+            if token.1 == close {
+                take(&mut p, tokens)
+                opener.3 = token.3
+                if container {
+                    if opener.1 == "map" {
+                        if task.4 != values.len() - 2 {
+                            return Parser{cursor: 0, base: 0, nodes: []}, 0, expected_error(opener.clone(), "2 type arguments")
+                        }
+                    } else if task.4 != values.len() - 1 {
+                        return Parser{cursor: 0, base: 0, nodes: []}, 0, expected_error(opener.clone(), "1 type arguments")
+                    }
+                } else if opener.1 == "(" && task.4 == values.len() {
+                    return Parser{cursor: 0, base: 0, nodes: []}, 0, error("E302 %d..%d expected a nonempty tuple type", opener.2,
+                            opener.3)
+                }
+                if opener.1 == "func" && starts_type(current(&mut p, tokens)) {
+                    tasks.push(parse_task("function-result", opener, task.4))
+                    tasks.push(("type", "", 0, 0, 0))
+                } else {
+                    tasks.push(parse_task("type-arguments", opener, task.4))
+                }
+            } else {
+                tasks.push(parse_task("type-separator", opener, task.4))
+                tasks.push(("type", "", 0, 0, 0))
+            }
+        } else {
+            children := values.slice(task.4.clone(), values.len())
+            values = values.slice(0, task.4)
+            token: Token = ("", task.1, task.2, task.3)
+            values.push(node(&mut p, action, token, children))
+        }
+    }
+    if tasks.len() != 0 {
+        token := current(&mut p, tokens)
+        return Parser{cursor: 0, base: 0, nodes: []}, 0, nesting_error(token.clone())
+    }
+    if values.len() != 0 { return p, values[values.len() - 1].clone(), noerr }
+    return Parser{cursor: 0, base: 0, nodes: []}, 0, error("expected a type")
+}
+
+func type_expression(p: &mut Parser, tokens: &list<Token>) (int, err) {
+    # A type allocates nodes in order and refers only to nodes it creates.
+    # Keep its pending nodes separate until the whole type has parsed.
+    snapshot := Parser{cursor: p.cursor.clone(), base: p.base.clone() + p.nodes.len(), nodes: []}
+    parsed, root, problem := type_state(snapshot, tokens)
+    if problem != noerr { return 0, problem }
+    p.cursor = parsed.cursor
+    for row in parsed.nodes { p.nodes.push(row) }
+    return root, noerr
+}
+
+# A failed parameter list does not publish a partial syntax tree.
+func parameter_state(p: Parser, tokens: &list<Token>, opener: Token) (Parser, int, err) {
+    bindings: list<int>
+    trivia(&mut p, tokens)
+    # Each complete iteration consumes a name, colon, type and comma.
+    # Bound dispatch by the token count independently of helper cursors.
+    for index := 0; index < tokens.len(); index = index + 1 {
+        if p.cursor >= tokens.len() { break }
+        if current(&mut p, tokens).1 == ")" { break }
+        name, name_error := named(&mut p, tokens, "a parameter name")
+        if name_error != noerr { return Parser{cursor: 0, base: 0, nodes: []}, 0, name_error }
+        colon, colon_error := expect(&mut p, tokens, ":")
+        if colon_error != noerr { return Parser{cursor: 0, base: 0, nodes: []}, 0, colon_error }
+        ty, type_error := type_expression(&mut p, tokens)
+        if type_error != noerr { return Parser{cursor: 0, base: 0, nodes: []}, 0, type_error }
+        bindings.push(node(&mut p, "parameter", name, [ty]))
+        trivia(&mut p, tokens)
+        if current(&mut p, tokens).1 != "," { break }
+        take(&mut p, tokens)
+        trivia(&mut p, tokens)
+    }
+    closer, close_error := expect(&mut p, tokens, ")")
+    if close_error != noerr { return Parser{cursor: 0, base: 0, nodes: []}, 0, close_error }
+    root := node(&mut p, "parameters", ("", "", opener.2, closer.3), bindings)
+    return p, root, noerr
+}
+
+func parameters(p: &mut Parser, tokens: &list<Token>, opener: Token) (int, err) {
+    snapshot := Parser{cursor: p.cursor.clone(), base: p.base.clone(), nodes: p.nodes.clone()}
+    parsed, root, problem := parameter_state(snapshot, tokens, opener)
+    if problem != noerr { return 0, problem }
+    p.cursor = parsed.cursor
+    p.nodes = parsed.nodes
+    return root, noerr
+}
+
+func function(p: &mut Parser, tokens: &list<Token>) (int, err) {
+    name, name_error := named(p, tokens, "a function name")
+    if name_error != noerr { return 0, name_error }
+    opener, open_error := expect(p, tokens, "(")
+    if open_error != noerr { return 0, open_error }
+    params, parameter_error := parameters(p, tokens, opener)
+    if parameter_error != noerr { return 0, parameter_error }
+    result_id := 0
+    if starts_type(current(p, tokens)) {
+        ty, result_error := type_expression(p, tokens)
+        if result_error != noerr { return 0, result_error }
+        result_id = ty
+    } else {
+        result_id = node(p, "no-result", empty_token(), [])
+    }
+    marker, body_error := expect(p, tokens, "{")
+    if body_error != noerr { return 0, body_error }
+    body, statements_error := function_body(p, tokens)
+    if statements_error != noerr { return 0, statements_error }
+    return node(p, "function", name, [params, result_id] + body), noerr
+}
+
+func declared_name(p: &mut Parser, tokens: &list<Token>) (Token, err) {
+    token := take(p, tokens)
+    if token.0 == "word" { return token, noerr }
+    return empty_token(), expected_error(token.clone(), "an identifier")
+}
+
+func record_declaration(p: &mut Parser, tokens: &list<Token>, kind: str) (int, err) {
+    name, name_error := declared_name(p, tokens)
+    if name_error != noerr { return 0, name_error }
+    opener, open_error := expect(p, tokens, "{")
+    if open_error != noerr { return 0, open_error }
+    trivia(p, tokens)
+    members: list<int>
+    names: map<str, str>
+    complete := false
+    # A member and its comma always consume tokens. The extra attempt
+    # preserves the missing-member diagnostic at the end of input.
+    for step := 0; step < tokens.len() + 1; step = step + 1 {
+        member, member_error := named(p, tokens, "a field or variant name")
+        if member_error != noerr { return 0, member_error }
+        if names.get(member.1.clone()).is_some {
+            return 0, error("E304 %d..%d field or variant %s declared twice ⇒ remove the duplicate", member.2, member.3,
+                    debug_text(member.1))
+        }
+        names.put(member.1.clone(), "")
+        children: list<int>
+        if kind == "struct" {
+            colon, colon_error := expect(p, tokens, ":")
+            if colon_error != noerr { return 0, colon_error }
+            ty, type_error := type_expression(p, tokens)
+            if type_error != noerr { return 0, type_error }
+            children.push(ty)
+        } else if current(p, tokens).1 == "(" {
+            payload, payload_error := type_expression(p, tokens)
+            if payload_error != noerr { return 0, payload_error }
+            children = arena::get(&p.nodes, payload - p.base.clone()).4
+        }
+        members.push(node(p, "member", member, children))
+        comma, comma_error := expect(p, tokens, ",")
+        if comma_error != noerr { return 0, comma_error }
+        trivia(p, tokens)
+        if current(p, tokens).1 == "}" {
+            take(p, tokens)
+            complete = true
+            break
+        }
+    }
+    if complete { return node(p, kind, name, members), noerr }
+    token := current(p, tokens)
+    return 0, expected_error(token.clone(), "a field or variant name")
+}
+
+# Publish expression nodes only after a successful parse. A nested native
+# proof expression starts with its own empty rows.
+func proof_expression(p: &mut Parser, tokens: &list<Token>) (int, err) {
+    pending := Parser{cursor: p.cursor.clone(), base: p.base.clone() + p.nodes.len(), nodes: []}
+    root, problem := expression(&mut pending, tokens)
+    if problem != noerr { return 0, problem }
+    p.cursor = pending.cursor
+    p.nodes = p.nodes.clone() + pending.nodes
+    return root, noerr
+}
+
+func proof_block(p: &mut Parser, tokens: &list<Token>) (int, err) {
+    open, open_error := expect(p, tokens, "{")
+    if open_error != noerr { return 0, open_error }
+    frames := [parse_task("proof", open, 0)]
+    children: list<int>
+    trivia(p, tokens)
+    # Every iteration consumes a proof token or closes a completed frame.
+    for step := 0; step < tokens.len() * 2 + 1; step = step + 1 {
+        token := current(p, tokens)
+        if token.0 == "eof" { return 0, expected_error(token.clone(), "an expression") }
+        if frames.len() > 48 { return 0, nesting_error(token.clone()) }
+        if token.1 == "}" {
+            take(p, tokens)
+            closing_root := frames.len() == 1
+            frame := frames[frames.len() - 1].clone()
+            frames.pop()
+            elements := children.slice(frame.4.clone(), children.len())
+            children = children.slice(0, frame.4.clone())
+            children.push(node(p, frame.0.clone(), task_token(frame), elements))
+            if closing_root { break }
+        } else if token.1 == "done" {
+            take(p, tokens)
+            children.push(node(p, "done", token, []))
+            problem := statement_end(p, tokens)
+            if problem != noerr { return 0, problem }
+        } else if token.1 == "auto" {
+            take(p, tokens)
+            children.push(node(p, "auto", token, []))
+            problem := statement_end(p, tokens)
+            if problem != noerr { return 0, problem }
+        } else if token.1 == "case" || token.1 == "cases" || token.1 == "induct" {
+            take(p, tokens)
+            first := children.len()
+            if token.1 == "case" {
+                goal, goal_error := proof_expression(p, tokens)
+                if goal_error != noerr { return 0, goal_error }
+                children.push(goal)
+            } else {
+                name, name_error := named(p, tokens, "a proof binder")
+                if name_error != noerr { return 0, name_error }
+                children.push(node(p, "proof-binder", name, []))
+            }
+            marker, marker_error := expect(p, tokens, "{")
+            if marker_error != noerr { return 0, marker_error }
+            frames.push(parse_task(token.1.clone(), token, first))
+        } else {
+            goal, goal_error := proof_expression(p, tokens)
+            if goal_error != noerr { return 0, goal_error }
+            children.push(node(p, "proof-step", token, [goal]))
+            problem := statement_end(p, tokens)
+            if problem != noerr { return 0, problem }
+        }
+        trivia(p, tokens)
+    }
+    if frames.len() == 0 { return children[0].clone(), noerr }
+    return 0, error("unterminated proof")
+}
+
+func law_binders(p: &mut Parser, tokens: &list<Token>) (list<int>, err) {
+    children: list<int>
+    # Each successful binder consumes tokens. Keep one final attempt
+    # so a missing binder gets the same diagnostic at the end of input.
+    for step := 0; step < tokens.len() + 1; step = step + 1 {
+        binder, binder_error := named(p, tokens, "a law binder")
+        if binder_error != noerr { return [], binder_error }
+        colon, colon_error := expect(p, tokens, ":")
+        if colon_error != noerr { return [], colon_error }
+        ty, type_error := type_expression(p, tokens)
+        if type_error != noerr { return [], type_error }
+        children.push(node(p, "parameter", binder, [ty]))
+        if current(p, tokens).1 != "," { break }
+        take(p, tokens)
+        trivia(p, tokens)
+    }
+    return children, noerr
+}
+
+func law_declaration(p: &mut Parser, tokens: &list<Token>) (int, err) {
+    name, name_error := named(p, tokens, "a law name")
+    if name_error != noerr { return 0, name_error }
+    children: list<int>
+    has_sig_binders := false
+    if current(p, tokens).1 == "(" {
+        has_sig_binders = true
+        take(p, tokens)
+        trivia(p, tokens)
+        if current(p, tokens).1 != ")" {
+            binders, binder_error := law_binders(p, tokens)
+            if binder_error != noerr { return 0, binder_error }
+            children = binders
+            trivia(p, tokens)
+        }
+        close_p, close_p_error := expect(p, tokens, ")")
+        if close_p_error != noerr { return 0, close_p_error }
+        trivia(p, tokens)
+    }
+    open, open_error := expect(p, tokens, "{")
+    if open_error != noerr { return 0, open_error }
+    trivia(p, tokens)
+    if !has_sig_binders && current(p, tokens).1 == "for" {
+        take(p, tokens)
+        binders, binder_error := law_binders(p, tokens)
+        if binder_error != noerr { return 0, binder_error }
+        children = binders
+        colon, problem := expect(p, tokens, ":")
+        if problem != noerr { return 0, problem }
+    }
+    goal, goal_error := expression(p, tokens)
+    if goal_error != noerr { return 0, goal_error }
+    children.push(goal)
+    trivia(p, tokens)
+    close, close_error := expect(p, tokens, "}")
+    if close_error != noerr { return 0, close_error }
+    saved := p.cursor.clone()
+    trivia(p, tokens)
+    if current(p, tokens).1 == "proof" {
+        take(p, tokens)
+        proof_id, proof_error := proof_block(p, tokens)
+        if proof_error != noerr { return 0, proof_error }
+        children.push(proof_id)
+    } else {
+        p.cursor = saved
+    }
+    return node(p, "law", name, children), noerr
+}
+
+func declaration(p: &mut Parser, tokens: &list<Token>) (int, err) {
+    token := take(p, tokens)
+    if token.1 == "func" { return function(p, tokens) }
+    if token.1 == "law" { return law_declaration(p, tokens) }
+    if token.1 == "struct" || token.1 == "choice" { return record_declaration(p, tokens, token.1) }
+    if token.1 == "type" {
+        name, name_error := declared_name(p, tokens)
+        if name_error != noerr { return 0, name_error }
+        separator, separator_error := expect(p, tokens, "=")
+        if separator_error != noerr { return 0, separator_error }
+        trivia(p, tokens)
+        component, type_error := type_expression(p, tokens)
+        if type_error != noerr { return 0, type_error }
+        return node(p, "alias", name, [component]), noerr
+    }
+    if token.1 == "const" {
+        name, problem := declared_name(p, tokens)
+        if problem != noerr { return 0, problem }
+        return binding(p, tokens, name, "=", "constant")
+    }
+    return 0, expected_error(token.clone(), "import, const, type, struct, choice, func, or law")
+}
+
+# The local arena contains only this declaration. Its IDs include the
+# number of rows already published by earlier declarations.
+func declarations(tokens: list<Token>, start: int) (list<Node>, list<int>, err) {
+    cursor := start
+    nodes: list<Node>
+    items: list<int>
+    complete := false
+    # Each declaration consumes at least its keyword, so the input ends
+    # within one step per token.
+    for step := 0; step < tokens.len() + 1; step = step + 1 {
+        if cursor >= tokens.len() {
+            complete = true
+            break
+        }
+        p := Parser{cursor: cursor.clone(), base: nodes.len(), nodes: []}
+        if current(&mut p, &tokens).0 == "eof" {
+            complete = true
+            break
+        }
+        item, problem := declaration(&mut p, &tokens)
+        if problem != noerr { return [], [], problem }
+        line_error := end_line(&mut p, &tokens)
+        if line_error != noerr { return [], [], line_error }
+        items.push(item)
+        for row in p.nodes { nodes.push(row) }
+        cursor = p.cursor
+    }
+    if !complete { return [], [], error("E302 declarations did not consume their input") }
+    return nodes, items, noerr
+}
+
+func program(source: str) (list<str>, list<Node>, list<int>, err) {
+    raw, lex_error := lexer::lex(source)
+    if lex_error != noerr { return [], [], [], lex_error }
+    tokens := lexer::compact_trivia(&raw)
+    header, import_error := imports(&tokens)
+    if import_error != noerr { return [], [], [], import_error }
+    nodes, roots, problem := declarations(tokens, header.1.clone())
+    if problem != noerr { return [], [], [], problem }
+    return header.0, nodes, roots, noerr
+}
+
+# Parse a module given as a list of lines. The backend's embedded runtime
+# uses this, because a Pleb string literal cannot hold a newline.
+func program_lines(lines: list<str>) (list<str>, list<Node>, list<int>, err) {
+    raw: list<Token>
+    offset := 0
+    for line in lines {
+        tokens, lex_error := lexer::lex(line.clone())
+        if lex_error != noerr { return [], [], [], lex_error }
+        for token in tokens {
+            if token.0 == "eof" { continue }
+            raw.push((token.0.clone(), token.1.clone(), token.2 + offset, token.3 + offset))
+        }
+        offset = offset + line.len()
+        raw.push(("newline", "", offset.clone(), offset + 1))
+        offset = offset + 1
+    }
+    raw.push(("eof", "", offset.clone(), offset))
+    tokens := lexer::compact_trivia(&raw)
+    header, import_error := imports(&tokens)
+    if import_error != noerr { return [], [], [], import_error }
+    nodes, roots, problem := declarations(tokens, header.1.clone())
+    if problem != noerr { return [], [], [], problem }
+    return header.0, nodes, roots, noerr
+}

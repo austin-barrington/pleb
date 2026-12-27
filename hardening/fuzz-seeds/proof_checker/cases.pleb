@@ -1,0 +1,8 @@
+func max(a: int, b: int) int { return if a >= b { a } else { b } }
+law max_commutes {
+    for a: int, b: int: max(a, b) == max(b, a)
+}
+proof {
+    case a >= b { done }
+    case b > a { done }
+}

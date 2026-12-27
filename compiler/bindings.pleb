@@ -1,0 +1,115 @@
+import std/str
+
+type Node = (str, str, int, int, list<int>)
+type Task = (str, int)
+
+# Name uses and declarations keep their original IDs and byte spans.
+# Only a binding that hides another local needs a distinct lowering key.
+func declare(nodes: &mut list<Node>, id: int, start: int, names: &mut map<str, str>,
+        changes: &mut list<(str, str)>, original: &mut map<str, str>) {
+    item := nodes[id.clone()].clone()
+    name := item.1.clone()
+    if name == "_" { return }
+    previous := names.get(name.clone())
+    key := name.clone()
+    local := false
+    for i := start; i < changes.len(); i = i + 1 {
+        if changes[i.clone()].0 == name { local = true
+            break }
+    }
+    if previous.is_some {
+        if local { key = previous.value.clone() }
+        else {
+            key = "@local-" + id.to_str() + "-" + name.clone()
+            changes.push((name.clone(), previous.value.clone()))
+            original.put(key.clone(), name.clone())
+        }
+    } else { changes.push((name.clone(), "")) }
+    names.put(name.clone(), key.clone())
+    if key != name { nodes[id] = (item.0, key, item.2, item.3, item.4) }
+}
+
+func schedule(children: list<int>, action: str, work: &mut list<Task>) {
+    for index := children.len() - 1; index >= 0; index = index - 1 {
+        work.push((action.clone(), children[index.clone()].clone()))
+    }
+}
+
+func distinguish(nodes: &mut list<Node>, function: Node) map<str, str> {
+    original: map<str, str>
+    names: map<str, str>
+    for id in nodes[function.4[0].clone()].4.clone() {
+        name := nodes[id].1.clone()
+        names.put(name.clone(), name)
+    }
+    changes: list<(str, str)>
+    marks := [0]
+    work: list<Task>
+    schedule(function.4.slice(2, function.4.len()), "visit", &mut work)
+    for work.len() != 0 {
+        popped := work.pop()
+        if popped.is_some {
+            action, id := popped.value
+            start := marks[marks.len() - 1].clone()
+            if action == "leave" {
+                for changes.len() > start {
+                    undo := changes.pop()
+                    if undo.is_some {
+                        name, key := undo.value
+                        if key == "" { names.delete(name) } else { names.put(name, key) }
+                    }
+                }
+                marks.pop()
+                continue
+            }
+            if action == "declare" {
+                declare(nodes, id, start, &mut names, &mut changes, &mut original)
+                continue
+            }
+            item := nodes[id.clone()].clone()
+            kind := item.0.clone()
+            if action == "arm" || kind == "block" || kind == "for" {
+                marks.push(changes.len())
+                work.push(("leave", id.clone()))
+            }
+            if action == "arm" {
+                work.push(("visit", item.4[1].clone()))
+                pattern := nodes[item.4[0].clone()].clone()
+                for pattern.0 == "tuple" && pattern.4.len() == 1 { pattern = nodes[pattern.4[0].clone()].clone() }
+                if pattern.0 == "call" {
+                    schedule(pattern.4.slice(1, pattern.4.len()), "declare", &mut work)
+                }
+            } else if kind == "case" {
+                schedule(item.4.slice(1, item.4.len()), "arm", &mut work)
+                work.push(("visit", item.4[0].clone()))
+            } else if kind == "binding-group" {
+                last := item.4.len() - 1
+                schedule(item.4.slice(0, last.clone()), "declare", &mut work)
+                work.push(("visit", item.4[last].clone()))
+            } else if kind == "for" && item.4.len() >= 3 && nodes[item.4[0].clone()].0 == "range-name" {
+                last := item.4.len() - 1
+                work.push(("visit", item.4[last.clone()].clone()))
+                schedule(item.4.slice(0, last.clone() - 1), "declare", &mut work)
+                work.push(("visit", item.4[last - 1].clone()))
+            } else if kind == "name" {
+                known := names.get(item.1.clone())
+                if known.is_some {
+                    key := known.value
+                    if key != item.1 { nodes[id] = (kind, key, item.2, item.3, item.4) }
+                }
+            } else if !(kind == "projection" && item.1.starts_with("::")) && kind != "anonymous-function" {
+                if kind == "bind" || kind == "typed-binding" { work.push(("declare", id)) }
+                schedule(item.4, "visit", &mut work)
+            }
+        }
+    }
+    return original
+}
+
+func diagnostic(message: str, names: &map<str, str>) str {
+    text := message
+    for key, name in names.clone() {
+        text = str::join(name, text.split(key))
+    }
+    return text
+}

@@ -1,0 +1,3 @@
+# Version metadata stamped into release builds (deterministic across Stage 2 and Stage 3).
+func number() str { return "0.1.0" }
+func revision() str { return "" }

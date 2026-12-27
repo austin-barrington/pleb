@@ -1,0 +1,27 @@
+import std/io
+import std/str
+
+struct WideAlignmentSample {
+    alpha_field_name: int,
+    short: str,
+    much_longer_aligned_field_identifier: bool,
+}
+
+func wrap_boundary_test(alpha: int, beta: int, gamma: int, delta: int, epsilon: int) int {
+    a := alpha + beta + gamma + delta + epsilon + 100000000 + 200000000 + 300000000 + 40000
+    b := alpha + beta + gamma + delta + epsilon + 100000000 + 200000000 + 300000000 + 400000
+    c := alpha + beta + gamma + delta + epsilon + 100000000 + 200000000 + 300000000 + 4000000
+    return a + b + c
+}
+
+func main() err {
+    sample := WideAlignmentSample{
+        alpha_field_name: wrap_boundary_test(1, 2, 3, 4, 5),
+        short: "ok",
+        much_longer_aligned_field_identifier: true,
+    }
+    if sample.much_longer_aligned_field_identifier {
+        return io::print(sample.short)
+    }
+    return noerr
+}

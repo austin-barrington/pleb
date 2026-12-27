@@ -1,0 +1,163 @@
+# Channel-backed counting semaphore (permits > 0).
+struct Semaphore {
+    permits: channel<int>,
+    cap:     int,
+}
+
+# Channel-backed mutual exclusion lock built from a 1-permit Semaphore.
+struct Mutex {
+    lock_ch: channel<int>,
+}
+
+# Channel-backed WaitGroup awaiting `count` worker completions.
+struct WaitGroup {
+    done_ch: channel<int>,
+    count:   int,
+}
+
+# Channel-backed one-shot initialization gate.
+struct Once {
+    token_ch: channel<int>,
+}
+
+# Typed channels, noncapturing threads, wait groups, semaphores, and mutual exclusion.
+
+# Sends an integer value on a typed channel.
+func send_int(channel_value: channel<int>, value: int) err {
+    return channel_value.send(value)
+}
+
+# Pure helper: validates semaphore / channel capacity (> 0).
+func valid_capacity(cap: int) bool {
+    return cap >= 1
+}
+
+# Pure helper: updates a WaitGroup pending count safely (clamped >= 0).
+func wg_next_count(cur: int, delta: int) int {
+    next := cur + delta
+    if next < 0 { return 0 }
+    return next
+}
+
+# Creates a counting Semaphore initialized with `permits` available tokens.
+func sem_new(permits: int) (Semaphore, err) {
+    if !valid_capacity(permits.clone()) {
+        ch := sync::channel<int>(1)
+        return Semaphore{permits: ch, cap: 0}, error("sync: semaphore permits must be >= 1")
+    }
+    ch := sync::channel<int>(permits.clone())
+    for i := 0; i < permits; i = i + 1 {
+        serr := ch.send(1)
+        if serr != noerr { return Semaphore{permits: ch, cap: 0}, serr }
+    }
+    return Semaphore{permits: ch, cap: permits}, noerr
+}
+
+# Acquires one permit from the Semaphore, blocking until available.
+func sem_acquire(sem: &Semaphore) err {
+    v, rerr := sem.permits.recv()
+    return rerr
+}
+
+# Releases one permit back to the Semaphore.
+func sem_release(sem: &Semaphore) err {
+    return sem.permits.send(1)
+}
+
+# Creates an unlocked Mutex.
+func mutex_new() (Mutex, err) {
+    ch   := sync::channel<int>(1)
+    serr := ch.send(1)
+    if serr != noerr { return Mutex{lock_ch: ch}, serr }
+    return Mutex{lock_ch: ch}, noerr
+}
+
+# Acquires the Mutex.
+func mutex_lock(m: &Mutex) err {
+    v, rerr := m.lock_ch.recv()
+    return rerr
+}
+
+# Releases the Mutex.
+func mutex_unlock(m: &Mutex) err {
+    return m.lock_ch.send(1)
+}
+
+# Creates a WaitGroup expecting `total` calls to wg_done().
+func wg_new(total: int) (WaitGroup, err) {
+    cap := if total > 0 { total.clone() } else { 1 }
+    ch  := sync::channel<int>(cap)
+    return WaitGroup{done_ch: ch, count: if total > 0 { total } else { 0 }}, noerr
+}
+
+# Signals completion of one WaitGroup task.
+func wg_done(wg: &WaitGroup) err {
+    return wg.done_ch.send(1)
+}
+
+# Blocks until all `count` tasks have signaled wg_done().
+func wg_wait(wg: &mut WaitGroup) err {
+    for wg.count > 0 {
+        v, rerr := wg.done_ch.recv()
+        if rerr != noerr { return rerr }
+        wg.count = wg_next_count(wg.count.clone(), -1)
+    }
+    return noerr
+}
+
+# Creates a Once gate with a single execution token.
+func once_new() (Once, err) {
+    ch   := sync::channel<int>(1)
+    serr := ch.send(1)
+    if serr != noerr { return Once{token_ch: ch}, serr }
+    cerr := ch.close()
+    if cerr != noerr { return Once{token_ch: ch}, cerr }
+    return Once{token_ch: ch}, noerr
+}
+
+# Returns true for the single winning caller of once_claim(), false for all subsequent callers.
+func once_claim(o: &Once) bool {
+    v, rerr := o.token_ch.recv()
+    return rerr == noerr
+}
+
+law valid_capacity_positive {
+    valid_capacity(1) && valid_capacity(64) && !valid_capacity(0) && !valid_capacity(-1)
+}
+proof {
+    done
+}
+
+law valid_capacity_rejects_nonpos {
+    for c: int: if c < 1 { !valid_capacity(c) } else { true }
+}
+proof {
+    case c < 1 {
+        done
+    }
+    case c >= 1 {
+        done
+    }
+}
+
+law wg_next_count_clamps_negative {
+    for cur: int, delta: int: if cur + delta < 0 { wg_next_count(cur, delta) == 0 } else {
+        wg_next_count(cur,
+                delta) == cur + delta
+    }
+}
+proof {
+    case cur + delta < 0 {
+        done
+    }
+    case cur + delta >= 0 {
+        done
+    }
+}
+
+law wg_next_count_samples {
+    wg_next_count(3, -1) == 2 && wg_next_count(1, -1) == 0 && wg_next_count(0, -1) == 0
+}
+proof {
+    done
+}

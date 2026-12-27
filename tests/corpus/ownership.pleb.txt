@@ -1,0 +1,459 @@
+Portable ownership cases from the Rust reference suite.
+=== E030@11:7:2 read after move
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func sample() {
+ x := 1
+ take(x)
+ read(&x)
+}
+=== E038@11:7:1 move after assignment move
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func sample() {
+ x := 1
+ y := x
+ take(x)
+}
+=== E031@10:16:6 overlapping mutable call arguments
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func sample() {
+ x := 1
+ touch(&mut x, &mut x)
+}
+=== E032@10:16:2 mutable and shared call arguments
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func sample() {
+ x := 1
+ mixed(&mut x, &x)
+}
+=== E032@11:2:1 assign under shared loan
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func sample() {
+ x := 1
+ r := &x
+ x = 2
+ read(r)
+}
+=== E031@11:7:1 move under mutable loan
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func sample() {
+ x := 1
+ r := &mut x
+ take(x)
+ write(r)
+}
+=== E033@8:1:6 reference in record
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+struct Escape { field: &int, }
+=== E033@9:1:6 reference alias in choice payload
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+type Alias = &int
+choice Escape { item(list<Alias>), }
+=== E034@8:1:4 return reference
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func escape(x: &int) &int { return x }
+=== E034@8:1:4 return optional reference
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func escape(x: &int) opt<&int> { return opt.some(x) }
+=== E035@8:22:8 borrow temporary expression
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func sample() { read(&(1 + 2)) }
+=== E033@10:7:4 reference in list
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func sample() {
+ x := 1
+ y := [&x]
+}
+=== E039@8:37:6 move through shared record
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func project(x: &Pair) int { return x.left }
+=== E041@8:26:6 write through shared record
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func project(x: &Pair) { x.left = 4 }
+=== E041@8:31:9 push through shared list
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func project(x: &list<int>) { x.push(4) }
+=== E038@11:7:1 move along one branch
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func branch(flag: bool) {
+ x := 1
+ if flag { take(x) }
+ take(x)
+}
+=== E038@10:13:1 move in repeating loop
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func repeat() {
+ x := 1
+ for { take(x) }
+}
+=== E033@8:1:4 loan escapes block
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func escape() {
+ x := 1
+ r := &x
+ if true {
+ y := 2
+ r = &y
+ }
+ read(r)
+}
+=== E033@8:1:4 loan escapes block with shadowing
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func escape() {
+ x := 1
+ r := &x
+ if true {
+ y := 2
+ r = &y
+ y := 3
+ }
+ read(r)
+}
+=== E031@10:7:11 overlapping mutable field loans
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func overlap(x: &mut Pair) {
+ a := &mut x.left
+ b := &mut x.left
+ write(a)
+ write(b)
+}
+=== E031@8:38:1 passing the same mutable loan twice
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func overlap(x: &mut int) { touch(x, x) }
+=== ok write after last shared use
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func sample() {
+ x := 1
+ r := &x
+ read(r)
+ x = 2
+ take(x)
+}
+=== ok clone before move
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func sample() {
+ x := 1
+ y := x.clone()
+ take(x)
+ take(y)
+}
+=== ok disjoint mutable call arguments
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func sample() {
+ p := Pair{left: 1, right: 2}
+ touch(&mut p.left, &mut p.right)
+}
+=== ok write through mutable record
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func project(x: &mut Pair) { x.left = 4 }
+=== ok clone shared field
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func project(x: &Pair) int { return x.left.clone() }
+=== ok disjoint mutable field loans
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func project(x: &mut Pair) {
+ a := &mut x.left
+ b := &mut x.right
+ write(a)
+ write(b)
+}
+=== ok move in returning branch
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func branch(flag: bool) {
+ x := 1
+ if flag {
+ take(x)
+ return
+ }
+ take(x)
+}
+=== ok reinitialize after conditional move
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func branch(flag: bool) {
+ x := 1
+ if flag { take(x) }
+ x = 2
+ take(x)
+}
+=== ok fresh value per iteration
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func repeat() {
+ for {
+ x := 1
+ take(x)
+ }
+}
+=== ok restore value before continue
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func repeat() {
+ x := 1
+ for {
+ take(x)
+ x = 2
+ continue
+ }
+}
+=== ok move before break
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func repeat() {
+ x := 1
+ for {
+ take(x)
+ break
+ }
+}
+=== ok sequential reborrows
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func forward(r: &mut int) {
+ write(r)
+ write(r)
+}
+=== ok redirect shared reference
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func sample() {
+ x := 1
+ y := 2
+ r := &x
+ r = &y
+ x = 3
+ read(r)
+}
+=== ok assign and use shared reference
+struct Pair { left: int, right: int, }
+func read(x: &int) {}
+func write(x: &mut int) {}
+func take(x: int) {}
+func touch(x: &mut int, y: &mut int) {}
+func mixed(x: &mut int, y: &int) {}
+
+func sample() {
+ x := 1
+ r := &x
+ a := r
+ read(a)
+}
+=== E031@8:5:14 ancestor reassignment overlaps a live child loan
+struct Node { children: list<Node>, }
+func example() {
+    tree := Node{children: [Node{children: [Node{children: []}]}]}
+    parent := &mut tree
+    child := &mut parent.children[0]
+    parent = &mut child.children[0]
+    parent.children = []
+    child.children = []
+    parent.children = []
+}
+
+=== ok ancestor reassignment after last child use
+struct Node { children: list<Node>, }
+func example() {
+    tree := Node{children: [Node{children: [Node{children: []}]}]}
+    parent := &mut tree
+    child := &mut parent.children[0]
+    parent = &mut child.children[0]
+    parent.children = []
+}
+

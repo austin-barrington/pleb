@@ -1,0 +1,24 @@
+import std/io
+
+type Node = (str, str, int, int, list<int>)
+type Shape = (Node, list<(str, int, str)>, str, str)
+
+choice Value {
+    nothing,
+    number(int),
+}
+
+struct Holder {
+    value: Value,
+    shape: Shape,
+    flag:  bool,
+}
+
+func main() err {
+    shape: Shape
+    holder: Holder
+    value: Value
+    point: (int, (byte, str), opt<int>)
+    text := shape.to_str() + " " + holder.to_str() + " " + value.to_str() + " " + point.to_str()
+    return io::print(text)
+}

@@ -1,0 +1,26 @@
+choice Shape {
+    circle(int),
+    rectangle(int, int),
+    empty,
+}
+
+func area(s: Shape) int {
+    # Nested comment # inside comment
+    return case s {
+        circle(r) => r * r * 3,
+        rectangle(w, h) => w * h,
+        empty => 0,
+    }
+}
+
+func strings_and_unicode() str {
+    greeting := "héllo λ world"
+    escaped := "line \"quoted\" \\ slash"
+    return greeting + " " + escaped
+}
+
+func main() err {
+    _ := area(Shape.circle(5))
+    _ := strings_and_unicode()
+    return noerr
+}

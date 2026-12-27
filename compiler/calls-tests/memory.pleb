@@ -1,0 +1,25 @@
+import std/io
+
+func label(index: int) str {
+    return "item-" + index.to_str()
+}
+
+func pick(a: str, b: str, first: bool) str {
+    if first { return a }
+    return b
+}
+
+# Each iteration builds and drops several strings. With reference counting
+# the program runs in constant memory.
+func main() err {
+    last := ""
+    kept := "start"
+    for i := 0; i < 2000000; i = i + 1 {
+        text := label(i.clone()) + "/" + label(i + 1)
+        last = pick(text.clone(), last, i % 2 == 0)
+        if i % 500000 == 0 { kept = kept + " " + text }
+    }
+    p := io::print(last)
+    if p != noerr { return p }
+    return io::print(kept)
+}

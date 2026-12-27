@@ -1,0 +1,5 @@
+[package]
+module = "example.com/pleb/web-server"
+pleb = "1.0"
+
+[deps]

@@ -1,0 +1,6 @@
+# Concrete key and value types are substituted by the compiler at each method call.
+# A Pleb library can compose those methods with concrete types.
+func contains_key(entries: map<str, int>, key: str) bool {
+    found := entries.get(key)
+    return found.is_some
+}

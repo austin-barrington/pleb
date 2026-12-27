@@ -1,0 +1,5 @@
+import host/hash
+
+func hash_str(value: str) int { return hash::hash_str(value) }
+func hash_int(value: int) int { return hash::hash_int(value) }
+func hash_bytes(value: list<byte>) int { return hash::hash_bytes(value) }

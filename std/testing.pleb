@@ -1,0 +1,169 @@
+# Table-driven test assertions, failure reporting, and microbenchmark timing helpers.
+
+import std/bytes
+import std/io
+import std/str
+import std/time
+
+# Test context accumulating assertion pass counts and failure diagnostics.
+struct T {
+    suite:    str,
+    passed:   int,
+    failures: list<str>,
+}
+
+# Pure helper: total assertions executed (passed + failed).
+func total_checks(passed: int, failed: int) int {
+    return passed + failed
+}
+
+# Pure helper: true when zero assertions failed.
+func suite_passed(failed: int) bool {
+    return failed == 0
+}
+
+# Pure helper: exit status for a test suite (0 on pass, 1 on failure).
+func suite_exit_code(failed: int) int {
+    if failed == 0 { return 0 }
+    return 1
+}
+
+# Creates a new test context for suite.
+func new(suite: str) T {
+    return T{suite: suite, passed: 0, failures: []}
+}
+
+# Records an explicit failure message.
+func fail(t: &mut T, msg: str) {
+    t.failures.push(msg)
+}
+
+# Asserts that cond is true.
+func assert_true(t: &mut T, label: str, cond: bool) {
+    if cond {
+        t.passed = t.passed + 1
+    } else {
+        t.failures.push(label + ": expected true, got false")
+    }
+}
+
+# Asserts two integers are equal.
+func assert_eq_int(t: &mut T, label: str, got: int, want: int) {
+    if got == want {
+        t.passed = t.passed + 1
+    } else {
+        t.failures.push(label + ": got " + got.to_str() + ", want " + want.to_str())
+    }
+}
+
+# Asserts two strings are equal.
+func assert_eq_str(t: &mut T, label: str, got: str, want: str) {
+    if got == want {
+        t.passed = t.passed + 1
+    } else {
+        t.failures.push(label + ": got \"" + got + "\", want \"" + want + "\"")
+    }
+}
+
+# Asserts two booleans are equal.
+func assert_eq_bool(t: &mut T, label: str, got: bool, want: bool) {
+    if got == want {
+        t.passed = t.passed + 1
+    } else {
+        t.failures.push(label + ": got " + got.to_str() + ", want " + want.to_str())
+    }
+}
+
+# Asserts two byte lists are identical.
+func assert_eq_bytes(t: &mut T, label: str, got: &list<byte>, want: &list<byte>) {
+    if bytes::equal(got, want) {
+        t.passed = t.passed + 1
+    } else {
+        t.failures.push(label + ": byte slices differ (got len " + got.len().to_str() +
+                ", want len " + want.len().to_str() + ")")
+    }
+}
+
+# Asserts that problem == noerr.
+func assert_noerr(t: &mut T, label: str, problem: err) {
+    if problem == noerr {
+        t.passed = t.passed + 1
+    } else {
+        t.failures.push(label + ": unexpected error: " + problem.to_str())
+    }
+}
+
+# Asserts that problem != noerr.
+func assert_err(t: &mut T, label: str, problem: err) {
+    if problem != noerr {
+        t.passed = t.passed + 1
+    } else {
+        t.failures.push(label + ": expected error, got noerr")
+    }
+}
+
+# Returns true when no failures were recorded.
+func ok(t: &T) bool {
+    return suite_passed(t.failures.len())
+}
+
+# Prints a summary and returns noerr on pass, or an error listing all failures.
+func finish(t: &T) err {
+    if ok(t) {
+        return io::print("PASS " + t.suite.clone() + " (" + t.passed.to_str() + " checks)")
+    }
+    for f in t.failures.clone() {
+        perr := io::eprint("FAIL [" + t.suite.clone() + "] " + f)
+        if perr != noerr { return perr }
+    }
+    return error("suite %s failed (%d/%d checks failed)", t.suite.clone(), t.failures.len(),
+            total_checks(t.passed.clone(), t.failures.len()))
+}
+
+# Measures elapsed monotonic nanoseconds for one invocation of f().
+func bench_once(f: func()) (int, err) {
+    t0, e0 := time::monotonic_ns()
+    if e0 != noerr { return 0, e0 }
+    f()
+    t1, e1 := time::monotonic_ns()
+    if e1 != noerr { return 0, e1 }
+    return time::elapsed_ns(t0, t1), noerr
+}
+
+law total_checks_comm {
+    for p: int, f: int: total_checks(p, f) == total_checks(f, p)
+}
+proof {
+    done
+}
+
+law suite_exit_code_matches_pass {
+    for f: int: if suite_passed(f) { suite_exit_code(f) == 0 } else { suite_exit_code(f) == 1 }
+}
+proof {
+    case f == 0 {
+        done
+    }
+    case f != 0 {
+        done
+    }
+}
+
+law suite_exit_code_binary {
+    for f: int: suite_exit_code(f) == 0 || suite_exit_code(f) == 1
+}
+proof {
+    case f == 0 {
+        done
+    }
+    case f != 0 {
+        done
+    }
+}
+
+law zero_failures_passes {
+    suite_passed(0) && !suite_passed(1) && total_checks(10, 0) == 10
+}
+proof {
+    done
+}

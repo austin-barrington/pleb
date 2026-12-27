@@ -1,0 +1,21 @@
+import std/compress/zlib
+import std/io
+
+func main() err {
+    line := "{\"k\":\"pleb_zlib_row\",\"n\":42,\"ok\":true}".bytes()
+    raw: list<byte>
+    for rep := 0; rep < 1600; rep = rep + 1 {
+        for b in line.clone() { raw.push(b) }
+        raw.push(0x0a)
+    }
+    compressed := zlib::compress(raw)
+    total      := 0
+    last_chk   := 0
+    for round := 0; round < 30; round = round + 1 {
+        out, err_val := zlib::decompress(compressed.clone())
+        if err_val != noerr { return err_val }
+        total = total + out.len()
+        if round == 29 { last_chk = zlib::adler32(out) }
+    }
+    return io::print(total.to_str() + " " + last_chk.to_str())
+}

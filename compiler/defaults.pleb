@@ -1,0 +1,311 @@
+# Exact finite-default planner, ported from src/defaults.rs as an explicit
+# non-recursive task machine (E106 forbids recursion).
+#
+# Each returned DefaultNode is (kind, name, variant, child_indices).
+# The root node is the last element of the returned list when ok is true.
+
+type Field = (str, str)
+type Variant = (str, list<str>)
+type DefaultNode = (str, str, str, list<int>)
+
+type SeqState = (str, str, str, int, list<str>, list<int>)
+type ChoiceState = (str, int, int, int, int, int, int, bool, list<Variant>, list<Variant>)
+# (name, index, saved_nodes, reserved, fallback_idx, fallback_nodes, mode, has_fallback, variants, deferred)
+# mode: 0 = trying variants, 1 = retrying deferred variants
+
+func is_tuple(ty: str) bool {
+    return ty.starts_with("(") && ty.ends_with(")")
+}
+
+func split_top(text: str) list<str> {
+    parts: list<str>
+    depth := 0
+    start := 0
+    bytes := text.bytes()
+    for index := 0; index < bytes.len(); index = index + 1 {
+        octet := bytes[index.clone()].clone()
+        if octet == 0x28 || octet == 0x3c { depth = depth + 1 }
+        if octet == 0x29 || octet == 0x3e { depth = depth - 1 }
+        if octet == 0x2c && depth == 0 {
+            part := text.slice(start.clone(), index.clone()).trim()
+            parts.push(part)
+            start = index + 1
+        }
+    }
+    if start <= bytes.len() {
+        tail := text.slice(start, bytes.len()).trim()
+        if tail != "" { parts.push(tail) }
+    }
+    return parts
+}
+
+func container_kind(ty: str) str {
+    if is_tuple(ty.clone()) || ty.starts_with("func(") || ty.starts_with("&") { return "" }
+    bytes := ty.bytes()
+    for index := 0; index < bytes.len(); index = index + 1 {
+        if bytes[index.clone()].clone() == 0x3c { return ty.slice(0, index) }
+    }
+    return ""
+}
+
+func push_node(tree: &mut list<DefaultNode>, kind: str, name: str, variant: str, kids: list<int>) int {
+    id := tree.len()
+    tree.push((kind, name, variant, kids))
+    return id
+}
+
+func plan(
+    ty:      str,
+    aliases: &map<str, str>,
+    structs: &map<str, list<Field>>,
+    choices: &map<str, list<Variant>>
+) (list<DefaultNode>, int, bool) {
+    tree: list<DefaultNode>
+    # Task actions: "eval", "seq", "choice-step", "choice-after", "active-pop"
+    tasks: list<(str, str, int)> = [("eval", ty, 0)]
+    seqs: list<SeqState>
+    cstates: list<ChoiceState>
+    results: list<int>
+    active: list<str>
+    nodes_left := 4096
+    work_left := 65536
+    # Finite step bound: work_left is 65536 and each task visit consumes at most a few steps.
+    for step := 0; step < 524288; step = step + 1 {
+        if tasks.len() == 0 { break }
+        top := tasks.pop()
+        if top.is_some {
+            action, text, depth := top.value
+            if action == "active-pop" {
+            kept: list<str>
+            removed := false
+            for index := active.len() - 1; index >= 0; index = index - 1 {
+                entry := active[index.clone()].clone()
+                if !removed && entry == text {
+                    removed = true
+                } else {
+                    kept.push(entry)
+                }
+            }
+            kept.reverse()
+            active = kept
+            continue
+        }
+        if action == "eval" {
+            if depth >= 96 || work_left <= 0 || nodes_left <= 0 {
+                results.push(-1)
+                continue
+            }
+            work_left = work_left - 1
+            nodes_left = nodes_left - 1
+            if text.starts_with("&") || text.starts_with("func(") {
+                results.push(-1)
+                continue
+            }
+            if is_tuple(text.clone()) {
+                parts := split_top(text.slice(1, text.len() - 1))
+                if parts.len() == 0 {
+                    results.push(push_node(&mut tree, "tuple", "", "", []))
+                    continue
+                }
+                seqs.push(("tuple", "", "", 0, parts, []))
+                tasks.push(("seq", "", depth + 1))
+                continue
+            }
+            ck := container_kind(text.clone())
+            if ck != "" {
+                if ck == "list" || ck == "map" || ck == "opt" {
+                    name := if ck == "list" && text == "list<byte>" { "byte" } else { "" }
+                    results.push(push_node(&mut tree, ck, name, "", []))
+                } else {
+                    results.push(-1)
+                }
+                continue
+            }
+            alias_target := aliases.get(text.clone())
+            struct_fields := structs.get(text.clone())
+            choice_vars := choices.get(text.clone())
+            if !alias_target.is_some && !struct_fields.is_some && !choice_vars.is_some {
+                if text == "int" || text == "float" || text == "byte" || text == "bool" || text == "str" || text == "err" {
+                    results.push(push_node(&mut tree, text, "", "", []))
+                } else if text == "json" {
+                    results.push(push_node(&mut tree, "choice", "json", "jnull", []))
+                } else if text == "unit" {
+                    results.push(push_node(&mut tree, "choice", "unit", "ns", []))
+                } else if text == "Duration" {
+                    ns_id := push_node(&mut tree, "int", "", "", [])
+                    results.push(push_node(&mut tree, "struct", "Duration", "", [ns_id]))
+                } else {
+                    results.push(-1)
+                }
+                continue
+            }
+            if active.contains(text.clone()) {
+                results.push(-1)
+                continue
+            }
+            active.push(text.clone())
+            tasks.push(("active-pop", text.clone(), 0))
+            if alias_target.is_some {
+                tasks.push(("eval", alias_target.value, depth + 1))
+            } else if struct_fields.is_some {
+                fields := struct_fields.value
+                parts: list<str>
+                for field in fields { parts.push(field.1) }
+                if parts.len() == 0 {
+                    results.push(push_node(&mut tree, "struct", text, "", []))
+                    continue
+                }
+                seqs.push(("struct", text, "", 0, parts, []))
+                tasks.push(("seq", "", depth + 1))
+            } else {
+                variants: list<Variant>
+                if choice_vars.is_some { variants = choice_vars.value }
+                if variants.len() == 0 {
+                    results.push(-1)
+                    continue
+                }
+                empty_vars: list<Variant>
+                cstates.push((text, 0, nodes_left.clone(), 0, -1, nodes_left.clone(), 0, false, variants, empty_vars))
+                tasks.push(("choice-step", "", depth.clone()))
+            }
+            continue
+        }
+        if action == "seq" {
+            popped := seqs.pop()
+            if popped.is_some {
+                kind, name, variant, index, types, acc := popped.value
+                if index > 0 {
+                    res := results.pop()
+                    child := if res.is_some { res.value } else { -1 }
+                    if child < 0 {
+                        results.push(-1)
+                        continue
+                    }
+                    acc.push(child)
+                }
+                if index >= types.len() {
+                    results.push(push_node(&mut tree, kind, name, variant, acc))
+                    continue
+                }
+                next_ty := types[index.clone()].clone()
+                seqs.push((kind, name, variant, index + 1, types, acc))
+                tasks.push(("seq", "", depth.clone()))
+                tasks.push(("eval", next_ty, depth))
+            }
+            continue
+        }
+        if action == "choice-step" {
+            popped := cstates.pop()
+            if popped.is_some {
+                name, index, saved_nodes, reserved, fb_idx, fb_nodes, mode, has_fb, variants, deferred := popped.value
+                if mode == 0 {
+                    if index >= variants.len() {
+                        if deferred.len() > 0 && work_left > 0 {
+                            cstates.push((name, 0, saved_nodes, 0, fb_idx, fb_nodes, 1, has_fb, variants, deferred))
+                            tasks.push(("choice-step", "", depth))
+                        } else if has_fb {
+                            nodes_left = fb_nodes
+                            results.push(fb_idx)
+                        } else {
+                            nodes_left = saved_nodes
+                            results.push(-1)
+                        }
+                        continue
+                    }
+                    remaining := variants.len() - index.clone()
+                    if remaining == 0 { continue }
+                    allowance := work_left / remaining
+                    new_reserved := work_left - allowance.clone()
+                    work_left = allowance
+                    variant := variants[index.clone()].clone()
+                    cstates.push((name.clone(), index, saved_nodes, new_reserved, fb_idx, fb_nodes, 0, has_fb, variants, deferred))
+                    tasks.push(("choice-after", "", depth.clone()))
+                    if variant.1.len() == 0 {
+                        results.push(push_node(&mut tree, "choice", name, variant.0, []))
+                    } else {
+                        seqs.push(("choice", name, variant.0, 0, variant.1, []))
+                        tasks.push(("seq", "", depth + 1))
+                    }
+                    continue
+                }
+                # mode == 1: retry deferred variants with remaining work.
+                if index >= deferred.len() || work_left <= 0 {
+                    if has_fb {
+                        nodes_left = fb_nodes
+                        results.push(fb_idx)
+                    } else {
+                        nodes_left = saved_nodes
+                        results.push(-1)
+                    }
+                    continue
+                }
+                nodes_left = saved_nodes.clone()
+                variant := deferred[index.clone()].clone()
+                cstates.push((name.clone(), index, saved_nodes, 0, fb_idx, fb_nodes, 1, has_fb, variants, deferred))
+                tasks.push(("choice-after", "", depth.clone()))
+                if variant.1.len() == 0 {
+                    results.push(push_node(&mut tree, "choice", name, variant.0, []))
+                } else {
+                    seqs.push(("choice", name, variant.0, 0, variant.1, []))
+                    tasks.push(("seq", "", depth + 1))
+                }
+            }
+            continue
+        }
+        if action == "choice-after" {
+            popped := cstates.pop()
+            if popped.is_some {
+                name, index, saved_nodes, reserved, fb_idx, fb_nodes, mode, has_fb, variants, deferred := popped.value
+                res := results.pop()
+                built := if res.is_some { res.value } else { -1 }
+                if mode == 0 {
+                    exhausted := work_left == 0 && reserved > 0
+                    work_left = work_left + reserved
+                    if built >= 0 {
+                        fb_idx = built
+                        fb_nodes = nodes_left.clone()
+                        has_fb = true
+                        if deferred.len() > 0 && work_left > 0 {
+                            cstates.push((name, 0, saved_nodes, 0, fb_idx, fb_nodes, 1, has_fb, variants, deferred))
+                            tasks.push(("choice-step", "", depth))
+                        } else {
+                            nodes_left = fb_nodes
+                            results.push(fb_idx)
+                        }
+                        continue
+                    }
+                    nodes_left = saved_nodes.clone()
+                    if exhausted {
+                        deferred.push(variants[index.clone()].clone())
+                    }
+                    cstates.push((name, index + 1, saved_nodes, 0, fb_idx, fb_nodes, 0, has_fb, variants, deferred))
+                    tasks.push(("choice-step", "", depth))
+                    continue
+                }
+                if built >= 0 {
+                    results.push(built)
+                    continue
+                }
+                cstates.push((name, index + 1, saved_nodes, 0, fb_idx, fb_nodes, 1, has_fb, variants, deferred))
+                tasks.push(("choice-step", "", depth))
+            }
+            continue
+        }
+        }
+    }
+    if tasks.len() == 0 && results.len() == 1 && results[0] >= 0 {
+        return tree, results[0].clone(), true
+    }
+    empty_tree: list<DefaultNode>
+    return empty_tree, -1, false
+}
+
+func has_default(
+    ty:      str,
+    aliases: &map<str, str>,
+    structs: &map<str, list<Field>>,
+    choices: &map<str, list<Variant>>
+) bool {
+    tree, root, ok := plan(ty, aliases, structs, choices)
+    return ok
+}

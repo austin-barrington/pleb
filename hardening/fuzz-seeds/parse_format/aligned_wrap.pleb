@@ -1,0 +1,2 @@
+const hu= 4
+const total = northern_facility_current_invoice_amount + southern_facility_current_invoice_amount + eastern_facility_current_invoice_amount + western_facility_current_invoice_amount

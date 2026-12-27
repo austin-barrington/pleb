@@ -1,0 +1,2 @@
+func f() (err, int) { return noerr, 1 }
+func main() err { return noerr }

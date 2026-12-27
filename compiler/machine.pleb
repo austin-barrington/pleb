@@ -1,0 +1,160 @@
+import binary
+import relocate
+
+# Each block is named and carries fixups relative to its own first byte.
+type Block = (str, list<byte>, list<(str, int, str)>)
+type WordBlock = (str, list<int>, list<(str, int, str)>)
+
+func words(values: list<int>) (list<byte>, err) {
+    fields: list<(int, int)>
+    for value in values { fields.push((value, 4)) }
+    return binary::little_endian(fields)
+}
+
+func external_branch(word: int) bool {
+    opcode := word / 16777216
+    return [0x34, 0x35, 0x54, 0xb4, 0xb5].contains(opcode)
+}
+
+func word_blocks(code: list<WordBlock>) (list<Block>, err) {
+    blocks: list<Block>
+    if code.len() == 0 { return blocks, noerr }
+    labels: list<str>
+    for block in code.clone() { labels.push(block.0) }
+    prefix := labels[0].clone() + "-branch-"
+    hops: list<Block>
+    branch, branch_error := words([0x14000000])
+    if branch_error != noerr { return [], branch_error }
+    for block in code {
+        bytes, problem := words(block.1.clone())
+        if problem != noerr { return [], problem }
+        fixups: list<(str, int, str)>
+        for fixup in block.2 {
+            if fixup.0 == "a64-imm19" && !labels.contains(fixup.2.clone()) &&
+                    fixup.1 >= 0 && fixup.1 < block.1.len() {
+                if external_branch(block.1[fixup.1.clone()].clone()) {
+                    hop := prefix.clone() + hops.len().to_str()
+                    fixups.push((fixup.0, fixup.1 * 4, hop.clone()))
+                    hops.push((hop, branch.clone(), [("a64-branch", 0, fixup.2)]))
+                    continue
+                }
+            }
+            fixups.push((fixup.0, fixup.1 * 4, fixup.2))
+        }
+        blocks.push((block.0, bytes, fixups))
+    }
+    if hops.len() != 0 {
+        # Keep the short branch local. A fall-through skips its out-of-line jumps.
+        next := prefix.clone() + "resume"
+        blocks.push((prefix + "skip", branch, [("a64-branch", 0, next.clone())]))
+        blocks = blocks + hops + [(next, [], [])]
+    }
+    return blocks, noerr
+}
+
+# Label, byte offset, and original block index. The final field preserves
+# duplicate diagnostics in input order even after sorting.
+type BlockOffset = (str, int, int)
+
+func block_offset_at(offsets: &list<BlockOffset>, position: int) BlockOffset {
+    entry := offsets.get(position.clone())
+    if entry.is_some { return entry.value }
+    return offsets[position].clone()
+}
+
+func sorted_block_offsets(offsets: list<BlockOffset>) list<BlockOffset> {
+    source := offsets
+    count := source.len()
+    width := 1
+    for width < count {
+        merged: list<BlockOffset>
+        for start := 0; start < count; start = start + width * 2 {
+            middle := if start + width < count { start + width } else { count.clone() }
+            end := if middle + width < count { middle + width } else { count.clone() }
+            left := start.clone()
+            right := middle.clone()
+            for left < middle || right < end {
+                if right >= end || (left < middle && !(block_offset_at(&source, right.clone()).0 < block_offset_at(&source, left.clone()).0)) {
+                    merged.push(block_offset_at(&source, left.clone()))
+                    left = left + 1
+                } else {
+                    merged.push(block_offset_at(&source, right.clone()))
+                    right = right + 1
+                }
+            }
+        }
+        source = merged
+        width = width * 2
+    }
+    return source
+}
+
+func duplicate_block(offsets: &list<BlockOffset>) opt<str> {
+    earliest := offsets.len()
+    duplicate: opt<str> = opt.none
+    for index := 1; index < offsets.len(); index = index + 1 {
+        current := block_offset_at(offsets, index.clone())
+        if current.2 < earliest && block_offset_at(offsets, index - 1).0 == current.0 {
+            earliest = current.2
+            duplicate = opt.some(current.0)
+        }
+    }
+    return duplicate
+}
+
+func lookup_block(offsets: &list<BlockOffset>, label: str) opt<int> {
+    first := 0
+    end := offsets.len()
+    for first < end {
+        middle := first.clone() + (end.clone() - first.clone()) / 2
+        item := block_offset_at(offsets, middle.clone())
+        if item.0 == label { return opt.some(item.1) }
+        if item.0 < label { first = middle + 1 } else { end = middle }
+    }
+    return opt.none
+}
+
+func link(blocks: list<Block>) (list<byte>, err) {
+    return link_at(blocks, 0x400000 + 176)
+}
+
+func link_at(blocks: list<Block>, image_base: int) (list<byte>, err) {
+    offsets: list<BlockOffset>
+    image: list<byte>
+    for block, index in blocks.clone() {
+        offsets.push((block.0, image.len(), index))
+        for octet in block.1 { image.push(octet) }
+    }
+    index := sorted_block_offsets(offsets)
+    duplicate := duplicate_block(&index)
+    if duplicate.is_some { return [], error("duplicate machine block %s", duplicate.value) }
+    fixups: list<(str, int, int)>
+    origin := 0
+    for block in blocks {
+        size := block.1.len()
+        for fixup in block.2 {
+            if fixup.1 < 0 || fixup.1 + 4 > size {
+                return [], error("fixup is outside its machine block")
+            }
+            destination := lookup_block(&index, fixup.2.clone())
+            if destination.is_some {
+                fixups.push((fixup.0, origin.clone() + fixup.1, destination.value))
+            } else {
+                return [], error("undefined machine block %s", fixup.2)
+            }
+        }
+        origin = origin + size
+    }
+    return relocate::apply_at(image, fixups, image_base)
+}
+
+func a64_immediate(reg: int, value: int) list<int> {
+    remaining := value
+    words: list<int>
+    for piece := 0; piece < 4; piece = piece + 1 {
+        opcode := if piece == 0 { 0xd2800000 } else { 0xf2800000 }
+        words.push(opcode + 2097152 * piece + 32 * (remaining % 65536) + reg)
+        remaining = remaining / 65536
+    }
+    return words
+}

@@ -1,0 +1,48 @@
+Independent check cases. Materialize each section using the variant rules in check-conformance.py.
+=== E201@1:1:3 incorrect induction hypothesis
+law bad { for x: int: x - x == 0 }
+proof {
+ induct x {
+ case zero { done }
+ case positive(n) { ih(n + N) }
+ case negative(n) { done }
+ }
+}
+=== E202@1:1:3 unknown proof function
+law wrong { N == N }
+proof { unknown(N) == N }
+=== E203@1:1:3 oversized proof expression
+law large { LONG == LONG }
+proof { done }
+=== E204@1:1:3 unclosed proof
+law open { N == N }
+proof {}
+=== E205@1:1:3 false equality
+law false_equality { N == N + 1 }
+proof { done }
+=== E206@3:1:3 wrong lemma argument
+law a { for x: int: x == x }
+proof { done }
+law b { N == N }
+proof { a(true) }
+=== E207@1:1:3 circular lemma
+law circular { for n: int: n == n }
+proof { circular(N) }
+=== E208@1:1:3 partial expression
+law partial { for x: int: x / 0 == N }
+proof { done }
+=== E209@5:1:3 function with a loop
+func looped() int {
+ for { break }
+ return N
+}
+law bad { looped() == N }
+proof { done }
+=== E209@6:1:3 indirect call to a function with a loop
+func looped() int {
+ for { break }
+ return N
+}
+func indirect() int { return looped() }
+law bad { indirect() == N }
+proof { done }

@@ -1,0 +1,384 @@
+import std/io
+import std/path
+import std/process
+import std/str
+import std/time
+
+# Operating-system files, descriptors, environment variables, directories, and process metadata.
+
+import host/os
+
+# An open OS file handle.
+struct File {
+    fd:     int,
+    path:   str,
+    closed: bool,
+}
+
+# Metadata for a file or directory.
+struct FileInfo {
+    path:   str,
+    size:   int,
+    kind:   str,
+    is_dir: bool,
+}
+
+# Portable open flags (OR/add together when calling open_file).
+func o_rdonly() int { return 1 }
+func o_wronly() int { return 2 }
+func o_rdwr() int { return 3 }
+func o_creat() int { return 4 }
+func o_trunc() int { return 8 }
+func o_append() int { return 16 }
+func o_excl() int { return 32 }
+
+# Seek whence constants.
+func seek_set() int { return 0 }
+func seek_cur() int { return 1 }
+func seek_end() int { return 2 }
+
+# Pure helper: returns true when whence is a valid seek origin (0, 1, or 2).
+func valid_whence(whence: int) bool {
+    return whence >= 0 && whence <= 2
+}
+
+# Pure helper: returns true when open access bits (low 2 bits) are valid (1, 2, or 3).
+func valid_access_mode(flags: int) bool {
+    acc := flags % 4
+    return acc >= 1 && acc <= 3
+}
+
+# Pure helper: clamps read chunk size into [0, 1048576].
+func clamp_read_chunk(n: int) int {
+    if n <= 0 { return 0 }
+    if n > 1048576 { return 1048576 }
+    return n
+}
+
+# Opens a file with explicit portable flags and POSIX permissions mode (e.g. 420 = 0644).
+func open_file(file_path: str, flags: int, mode: int) (File, err) {
+    empty := File{fd: -1, path: file_path.clone(), closed: true}
+    if !valid_access_mode(flags.clone()) {
+        return empty, error("os: invalid open access mode")
+    }
+    fd, problem := os::fd_open(file_path.clone(), flags, mode)
+    if problem != noerr { return empty, problem }
+    return File{fd: fd, path: file_path, closed: false}, noerr
+}
+
+# Opens an existing file for reading.
+func open(file_path: str) (File, err) {
+    return open_file(file_path, o_rdonly(), 0)
+}
+
+# Creates or truncates a file for reading and writing (mode 0644).
+func create(file_path: str) (File, err) {
+    return open_file(file_path, o_rdwr() + o_creat() + o_trunc(), 420)
+}
+
+# Reads up to max_len bytes from an open File. Returns an empty list on EOF.
+func read(file: &File, max_len: int) (list<byte>, err) {
+    if file.closed || file.fd < 0 { return [], error("os: file is closed") }
+    want := clamp_read_chunk(max_len)
+    if want == 0 { return [], noerr }
+    return os::fd_read(file.fd.clone(), want)
+}
+
+# Reads all remaining bytes from an open File until EOF.
+func read_all(file: &File) (list<byte>, err) {
+    if file.closed || file.fd < 0 { return [], error("os: file is closed") }
+    out: list<byte>
+    for {
+        chunk, problem := os::fd_read(file.fd.clone(), 65536)
+        if problem != noerr { return [], problem }
+        if chunk.len() == 0 { break }
+        for b in chunk { out.push(b) }
+    }
+    return out, noerr
+}
+
+# Writes data to an open File, returning the number of bytes written.
+func write(file: &File, data: list<byte>) (int, err) {
+    if file.closed || file.fd < 0 { return 0, error("os: file is closed") }
+    return os::fd_write(file.fd.clone(), data)
+}
+
+# Writes every byte of data to an open File.
+func write_all(file: &File, data: list<byte>) err {
+    if file.closed || file.fd < 0 { return error("os: file is closed") }
+    total := data.len()
+    pos   := 0
+    for pos < total {
+        chunk: list<byte>
+        for i := pos.clone(); i < total; i = i + 1 { chunk.push(data[i.clone()].clone()) }
+        n, problem := os::fd_write(file.fd.clone(), chunk)
+        if problem != noerr { return problem }
+        if n <= 0 { return error("os: short write") }
+        pos = pos + n
+    }
+    return noerr
+}
+
+# Seeks to a new offset in an open File.
+func seek(file: &File, offset: int, whence: int) (int, err) {
+    if file.closed || file.fd < 0 { return 0, error("os: file is closed") }
+    if !valid_whence(whence.clone()) { return 0, error("os: invalid seek whence") }
+    return os::fd_seek(file.fd.clone(), offset, whence)
+}
+
+# Closes an open File descriptor.
+func close(file: &mut File) err {
+    if file.closed { return noerr }
+    fd := file.fd.clone()
+    file.closed = true
+    file.fd = -1
+    return os::fd_close(fd)
+}
+
+# Returns FileInfo metadata for path.
+func stat(file_path: str) (FileInfo, err) {
+    k := io::kind(file_path.clone(), true)
+    if k == "" {
+        return FileInfo{path: file_path, size: 0, kind: "", is_dir: false},
+                error("os: path does not exist")
+    }
+    sz, problem := os::file_size(file_path.clone())
+    if problem != noerr {
+        return FileInfo{path: file_path, size: 0, kind: k, is_dir: false}, problem
+    }
+    return FileInfo{path: file_path, size: sz, kind: k.clone(), is_dir: k == "dir"}, noerr
+}
+
+# Returns FileInfo metadata for an open File.
+func file_stat(file: &File) (FileInfo, err) {
+    if file.closed || file.fd < 0 {
+        return FileInfo{path: file.path.clone(), size: 0, kind: "", is_dir: false},
+                error("os: file is closed")
+    }
+    sz, problem := os::fd_stat_size(file.fd.clone())
+    if problem != noerr {
+        return FileInfo{path: file.path.clone(), size: 0, kind: "file", is_dir: false}, problem
+    }
+    return FileInfo{path: file.path.clone(), size: sz, kind: "file", is_dir: false}, noerr
+}
+
+# Reads an entire UTF-8 text file.
+func read_file(file_path: str) (str, err) { return io::read_file(file_path) }
+
+# Reads an entire file as raw bytes.
+func read_bytes(file_path: str) (list<byte>, err) { return io::read_bytes(file_path) }
+
+# Writes UTF-8 text to a file (creating or truncating it).
+func write_file(file_path: str, content: str) err { return io::write_file(file_path, content) }
+
+# Writes raw bytes to a file (creating or truncating it).
+func write_bytes(file_path: str, data: list<byte>) err { return os::write_bytes(file_path, data) }
+
+# Removes a file.
+func remove(file_path: str) err { return io::remove(file_path) }
+
+# Atomically renames or replaces a file.
+func rename(from: str, to: str) err { return io::rename(from, to) }
+
+# Returns true when path exists.
+func exists(file_path: str) bool { return io::exists(file_path) }
+
+# Creates a single directory.
+func mkdir(dir_path: str) err { return io::create_dir(dir_path) }
+
+# Creates a directory along with any missing parent directories.
+func mkdir_all(dir_path: str) err {
+    cleaned := path::clean(dir_path)
+    if cleaned == "" || cleaned == "." || cleaned == "/" { return noerr }
+    if io::kind(cleaned.clone(), true) == "dir" { return noerr }
+    parts := cleaned.split("/")
+    cur   := if cleaned.starts_with("/") { "" } else { "" }
+    for part, idx in parts {
+        if part == "" {
+            if idx == 0 { cur = "/" }
+            continue
+        }
+        if cur == "" {
+            cur = part
+        } else if cur == "/" {
+            cur = "/" + part
+        } else {
+            cur = cur + "/" + part
+        }
+        if io::kind(cur.clone(), true) != "dir" {
+            mk_err := io::create_dir(cur.clone())
+            if mk_err != noerr && io::kind(cur.clone(), true) != "dir" { return mk_err }
+        }
+    }
+    return noerr
+}
+
+# Lists the sorted entry names inside a directory.
+func read_dir(dir_path: str) (list<str>, err) { return io::list_dir(dir_path) }
+
+# Recursively walks a directory tree iteratively, returning all discovered file and directory paths.
+func walk(root: str) (list<str>, err) {
+    cleaned := path::clean(root)
+    if io::kind(cleaned.clone(), false) == "" { return [], error("os: walk root does not exist") }
+    result: list<str>
+    stack: list<str> = [cleaned]
+    for stack.len() > 0 {
+        top := stack.pop()
+        if top.is_some {
+            cur := top.value
+            result.push(cur.clone())
+            if io::kind(cur.clone(), false) == "dir" {
+                entries, derr := io::list_dir(cur.clone())
+                if derr != noerr { return [], derr }
+                for i := entries.len() - 1; i >= 0; i = i - 1 {
+                    stack.push(path::join(cur.clone(), entries[i.clone()].clone()))
+                }
+            }
+        }
+    }
+    return result, noerr
+}
+
+# Recursively removes a file or directory tree.
+func remove_all(target: str) err {
+    k := io::kind(target.clone(), false)
+    if k == "" { return noerr }
+    if k != "dir" { return io::remove(target) }
+    paths, werr := walk(target)
+    if werr != noerr { return werr }
+    for i := paths.len() - 1; i >= 0; i = i - 1 {
+        p  := paths[i.clone()].clone()
+        pk := io::kind(p.clone(), false)
+        if pk == "dir" {
+            rerr := io::remove_dir(p)
+            if rerr != noerr { return rerr }
+        } else if pk != "" {
+            rerr := io::remove(p)
+            if rerr != noerr { return rerr }
+        }
+    }
+    return noerr
+}
+
+# Looks up an environment variable by name.
+func getenv(name: str) (opt<str>, err) { return os::env_get(name) }
+
+# Looks up an environment variable, returning fallback if unset or unreadable.
+func getenv_or(name: str, fallback: str) str {
+    val, problem := os::env_get(name)
+    if problem == noerr {
+        if val.is_some { return val.value }
+    }
+    return fallback
+}
+
+# Returns all environment variables as "KEY=VALUE" entries.
+func environ() (list<str>, err) { return os::env_list() }
+
+# Returns the system temporary directory.
+func temp_dir() str {
+    val := getenv_or("TMPDIR", "/tmp")
+    if val == "" { return "/tmp" }
+    return val
+}
+
+# Creates a unique temporary file in temp_dir() with the given filename prefix.
+func temp_file(prefix: str) (File, err) {
+    base := temp_dir()
+    ns, terr := time::now_ns()
+    seed := if terr == noerr { ns } else { 0 }
+    p    := os::pid()
+    for attempt := 0; attempt < 128; attempt = attempt + 1 {
+        candidate := path::join(base.clone(),
+                prefix.clone() + "-" + p.to_str() + "-" + (seed.clone() + attempt.clone()).to_str())
+        f, ferr := open_file(candidate, o_rdwr() + o_creat() + o_excl(), 384)
+        if ferr == noerr { return f, noerr }
+    }
+    return File{fd: -1, path: "", closed: true}, error("os: unable to allocate unique temp file")
+}
+
+# Returns the current working directory.
+func getwd() (str, err) { return process::current_dir() }
+
+# Changes the current working directory.
+func chdir(dir_path: str) err { return os::chdir(dir_path) }
+
+# Returns the current OS process ID.
+func getpid() int { return os::pid() }
+
+# Returns command-line arguments after the executable name.
+func args() (list<str>, err) { return process::args() }
+
+# Terminates the current process with exit status code (0..255).
+func exit(code: int) err { return process::exit(code) }
+
+law seek_constants_valid {
+    valid_whence(seek_set()) && valid_whence(seek_cur()) && valid_whence(seek_end()) &&
+            !valid_whence(-1) && !valid_whence(3)
+}
+proof {
+    done
+}
+
+law open_access_modes_valid {
+    valid_access_mode(o_rdonly()) && valid_access_mode(o_wronly()) && valid_access_mode(o_rdwr()) &&
+            !valid_access_mode(0)
+}
+proof {
+    done
+}
+
+law open_flags_preserve_access {
+    valid_access_mode(o_rdwr() + o_creat() + o_trunc()) &&
+            valid_access_mode(o_wronly() + o_creat() + o_append()) &&
+            valid_access_mode(o_rdwr() + o_creat() + o_excl())
+}
+proof {
+    done
+}
+
+law clamp_read_chunk_bounds {
+    for n: int: clamp_read_chunk(n) >= 0 && clamp_read_chunk(n) <= 1048576
+}
+proof {
+    case n <= 0 {
+        done
+    }
+    case n > 0 {
+        case n > 1048576 {
+            done
+        }
+        case n <= 1048576 {
+            done
+        }
+    }
+}
+
+law clamp_read_chunk_idempotent {
+    for n: int: clamp_read_chunk(clamp_read_chunk(n)) == clamp_read_chunk(n)
+}
+proof {
+    case n <= 0 {
+        done
+    }
+    case n > 0 {
+        case n > 1048576 {
+            done
+        }
+        case n <= 1048576 {
+            done
+        }
+    }
+}
+
+law valid_whence_rejects_negative {
+    for w: int: if w < 0 { !valid_whence(w) } else { true }
+}
+proof {
+    case w < 0 {
+        done
+    }
+    case w >= 0 {
+        done
+    }
+}

@@ -1,0 +1,15 @@
+import std/io
+
+func main() err {
+    text, read_problem := io::read_file("input")
+    if read_problem != noerr { return read_problem }
+    empty_error := text.starts_with("?")
+    rejected := text.starts_with("!")
+    stdout_problem := io::print(text)
+    if stdout_problem != noerr { return stdout_problem }
+    stderr_problem := io::eprint("status α")
+    if stderr_problem != noerr { return stderr_problem }
+    if empty_error { return error("") }
+    if rejected { return error("rejected λ") }
+    return noerr
+}

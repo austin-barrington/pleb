@@ -1,0 +1,19 @@
+import std/io
+
+# trim removes Unicode White_Space at both ends, as the seed's str::trim does,
+# and leaves other multibyte characters and inner spaces alone. The literals
+# hold raw NBSP, U+3000, U+2028 and U+2029 characters.
+func show(text: str) str {
+    return "[" + text.trim() + "]"
+}
+
+func main() err {
+    out := show("  plain  ")
+    out = out + show(" nbsp ")
+    out = out + show("　ideographic　")
+    out = out + show(" λ inner λ ")
+    out = out + show("é ")
+    out = out + show(" 　 ")
+    out = out + show("")
+    return io::print(out)
+}

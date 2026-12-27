@@ -1,0 +1,723 @@
+# Deterministic binary cache for compiled module blocks, pre-linked incremental
+# base snapshots, and linked images.
+# Activated only when use_cache is true, checked_storage == 0, and a cache
+# directory environment variable is set (so env -i bootstraps do zero cache I/O).
+
+import std/io
+import std/process
+
+import paths
+import sha256
+
+import runtime/raw
+
+const cache_schema = "pleb-bcache-v3"
+
+type Block = (str, list<byte>, list<(str, int, str)>)
+type OptConfig = (int, bool, bool, bool, bool)
+type Edge = (int, str, int, str, int, int)
+type Field = (str, str)
+type Variant = (str, list<str>)
+type FunctionInfo = (list<str>, list<str>)
+type TypeExportTuple = (map<str, list<Field>>, map<str, list<Variant>>, map<str, str>, list<str>)
+type DepCheckState = (list<map<str, str>>, list<TypeExportTuple>, list<str>, list<str>, list<Edge>,
+        list<int>, list<(int, int)>)
+type BaseMeta = (list<map<str, FunctionInfo>>, map<str, list<Field>>, map<str, list<Variant>>,
+        map<str, str>, map<str, str>, list<str>, list<map<str, int>>, map<str, int>)
+type BaseLink = (int, list<str>, list<str>, list<str>, int, map<str, int>, list<(str, int, str)>)
+type BaseSnapshot = (DepCheckState, BaseMeta, BaseLink)
+
+func cache_dir() str {
+    names    := ["PLEB_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA", "HOME"]
+    suffixes := ["", "/pleb", "/pleb/cache", "/.cache/pleb"]
+    for name, index in names {
+        values, problem := process::paths(name)
+        if problem != noerr { return "" }
+        if values.len() > 0 {
+            base := values[0].clone() + suffixes[index.clone()].clone()
+            if paths::is_absolute(base.clone()) { return base }
+            return ""
+        }
+    }
+    return ""
+}
+
+func enabled(cfg: OptConfig, is_checked: bool) bool {
+    if !cfg.1 || is_checked { return false }
+    if raw::compiler_hash() == "" { return false }
+    return cache_dir() != ""
+}
+
+func opt_key(cfg: OptConfig) str {
+    return "O" + cfg.0.to_str() +
+            "_bce" + (if cfg.2 { "1" } else { "0" }) +
+            "_rc" + (if cfg.3 { "1" } else { "0" }) +
+            "_wrap" + (if cfg.4 { "1" } else { "0" })
+}
+
+func hex_byte(v: int) str {
+    digits := "0123456789abcdef"
+    hi     := raw::bit_and(raw::bit_shr(v.clone(), 4), 15)
+    lo     := raw::bit_and(v, 15)
+    return digits.slice(hi.clone(), hi + 1) + digits.slice(lo.clone(), lo + 1)
+}
+
+func hash_bytes_hex(data: &list<byte>) str {
+    digest := sha256::digest_slice(data, 0, data.len())
+    out    := ""
+    for octet in digest {
+        out = out + hex_byte(raw::byte_val(octet))
+    }
+    return out
+}
+
+func push_u32(out: &mut list<byte>, value: int) {
+    v := value
+    for i := 0; i < 4; i = i + 1 {
+        low := raw::bit_and(v.clone(), 255).to_byte()
+        if low.is_some { out.push(low.value) } else { out.push(0x00) }
+        v = raw::bit_shr(v, 8)
+    }
+}
+
+func push_str(out: &mut list<byte>, text: str) {
+    bytes := text.bytes()
+    push_u32(out, bytes.len())
+    for b in bytes { out.push(b) }
+}
+
+func push_str_list(out: &mut list<byte>, items: &list<str>) {
+    push_u32(out, items.len())
+    for item in items.clone() { push_str(out, item) }
+}
+
+func push_str_map(out: &mut list<byte>, entries: &map<str, str>) {
+    ks := entries.keys()
+    push_u32(out, ks.len())
+    for k in ks {
+        push_str(out, k.clone())
+        v := entries.get(k)
+        push_str(out, if v.is_some { v.value } else { "" })
+    }
+}
+
+func push_int_map(out: &mut list<byte>, entries: &map<str, int>) {
+    ks := entries.keys()
+    push_u32(out, ks.len())
+    for k in ks {
+        push_str(out, k.clone())
+        v := entries.get(k)
+        push_u32(out, if v.is_some { v.value } else { 0 })
+    }
+}
+
+func push_fields_map(out: &mut list<byte>, entries: &map<str, list<Field>>) {
+    ks := entries.keys()
+    push_u32(out, ks.len())
+    for k in ks {
+        push_str(out, k.clone())
+        found := entries.get(k)
+        fs    := if found.is_some { found.value } else { [] }
+        push_u32(out, fs.len())
+        for f in fs {
+            push_str(out, f.0)
+            push_str(out, f.1)
+        }
+    }
+}
+
+func push_variants_map(out: &mut list<byte>, entries: &map<str, list<Variant>>) {
+    ks := entries.keys()
+    push_u32(out, ks.len())
+    for k in ks {
+        push_str(out, k.clone())
+        found := entries.get(k)
+        vs    := if found.is_some { found.value } else { [] }
+        push_u32(out, vs.len())
+        for v in vs {
+            push_str(out, v.0)
+            push_str_list(out, &v.1)
+        }
+    }
+}
+
+func read_u32(data: &list<byte>, pos: int) (int, int, bool) {
+    if pos + 4 > data.len() { return 0, pos, false }
+    b0 := raw::byte_val(data[pos.clone()].clone())
+    b1 := raw::byte_val(data[pos.clone() + 1].clone())
+    b2 := raw::byte_val(data[pos.clone() + 2].clone())
+    b3 := raw::byte_val(data[pos.clone() + 3].clone())
+    v  := b0 + raw::bit_shl(b1, 8) + raw::bit_shl(b2, 16) + raw::bit_shl(b3, 24)
+    return v, pos + 4, true
+}
+
+func read_i32(data: &list<byte>, pos: int) (int, int, bool) {
+    v, next, ok := read_u32(data, pos)
+    if !ok { return 0, next, false }
+    if v >= 2147483648 { v = v - 4294967296 }
+    return v, next, true
+}
+
+func read_str(data: &list<byte>, pos: int) (str, int, bool) {
+    length, next, ok := read_u32(data, pos)
+    if !ok || length < 0 || next + length > data.len() { return "", next, false }
+    if length == 0 { return "", next, true }
+    text, sok := raw::slice_str(data, next.clone(), length.clone())
+    if !sok { return "", next + length, false }
+    return text, next + length, true
+}
+
+func read_str_list(data: &list<byte>, pos: int) (list<str>, int, bool) {
+    n, p, ok := read_u32(data, pos)
+    out: list<str>
+    if !ok || n < 0 { return out, p, false }
+    for i := 0; i < n; i = i + 1 {
+        s, np, sok := read_str(data, p)
+        if !sok { return out, np, false }
+        out.push(s)
+        p = np
+    }
+    return out, p, true
+}
+
+func read_str_map(data: &list<byte>, pos: int) (map<str, str>, int, bool) {
+    n, p, ok := read_u32(data, pos)
+    out: map<str, str>
+    if !ok || n < 0 { return out, p, false }
+    for i := 0; i < n; i = i + 1 {
+        k, p1, ok1 := read_str(data, p)
+        if !ok1 { return out, p1, false }
+        v, p2, ok2 := read_str(data, p1)
+        if !ok2 { return out, p2, false }
+        out.put(k, v)
+        p = p2
+    }
+    return out, p, true
+}
+
+func read_int_map(data: &list<byte>, pos: int) (map<str, int>, int, bool) {
+    n, p, ok := read_u32(data, pos)
+    out: map<str, int>
+    if !ok || n < 0 { return out, p, false }
+    for i := 0; i < n; i = i + 1 {
+        k, p1, ok1 := read_str(data, p)
+        if !ok1 { return out, p1, false }
+        v, p2, ok2 := read_i32(data, p1)
+        if !ok2 { return out, p2, false }
+        out.put(k, v)
+        p = p2
+    }
+    return out, p, true
+}
+
+func read_fields_map(data: &list<byte>, pos: int) (map<str, list<Field>>, int, bool) {
+    n, p, ok := read_u32(data, pos)
+    out: map<str, list<Field>>
+    if !ok || n < 0 { return out, p, false }
+    for i := 0; i < n; i = i + 1 {
+        k, p1, ok1 := read_str(data, p)
+        if !ok1 { return out, p1, false }
+        fn_cnt, p2, ok2 := read_u32(data, p1)
+        if !ok2 || fn_cnt < 0 { return out, p2, false }
+        fs: list<Field>
+        p = p2
+        for j := 0; j < fn_cnt; j = j + 1 {
+            f0, fp1, fok1 := read_str(data, p)
+            if !fok1 { return out, fp1, false }
+            f1, fp2, fok2 := read_str(data, fp1)
+            if !fok2 { return out, fp2, false }
+            fs.push((f0, f1))
+            p = fp2
+        }
+        out.put(k, fs)
+    }
+    return out, p, true
+}
+
+func read_variants_map(data: &list<byte>, pos: int) (map<str, list<Variant>>, int, bool) {
+    n, p, ok := read_u32(data, pos)
+    out: map<str, list<Variant>>
+    if !ok || n < 0 { return out, p, false }
+    for i := 0; i < n; i = i + 1 {
+        k, p1, ok1 := read_str(data, p)
+        if !ok1 { return out, p1, false }
+        vcnt, p2, ok2 := read_u32(data, p1)
+        if !ok2 || vcnt < 0 { return out, p2, false }
+        vs: list<Variant>
+        p = p2
+        for j := 0; j < vcnt; j = j + 1 {
+            v0, vp1, vok1 := read_str(data, p)
+            if !vok1 { return out, vp1, false }
+            v1, vp2, vok2 := read_str_list(data, vp1)
+            if !vok2 { return out, vp2, false }
+            vs.push((v0, v1))
+            p = vp2
+        }
+        out.put(k, vs)
+    }
+    return out, p, true
+}
+
+func push_str_hash(buf: &mut list<byte>, text: str) {
+    push_str(buf, text)
+}
+
+func digest_key(parts: &list<str>) str {
+    buf: list<byte>
+    push_str(&mut buf, cache_schema)
+    push_str(&mut buf, raw::compiler_hash())
+    for part in parts.clone() {
+        if part.len() > 128 {
+            fp := raw::hash_str256(part.clone())
+            if fp != "" {
+                push_str(&mut buf, "h:" + part.len().to_str() + ":" + fp)
+                continue
+            }
+        }
+        push_str(&mut buf, part)
+    }
+    return hash_bytes_hex(&buf)
+}
+
+func ensure_dir(path: str) bool {
+    missing: list<str>
+    current := paths::trimmed(path)
+    for current != "" && io::kind(current.clone(), true) != "dir" {
+        missing.push(current.clone())
+        if current == "/" || (current.len() == 3 && paths::is_absolute(current.clone())) { break }
+        next := paths::directory(current.clone())
+        if next == current { break }
+        current = next
+    }
+    for index := missing.len() - 1; index >= 0; index = index - 1 {
+        target := missing[index.clone()].clone()
+        made   := io::create_dir(target.clone())
+        if made != noerr && io::kind(target, true) != "dir" { return false }
+    }
+    return true
+}
+
+func atomic_write(path: str, bytes: list<byte>) {
+    parent := paths::directory(path.clone())
+    if parent != "" && !ensure_dir(parent) { return }
+    tmp := path.clone() + ".pleb-cache.tmp"
+    if io::exists(tmp.clone()) {
+        stale := io::remove(tmp.clone())
+        if stale != noerr { return }
+    }
+    created := io::create_bytes(tmp.clone(), bytes)
+    if created != noerr { return }
+    renamed := raw::rename_file(tmp.clone(), path)
+    if renamed != noerr {
+        gone := io::remove(tmp)
+        if gone != noerr { return }
+    }
+}
+
+func image_path(key: str) str {
+    return paths::join(cache_dir(), "img-" + key + ".bin")
+}
+
+func module_path(key: str) str {
+    return paths::join(cache_dir(), "mod-" + key + ".blk")
+}
+
+func runtime_path(key: str) str {
+    return paths::join(cache_dir(), "rt-" + key + ".blk")
+}
+
+func base_meta_path(key: str) str {
+    return paths::join(cache_dir(), "base-" + key + ".meta")
+}
+
+func base_bin_path(key: str) str {
+    return paths::join(cache_dir(), "base-" + key + ".bin")
+}
+
+func load_image(key: str) (list<byte>, bool) {
+    path := image_path(key)
+    data, problem := raw::read_bytes(path)
+    if problem != noerr || data.len() == 0 { return [], false }
+    return data, true
+}
+
+func store_image(key: str, data: list<byte>) {
+    # Skip caching huge images (e.g. compiler binaries) to keep dev cache tight.
+    if data.len() > 8388608 { return }
+    atomic_write(image_path(key), data)
+}
+
+func encode_blocks(blocks: &list<Block>, strings: &list<str>) list<byte> {
+    out: list<byte>
+    out.push(0x50)
+    out.push(0x4c)
+    out.push(0x42)
+    out.push(0x43)
+    out.push(0x02)
+    push_u32(&mut out, blocks.len())
+    for block in blocks.clone() {
+        name, code, fixups := block
+        push_str(&mut out, name)
+        push_u32(&mut out, code.len())
+        for b in code { out.push(b) }
+        push_u32(&mut out, fixups.len())
+        for fixup in fixups {
+            fkind, foff, ftarget := fixup
+            push_str(&mut out, fkind)
+            push_u32(&mut out, foff)
+            push_str(&mut out, ftarget)
+        }
+    }
+    push_u32(&mut out, strings.len())
+    for text in strings.clone() {
+        push_str(&mut out, text)
+    }
+    return out
+}
+
+func decode_blocks(data: &list<byte>) (list<Block>, list<str>, bool) {
+    empty_b: list<Block>
+    empty_s: list<str>
+    if data.len() < 9 { return empty_b, empty_s, false }
+    if raw::byte_val(data[0].clone()) != 0x50 || raw::byte_val(data[1].clone()) != 0x4c ||
+            raw::byte_val(data[2].clone()) != 0x42 || raw::byte_val(data[3].clone()) != 0x43 ||
+            raw::byte_val(data[4].clone()) != 0x02 {
+        return empty_b, empty_s, false
+    }
+    bcount, pos, ok := read_u32(data, 5)
+    if !ok || bcount < 0 { return empty_b, empty_s, false }
+    blocks: list<Block>
+    for bi := 0; bi < bcount; bi = bi + 1 {
+        name, p1, ok1 := read_str(data, pos)
+        if !ok1 { return empty_b, empty_s, false }
+        clen, p2, ok2 := read_u32(data, p1)
+        if !ok2 || clen < 0 || p2 + clen > data.len() { return empty_b, empty_s, false }
+        code := data.slice(p2.clone(), p2.clone() + clen.clone())
+        p3   := p2 + clen
+        fcount, p4, ok4 := read_u32(data, p3)
+        if !ok4 || fcount < 0 { return empty_b, empty_s, false }
+        fixups: list<(str, int, str)>
+        pos = p4
+        for fi := 0; fi < fcount; fi = fi + 1 {
+            fkind, fp1, fok1 := read_str(data, pos)
+            if !fok1 { return empty_b, empty_s, false }
+            foff, fp2, fok2 := read_i32(data, fp1)
+            if !fok2 { return empty_b, empty_s, false }
+            ftarget, fp3, fok3 := read_str(data, fp2)
+            if !fok3 { return empty_b, empty_s, false }
+            fixups.push((fkind, foff, ftarget))
+            pos = fp3
+        }
+        blocks.push((name, code, fixups))
+    }
+    scount, spos, sok := read_u32(data, pos)
+    if !sok || scount < 0 { return empty_b, empty_s, false }
+    strings: list<str>
+    pos = spos
+    for si := 0; si < scount; si = si + 1 {
+        text, sp1, ok_s := read_str(data, pos)
+        if !ok_s { return empty_b, empty_s, false }
+        strings.push(text)
+        pos = sp1
+    }
+    if pos != data.len() { return empty_b, empty_s, false }
+    return blocks, strings, true
+}
+
+func load_blocks(path: str) (list<Block>, list<str>, bool) {
+    empty_b: list<Block>
+    empty_s: list<str>
+    data, problem := raw::read_bytes(path)
+    if problem != noerr || data.len() == 0 { return empty_b, empty_s, false }
+    return decode_blocks(&data)
+}
+
+func store_blocks(path: str, blocks: &list<Block>, strings: &list<str>) {
+    atomic_write(path, encode_blocks(blocks, strings))
+}
+
+func empty_base() BaseSnapshot {
+    ex: list<map<str, str>>
+    te: list<TypeExportTuple>
+    ln: list<str>
+    lt: list<str>
+    le: list<Edge>
+    or: list<int>
+    ra: list<(int, int)>
+    dep: DepCheckState = (ex, te, ln, lt, le, or, ra)
+    inf: list<map<str, FunctionInfo>>
+    es: map<str, list<Field>>
+    ec: map<str, list<Variant>>
+    ea: map<str, str>
+    et: map<str, str>
+    ap: list<str>
+    al: list<map<str, int>>
+    sm: map<str, int>
+    meta: BaseMeta = (inf, es, ec, ea, et, ap, al, sm)
+    s1: list<str>
+    s2: list<str>
+    s3: list<str>
+    pl: map<str, int>
+    pu: list<(str, int, str)>
+    link: BaseLink = (0, s1, s2, s3, 0, pl, pu)
+    return (dep, meta, link)
+}
+
+func encode_base(snap: &BaseSnapshot) list<byte> {
+    dep, meta, link := snap.clone()
+    exports, type_tuples, linked_names, linked_types, linked_edges, origins, ranges := dep
+    infos, imp_structs, imp_choices, imp_aliases, imp_types, all_prefixes, all_locals, std_modules := meta
+    rt_idx, dep_std_seeds, all_seeds, prefix_strings, prefix_len, prefix_labels, prefix_unresolved := link
+    out: list<byte>
+    out.push(0x50)
+    out.push(0x4c)
+    out.push(0x42)
+    out.push(0x49)
+    out.push(0x03)
+    # 1. DepCheckState
+    push_u32(&mut out, exports.len())
+    for em in exports { push_str_map(&mut out, &em) }
+    push_u32(&mut out, type_tuples.len())
+    for tt in type_tuples {
+        push_fields_map(&mut out, &tt.0)
+        push_variants_map(&mut out, &tt.1)
+        push_str_map(&mut out, &tt.2)
+        push_str_list(&mut out, &tt.3)
+    }
+    push_str_list(&mut out, &linked_names)
+    push_str_list(&mut out, &linked_types)
+    push_u32(&mut out, linked_edges.len())
+    for ed in linked_edges {
+        push_u32(&mut out, ed.0)
+        push_str(&mut out, ed.1)
+        push_u32(&mut out, ed.2)
+        push_str(&mut out, ed.3)
+        push_u32(&mut out, ed.4)
+        push_u32(&mut out, ed.5)
+    }
+    push_u32(&mut out, origins.len())
+    for o in origins { push_u32(&mut out, o) }
+    push_u32(&mut out, ranges.len())
+    for rg in ranges {
+        push_u32(&mut out, rg.0)
+        push_u32(&mut out, rg.1)
+    }
+    # 2. BaseMeta
+    push_u32(&mut out, infos.len())
+    for im in infos {
+        ks := im.keys()
+        push_u32(&mut out, ks.len())
+        for k in ks {
+            push_str(&mut out, k.clone())
+            found := im.get(k)
+            if found.is_some {
+                push_str_list(&mut out, &found.value.0)
+                push_str_list(&mut out, &found.value.1)
+            } else {
+                empty_sl: list<str>
+                push_str_list(&mut out, &empty_sl)
+                push_str_list(&mut out, &empty_sl)
+            }
+        }
+    }
+    push_fields_map(&mut out, &imp_structs)
+    push_variants_map(&mut out, &imp_choices)
+    push_str_map(&mut out, &imp_aliases)
+    push_str_map(&mut out, &imp_types)
+    push_str_list(&mut out, &all_prefixes)
+    push_u32(&mut out, all_locals.len())
+    for loc in all_locals { push_int_map(&mut out, &loc) }
+    push_int_map(&mut out, &std_modules)
+    # 3. BaseLink
+    push_u32(&mut out, rt_idx)
+    push_str_list(&mut out, &dep_std_seeds)
+    push_str_list(&mut out, &all_seeds)
+    push_str_list(&mut out, &prefix_strings)
+    push_int_map(&mut out, &prefix_labels)
+    push_u32(&mut out, prefix_unresolved.len())
+    for fx in prefix_unresolved {
+        push_str(&mut out, fx.0)
+        push_u32(&mut out, fx.1)
+        push_str(&mut out, fx.2)
+    }
+    push_u32(&mut out, prefix_len)
+    return out
+}
+
+func decode_base(data: &list<byte>) (BaseSnapshot, bool) {
+    empty := empty_base()
+    if data.len() < 9 { return empty, false }
+    if raw::byte_val(data[0].clone()) != 0x50 || raw::byte_val(data[1].clone()) != 0x4c ||
+            raw::byte_val(data[2].clone()) != 0x42 || raw::byte_val(data[3].clone()) != 0x49 ||
+            raw::byte_val(data[4].clone()) != 0x03 {
+        return empty, false
+    }
+    pos := 5
+    # 1. DepCheckState
+    ex_n, p1, ok1 := read_u32(data, pos)
+    if !ok1 || ex_n < 0 { return empty, false }
+    pos = p1
+    exports: list<map<str, str>>
+    for i := 0; i < ex_n; i = i + 1 {
+        m, np, ok := read_str_map(data, pos)
+        if !ok { return empty, false }
+        exports.push(m)
+        pos = np
+    }
+    tt_n, p2, ok2 := read_u32(data, pos)
+    if !ok2 || tt_n < 0 { return empty, false }
+    pos = p2
+    type_tuples: list<TypeExportTuple>
+    for i := 0; i < tt_n; i = i + 1 {
+        fs, q1, qok1 := read_fields_map(data, pos)
+        if !qok1 { return empty, false }
+        vs, q2, qok2 := read_variants_map(data, q1)
+        if !qok2 { return empty, false }
+        al, q3, qok3 := read_str_map(data, q2)
+        if !qok3 { return empty, false }
+        lo, q4, qok4 := read_str_list(data, q3)
+        if !qok4 { return empty, false }
+        type_tuples.push((fs, vs, al, lo))
+        pos = q4
+    }
+    linked_names, p3, ok3 := read_str_list(data, pos)
+    if !ok3 { return empty, false }
+    linked_types, p4, ok4 := read_str_list(data, p3)
+    if !ok4 { return empty, false }
+    ed_n, p5, ok5 := read_u32(data, p4)
+    if !ok5 || ed_n < 0 { return empty, false }
+    pos = p5
+    linked_edges: list<Edge>
+    for i := 0; i < ed_n; i = i + 1 {
+        e0, q1, ok_a := read_i32(data, pos)
+        if !ok_a { return empty, false }
+        e1, q2, ok_b := read_str(data, q1)
+        if !ok_b { return empty, false }
+        e2, q3, ok_c := read_i32(data, q2)
+        if !ok_c { return empty, false }
+        e3, q4, ok_d := read_str(data, q3)
+        if !ok_d { return empty, false }
+        e4, q5, ok_e := read_i32(data, q4)
+        if !ok_e { return empty, false }
+        e5, q6, ok_f := read_i32(data, q5)
+        if !ok_f { return empty, false }
+        linked_edges.push((e0, e1, e2, e3, e4, e5))
+        pos = q6
+    }
+    or_n, p6, ok6 := read_u32(data, pos)
+    if !ok6 || or_n < 0 { return empty, false }
+    pos = p6
+    origins: list<int>
+    for i := 0; i < or_n; i = i + 1 {
+        ov, np, ok := read_i32(data, pos)
+        if !ok { return empty, false }
+        origins.push(ov)
+        pos = np
+    }
+    rg_n, p7, ok7 := read_u32(data, pos)
+    if !ok7 || rg_n < 0 { return empty, false }
+    pos = p7
+    ranges: list<(int, int)>
+    for i := 0; i < rg_n; i = i + 1 {
+        r0, q1, ok_a := read_i32(data, pos)
+        if !ok_a { return empty, false }
+        r1, q2, ok_b := read_i32(data, q1)
+        if !ok_b { return empty, false }
+        ranges.push((r0, r1))
+        pos = q2
+    }
+    # 2. BaseMeta
+    inf_n, p8, ok8 := read_u32(data, pos)
+    if !ok8 || inf_n < 0 { return empty, false }
+    pos = p8
+    infos: list<map<str, FunctionInfo>>
+    for i := 0; i < inf_n; i = i + 1 {
+        mn, mp, mok := read_u32(data, pos)
+        if !mok || mn < 0 { return empty, false }
+        im: map<str, FunctionInfo>
+        pos = mp
+        for j := 0; j < mn; j = j + 1 {
+            k, q1, ok_a := read_str(data, pos)
+            if !ok_a { return empty, false }
+            ps, q2, ok_b := read_str_list(data, q1)
+            if !ok_b { return empty, false }
+            rs, q3, ok_c := read_str_list(data, q2)
+            if !ok_c { return empty, false }
+            im.put(k, (ps, rs))
+            pos = q3
+        }
+        infos.push(im)
+    }
+    imp_structs, p9, ok9 := read_fields_map(data, pos)
+    if !ok9 { return empty, false }
+    imp_choices, p10, ok10 := read_variants_map(data, p9)
+    if !ok10 { return empty, false }
+    imp_aliases, p11, ok11 := read_str_map(data, p10)
+    if !ok11 { return empty, false }
+    imp_types, p12, ok12 := read_str_map(data, p11)
+    if !ok12 { return empty, false }
+    all_prefixes, p13, ok13 := read_str_list(data, p12)
+    if !ok13 { return empty, false }
+    loc_n, p14, ok14 := read_u32(data, p13)
+    if !ok14 || loc_n < 0 { return empty, false }
+    pos = p14
+    all_locals: list<map<str, int>>
+    for i := 0; i < loc_n; i = i + 1 {
+        lm, np, ok := read_int_map(data, pos)
+        if !ok { return empty, false }
+        all_locals.push(lm)
+        pos = np
+    }
+    std_modules, p15, ok15 := read_int_map(data, pos)
+    if !ok15 { return empty, false }
+    # 3. BaseLink
+    rt_idx, p16, ok16 := read_i32(data, p15)
+    if !ok16 { return empty, false }
+    dep_std_seeds, p17, ok17 := read_str_list(data, p16)
+    if !ok17 { return empty, false }
+    all_seeds, p18, ok18 := read_str_list(data, p17)
+    if !ok18 { return empty, false }
+    prefix_strings, p19, ok19 := read_str_list(data, p18)
+    if !ok19 { return empty, false }
+    prefix_labels, p20, ok20 := read_int_map(data, p19)
+    if !ok20 { return empty, false }
+    pu_n, p21, ok21 := read_u32(data, p20)
+    if !ok21 || pu_n < 0 { return empty, false }
+    pos = p21
+    prefix_unresolved: list<(str, int, str)>
+    for i := 0; i < pu_n; i = i + 1 {
+        fk, q1, ok_a := read_str(data, pos)
+        if !ok_a { return empty, false }
+        fo, q2, ok_b := read_i32(data, q1)
+        if !ok_b { return empty, false }
+        ft, q3, ok_c := read_str(data, q2)
+        if !ok_c { return empty, false }
+        prefix_unresolved.push((fk, fo, ft))
+        pos = q3
+    }
+    pblen, p22, ok22 := read_u32(data, pos)
+    if !ok22 || pblen < 0 || p22 != data.len() { return empty, false }
+    dep: DepCheckState = (exports, type_tuples, linked_names, linked_types, linked_edges, origins,
+            ranges)
+    meta: BaseMeta = (infos, imp_structs, imp_choices, imp_aliases, imp_types, all_prefixes,
+            all_locals, std_modules)
+    link: BaseLink = (rt_idx, dep_std_seeds, all_seeds, prefix_strings, pblen, prefix_labels,
+            prefix_unresolved)
+    return (dep, meta, link), true
+}
+
+func load_base(key: str) (BaseSnapshot, str, bool) {
+    bpath := base_bin_path(key.clone())
+    if !io::exists(bpath.clone()) { return empty_base(), "", false }
+    data, problem := raw::read_bytes(base_meta_path(key))
+    if problem != noerr || data.len() == 0 { return empty_base(), "", false }
+    snap, ok := decode_base(&data)
+    if !ok { return empty_base(), "", false }
+    return snap, bpath, true
+}
+
+func store_base(key: str, snap: &BaseSnapshot, prefix_bytes: list<byte>) {
+    if prefix_bytes.len() > 16777216 { return }
+    atomic_write(base_bin_path(key.clone()), prefix_bytes)
+    atomic_write(base_meta_path(key), encode_base(snap))
+}

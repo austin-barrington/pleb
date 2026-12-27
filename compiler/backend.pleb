@@ -1,0 +1,1224 @@
+# The per-function native backend: lower every function of every module to
+# IR, emit x86-64 or AArch64 code and runtime routines, link them and wrap the
+# image in a static ELF executable. See R10_NATIVE_CALLS.md and R10_ARM.md.
+
+import std/io
+import std/str
+
+import cache
+import checker
+import elf
+import emit
+import emit_a64
+import format
+import frontend
+import ir
+import machine
+import macho
+import optimize
+import parser
+import pe
+import relocate
+import runtime/raw
+import runtime_source
+import signatures
+import standard_source
+
+type Node = (str, str, int, int, list<int>)
+type Block = (str, list<byte>, list<(str, int, str)>)
+type Unit = (str, str, int, int)
+type Graph = (list<Unit>, list<(str, str)>, map<str, int>)
+type Instr = (str, int, int, int, str, list<int>)
+type Function = (str, int, int, int, list<Instr>, list<str>)
+type FunctionInfo = (list<str>, list<str>)
+type Signature = (list<(str, str)>, str, bool)
+type Field = (str, str)
+type Variant = (str, list<str>)
+type Module = (str, list<Node>, list<int>, map<str, int>, list<str>, map<str, Signature>, map<int,
+        str>)
+type OptConfig = (int, bool, bool, bool, bool)
+type Edge = (int, str, int, str, int, int)
+type TypeExportTuple = (map<str, list<Field>>, map<str, list<Variant>>, map<str, str>, list<str>)
+type DepCheckState = (list<map<str, str>>, list<TypeExportTuple>, list<str>, list<str>, list<Edge>,
+        list<int>, list<(int, int)>)
+type BaseMeta = (list<map<str, FunctionInfo>>, map<str, list<Field>>, map<str, list<Variant>>,
+        map<str, str>, map<str, str>, list<str>, list<map<str, int>>, map<str, int>)
+type BaseLink = (int, list<str>, list<str>, list<str>, int, map<str, int>, list<(str, int, str)>)
+type BaseSnapshot = (DepCheckState, BaseMeta, BaseLink)
+
+func default_target() str {
+    os_id := raw::os()
+    if os_id == 1 { return "windows-x86_64" }
+    if os_id == 2 {
+        if raw::arch() == 1 { return "macos-aarch64" }
+        return "macos-x86_64"
+    }
+    if raw::arch() == 1 { return "linux-aarch64" }
+    return "linux-x86_64"
+}
+
+# The runtime module for `os`, parsed from the source embedded in runtime_source.
+func runtime_module_for_os(os: str) (Module, err) {
+    empty: Module = ("", [], [], map<str, int>{}, [], map<str, Signature>{}, map<int, str>{})
+    imports, nodes, roots, parse_error := parser::program_lines(runtime_source::core_for_os(os))
+    if parse_error != noerr { return empty, error("runtime: %s", parse_error) }
+    typed, annotations, signature_error := signatures::collect(&nodes, &roots, &imports)
+    if signature_error != noerr { return empty, error("runtime: %s", signature_error) }
+    return ("runtime", nodes, roots, map<str, int>{}, imports, typed, annotations), noerr
+}
+
+func runtime_module() (Module, err) {
+    return runtime_module_for_os("linux")
+}
+
+func target_info(target: str) (str, int, str, err) {
+    if target == "linux-x86_64" || target == "linux-x86_64-calls" { return "linux", 0, "linux-x86_64", noerr }
+    if target == "linux-aarch64" || target == "linux-aarch64-calls" { return "linux", 1, "linux-aarch64", noerr }
+    if target == "windows-x86_64" || target == "windows-x86_64-calls" { return "windows", 0, "windows-x86_64", noerr }
+    if target == "macos-x86_64" || target == "macos-x86_64-calls" { return "macos", 0, "macos-x86_64", noerr }
+    if target == "macos-aarch64" || target == "macos-aarch64-calls" { return "macos", 1, "macos-aarch64", noerr }
+    return "", 0, "", error("unsupported target %s", target)
+}
+
+func elf_machine(target: str) (int, err) {
+    os, arch, canon, problem := target_info(target)
+    if problem != noerr { return 0, problem }
+    if arch == 1 { return 183, noerr }
+    return 62, noerr
+}
+
+func image(graph: Graph) (list<byte>, err) {
+    return image_for_target(graph, default_target())
+}
+
+func image_for_target(graph: Graph, target: str) (list<byte>, err) {
+    return image_for_target_with_opts(graph, target, (2, true, true, true, false))
+}
+
+func graph_cache_key(graph: &Graph, canon: str, opts: OptConfig) str {
+    parts: list<str> = [canon, cache::opt_key(opts)]
+    for unit in graph.0.clone() {
+        parts.push(unit.0)
+        parts.push(unit.1)
+        parts.push(unit.2.to_str())
+        parts.push(unit.3.to_str())
+    }
+    for edge in graph.1.clone() {
+        parts.push(edge.0)
+        parts.push(edge.1)
+    }
+    return cache::digest_key(&parts)
+}
+
+func dep_cache_key(graph: &Graph, canon: str, opts: OptConfig) str {
+    n := graph.0.len()
+    parts: list<str> = ["base", canon, cache::opt_key(opts), n.to_str()]
+    for id := 0; id < n - 1; id = id + 1 {
+        unit := graph.0[id.clone()].clone()
+        parts.push(unit.0)
+        parts.push(unit.1)
+        parts.push(unit.2.to_str())
+        parts.push(unit.3.to_str())
+        for row := unit.2; row < unit.3; row = row + 1 {
+            edge := graph.1[row.clone()].clone()
+            parts.push(edge.0)
+            parts.push(edge.1)
+        }
+    }
+    entry := graph.0[n - 1].clone()
+    parts.push("entry:" + entry.0)
+    for row := entry.2; row < entry.3; row = row + 1 {
+        edge := graph.1[row.clone()].clone()
+        parts.push(edge.0)
+        parts.push(edge.1)
+    }
+    return cache::digest_key(&parts)
+}
+
+func link_prefix(
+    blocks:     list<Block>,
+    image_base: int
+) (list<byte>, map<str, int>, list<(str, int, str)>, err) {
+    empty_b: list<byte>
+    empty_m: map<str, int>
+    empty_u: list<(str, int, str)>
+    image: list<byte>
+    all_offsets: map<str, int>
+    export_labels: map<str, int>
+    for block in blocks.clone() {
+        bname := block.0.clone()
+        if all_offsets.get(bname.clone()).is_some {
+            return empty_b, empty_m, empty_u, error("duplicate machine block %s", bname)
+        }
+        off := image.len()
+        all_offsets.put(bname.clone(), off.clone())
+        if bname.clone().split(".").len() <= 2 {
+            export_labels.put(bname, off)
+        }
+        for octet in block.1 { image.push(octet) }
+    }
+    internal_fixups: list<(str, int, int)>
+    unresolved: list<(str, int, str)>
+    origin := 0
+    for block in blocks {
+        size := block.1.len()
+        for fixup in block.2 {
+            if fixup.1 < 0 || fixup.1 + 4 > size {
+                return empty_b, empty_m, empty_u, error("fixup is outside its machine block")
+            }
+            dest := all_offsets.get(fixup.2.clone())
+            if dest.is_some {
+                internal_fixups.push((fixup.0, origin.clone() + fixup.1, dest.value))
+            } else {
+                unresolved.push((fixup.0, origin.clone() + fixup.1, fixup.2))
+            }
+        }
+        origin = origin + size
+    }
+    linked, rel_err := relocate::apply_at(image, internal_fixups, image_base)
+    if rel_err != noerr { return empty_b, empty_m, empty_u, rel_err }
+    return linked, export_labels, unresolved, noerr
+}
+
+func link_entry_on_prefix(
+    prefix_bytes:      list<byte>,
+    prefix_labels:     &map<str, int>,
+    prefix_unresolved: &list<(str, int, str)>,
+    entry_blocks:      list<Block>,
+    image_base:        int
+) (list<byte>, err) {
+    combined := prefix_bytes
+    entry_labels: map<str, int>
+    for block in entry_blocks.clone() {
+        bname := block.0.clone()
+        if entry_labels.get(bname.clone()).is_some || prefix_labels.get(bname.clone()).is_some {
+            return [], error("duplicate machine block %s", bname)
+        }
+        entry_labels.put(bname, combined.len())
+        for octet in block.1 { combined.push(octet) }
+    }
+    fixups: list<(str, int, int)>
+    for ufx in prefix_unresolved.clone() {
+        dest := entry_labels.get(ufx.2.clone())
+        if dest.is_some {
+            fixups.push((ufx.0, ufx.1, dest.value))
+        } else {
+            return [], error("undefined machine block %s", ufx.2)
+        }
+    }
+    origin := combined.len()
+    for block in entry_blocks.clone() { origin = origin - block.1.len() }
+    for block in entry_blocks {
+        size := block.1.len()
+        for fixup in block.2 {
+            if fixup.1 < 0 || fixup.1 + 4 > size {
+                return [], error("fixup is outside its machine block")
+            }
+            dest := entry_labels.get(fixup.2.clone())
+            if !dest.is_some { dest = prefix_labels.get(fixup.2.clone()) }
+            if dest.is_some {
+                fixups.push((fixup.0, origin.clone() + fixup.1, dest.value))
+            } else {
+                return [], error("undefined machine block %s", fixup.2)
+            }
+        }
+        origin = origin + size
+    }
+    return relocate::apply_at(combined, fixups, image_base)
+}
+
+func str_lists_equal(a: &list<str>, b: &list<str>) bool {
+    if a.len() != b.len() { return false }
+    for i := 0; i < a.len(); i = i + 1 {
+        if a[i.clone()] != b[i.clone()] { return false }
+    }
+    return true
+}
+
+func try_build_file_incremental(
+    graph:       Graph,
+    target:      str,
+    opts:        OptConfig,
+    destination: str
+) (bool, err) {
+    os, arch, canon, target_error := target_info(target)
+    if target_error != noerr { return false, noerr }
+    is_checked := ir::is_checked_storage()
+    if !cache::enabled(opts.clone(), is_checked) || os != "linux" || arch != 0 ||
+            graph.0.len() < 1 {
+        return false, noerr
+    }
+    dep_key := dep_cache_key(&graph, canon, opts.clone())
+    snap, bpath, hit := cache::load_base(dep_key)
+    if !hit { return false, noerr }
+    dep_state, meta, link := snap
+    expansions, check_err := checker::check_entry_with_deps(&graph, dep_state)
+    if check_err != noerr { return true, check_err }
+    entry_id := graph.0.len() - 1
+    entry    := graph.0[entry_id.clone()].clone()
+    items, scan_error := format::declarations(entry.1.clone())
+    if scan_error != noerr { return true, scan_error }
+    found_main := false
+    for item in items {
+        if item.0 == "func main" { found_main = true }
+    }
+    if !found_main {
+        return true, error("entry point missing. Define func main() err to build an executable.")
+    }
+    infos, imp_structs, imp_choices, imp_aliases, imp_types, all_prefixes, all_locals, std_modules := meta
+    rt_idx, dep_std_seeds, saved_all_seeds, prefix_strings, prefix_len, prefix_labels, prefix_unresolved := link
+    entry_mod, analysis_err := frontend::analyze_unit_with_imports(entry.clone(), &graph,
+            &imp_aliases, &imp_types)
+    if analysis_err != noerr { return true, analysis_err }
+    entry_prefix := "project:" + entry_id.to_str() + "::"
+    entry_locals: map<str, int>
+    for root in entry_mod.2.clone() {
+        item := entry_mod.1[root].clone()
+        if item.0 == "struct" || item.0 == "choice" { entry_locals.put(item.1, 1) }
+    }
+    all_prefixes[entry_id.clone()] = entry_prefix
+    all_locals[entry_id.clone()] = entry_locals
+    infos[entry_id.clone()] = ir::function_infos(&entry_mod)
+    mstrs: list<str>
+    lowered, lower_err := ir::module_functions_with_imports(&entry_mod, &infos, entry_id.clone(),
+            &mut mstrs, "rtmod.", false, &std_modules, &imp_structs, &imp_choices, &imp_types,
+            &all_prefixes, &all_locals)
+    if lower_err != noerr { return true, lower_err }
+    opt_fns  := optimize::optimize_module(lowered, "rtmod.", false, false, opts)
+    eblocks  := emit::module_blocks_for_os(opt_fns, "rtmod.", "linux")
+    strings  := prefix_strings.clone()
+    str_map: map<str, int>
+    for s, idx in strings.clone() { str_map.put(s, idx) }
+    seed_seen: map<str, int>
+    seed_list: list<str>
+    for s in dep_std_seeds {
+        if !seed_seen.get(s.clone()).is_some {
+            seed_seen.put(s.clone(), 1)
+            seed_list.push(s)
+        }
+    }
+    runtime  := ir::label_name(rt_idx, "")
+    remapped := remap_blocks(eblocks, mstrs, &mut strings, &mut str_map, runtime, &mut seed_seen,
+            &mut seed_list)
+    needed_seeds := sort_strings(seed_list)
+    if !str_lists_equal(&needed_seeds, &saved_all_seeds) {
+        return false, noerr
+    }
+    for sidx := prefix_strings.len(); sidx < strings.len(); sidx = sidx + 1 {
+        remapped.push(emit::string_block("s" + sidx.to_str(), strings[sidx.clone()].clone()))
+    }
+    entry_bytes: list<byte>
+    entry_labels: map<str, int>
+    for block in remapped.clone() {
+        bname := block.0.clone()
+        if entry_labels.get(bname.clone()).is_some || prefix_labels.get(bname.clone()).is_some {
+            return true, error("duplicate machine block %s", bname)
+        }
+        entry_labels.put(bname, prefix_len.clone() + entry_bytes.len())
+        for octet in block.1 { entry_bytes.push(octet) }
+    }
+    patch_offs: list<int>
+    patch_words: list<int>
+    total_code := prefix_len.clone() + entry_bytes.len()
+    for ufx in prefix_unresolved {
+        if ufx.0 != "x86-rel32" { return false, noerr }
+        dest := entry_labels.get(ufx.2.clone())
+        if dest.is_some {
+            w, enc_err := relocate::encode(ufx.0, ufx.1.clone(), dest.value, 0, 0x400000 + 176)
+            if enc_err != noerr { return true, enc_err }
+            patch_offs.push(ufx.1)
+            patch_words.push(w)
+        } else {
+            return true, error("undefined machine block %s", ufx.2)
+        }
+    }
+    origin := prefix_len.clone()
+    for block in remapped {
+        size := block.1.len()
+        for fixup in block.2 {
+            if fixup.0 != "x86-rel32" { return false, noerr }
+            if fixup.1 < 0 || fixup.1 + 4 > size {
+                return true, error("fixup is outside its machine block")
+            }
+            dest := entry_labels.get(fixup.2.clone())
+            if !dest.is_some { dest = prefix_labels.get(fixup.2.clone()) }
+            if dest.is_some {
+                place := origin.clone() + fixup.1
+                w, enc_err := relocate::encode(fixup.0, place.clone(), dest.value, 0, 0x400000 + 176)
+                if enc_err != noerr { return true, enc_err }
+                patch_offs.push(place)
+                patch_words.push(w)
+            } else {
+                return true, error("undefined machine block %s", fixup.2)
+            }
+        }
+        origin = origin + size
+    }
+    hdr, hdr_err := elf::header(62, total_code)
+    if hdr_err != noerr { return true, hdr_err }
+    removed := io::remove(destination.clone())
+    if removed != noerr && io::exists(destination.clone()) {
+        return true, error("%s: %s", destination, removed)
+    }
+    emit_err := raw::emit_patched_elf(bpath, hdr, entry_bytes, patch_offs, patch_words, destination)
+    if emit_err != noerr { return false, noerr }
+    return true, noerr
+}
+
+func image_for_target_with_opts(graph: Graph, target: str, opts: OptConfig) (list<byte>, err) {
+    os, arch, canon, target_error := target_info(target)
+    if target_error != noerr { return [], target_error }
+    is_checked := ir::is_checked_storage()
+    use_cache  := cache::enabled(opts.clone(), is_checked.clone())
+    img_key    := ""
+    if use_cache {
+        img_key = graph_cache_key(&graph, canon.clone(), opts.clone())
+        cached_img, hit := cache::load_image(img_key.clone())
+        if hit { return cached_img, noerr }
+    }
+    dep_key := ""
+    if use_cache && os == "linux" && arch == 0 && graph.0.len() >= 1 {
+        dep_key = dep_cache_key(&graph, canon.clone(), opts.clone())
+    }
+    expansions, laws, check_error := checker::check_graph(&graph)
+    if check_error != noerr { return [], check_error }
+    # The entry module is loaded last.
+    entry := graph.0[graph.0.len() - 1].clone()
+    items, scan_error := format::declarations(entry.1)
+    if scan_error != noerr { return [], scan_error }
+    found := false
+    for item in items {
+        if item.0 == "func main" { found = true }
+    }
+    if !found { return [], error("entry point missing. Define func main() err to build an executable.") }
+    if use_cache && os == "linux" && arch == 0 {
+        prefix_blocks, entry_blocks, meta, rt_idx, dep_std_seeds, sorted_seeds, prefix_strings, split_err := program_split_for_target_with_opts(
+                graph.clone(), canon.clone(), opts.clone())
+        if split_err != noerr { return [], split_err }
+        prefix_bytes, prefix_labels, prefix_unresolved, p_err := link_prefix(prefix_blocks,
+                0x400000 + 176)
+        if p_err != noerr { return [], p_err }
+        if dep_key != "" && prefix_bytes.len() <= 4194304 {
+            dep_state, dep_err := checker::check_deps_prefix(&graph)
+            if dep_err == noerr {
+                link_tuple: BaseLink = (rt_idx, dep_std_seeds, sorted_seeds, prefix_strings,
+                        prefix_bytes.len(), prefix_labels.clone(), prefix_unresolved.clone())
+                snap: BaseSnapshot = (dep_state, meta, link_tuple)
+                cache::store_base(dep_key, &snap, prefix_bytes.clone())
+            }
+        }
+        linked, link_error := link_entry_on_prefix(prefix_bytes, &prefix_labels,
+                &prefix_unresolved, entry_blocks, 0x400000 + 176)
+        if link_error != noerr { return [], link_error }
+        img, img_err := elf::image(62, linked)
+        if img_err != noerr { return [], img_err }
+        cache::store_image(img_key, img.clone())
+        return img, noerr
+    }
+    blocks, problem := program_blocks_for_target_with_opts(graph, canon.clone(), opts)
+    if problem != noerr { return [], problem }
+    built: list<byte>
+    if os == "windows" {
+        text_len := 0
+        for block in blocks.clone() { text_len = text_len + block.1.len() }
+        pe_meta, pe_err := pe::data_blocks(text_len.clone())
+        if pe_err != noerr { return [], pe_err }
+        extra, idt_rva, idt_size, iat_rva, iat_size := pe_meta
+        pad_len := extra[0].1.len()
+        for block in extra { blocks.push(block) }
+        linked, link_error := machine::link_at(blocks, 0x140001000)
+        if link_error != noerr { return [], link_error }
+        img, img_err := pe::image(linked, text_len + pad_len, idt_rva, idt_size, iat_rva, iat_size)
+        if img_err != noerr { return [], img_err }
+        built = img
+    } else if os == "macos" {
+        cpu, subtype, page_size, p_err := macho::target_params(canon.clone())
+        if p_err != noerr { return [], p_err }
+        text_len := 0
+        for block in blocks.clone() { text_len = text_len + block.1.len() }
+        m_meta, m_err := macho::data_blocks(canon.clone(), text_len, page_size)
+        if m_err != noerr { return [], m_err }
+        extra, text_end, data_end, got_count := m_meta
+        for block in extra { blocks.push(block) }
+        linked, link_error := machine::link_at(blocks, 0x100001000)
+        if link_error != noerr { return [], link_error }
+        img, img_err := macho::image(canon, linked, text_end, data_end, got_count)
+        if img_err != noerr { return [], img_err }
+        built = img
+    } else {
+        code, link_error := machine::link(blocks)
+        if link_error != noerr { return [], link_error }
+        machine_id := if arch == 1 { 183 } else { 62 }
+        img, img_err := elf::image(machine_id, code)
+        if img_err != noerr { return [], img_err }
+        built = img
+    }
+    if use_cache { cache::store_image(img_key, built.clone()) }
+    return built, noerr
+}
+
+# Check the program's modules without generating code: types, control
+# flow, ownership and laws. Return the join expansions that `check -v` lists.
+func check(graph: Graph) (list<str>, err) {
+    expansions, laws, problem := checker::check_graph(&graph)
+    if problem != noerr { return [], problem }
+    return expansions, noerr
+}
+
+# The load address of each function, for debugging native code.
+func symbols(graph: Graph) (list<str>, err) {
+    return symbols_for_target(graph, default_target())
+}
+
+func symbols_for_target(graph: Graph, target: str) (list<str>, err) {
+    os, arch, canon, target_error := target_info(target)
+    if target_error != noerr { return [], target_error }
+    blocks, problem := program_blocks_for_target(graph, canon)
+    if problem != noerr { return [], problem }
+    lines: list<str>
+    offset := if os == "windows" { 0x140001000 } else { if os == "macos" { 0x100001000 } else { 0x400000 + 176 } }
+    for block in blocks {
+        if !block.0.contains(".L") { lines.push(offset.to_str() + " " + block.0.clone()) }
+        offset = offset + block.1.len()
+    }
+    return lines, noerr
+}
+
+func program_blocks(graph: Graph) (list<Block>, err) {
+    return program_blocks_for_target(graph, default_target())
+}
+
+func std_module_map(modules: &list<(str, list<str>)>, name: str) (list<str>, bool) {
+    for entry in modules.clone() {
+        if entry.0 == name { return entry.1, true }
+    }
+    return [], false
+}
+
+func prune_module_roots(module: Module, seeds: &list<str>) Module {
+    func_roots: map<str, int>
+    for root in module.2.clone() {
+        item := module.1[root.clone()].clone()
+        if item.0 == "function" { func_roots.put(item.1, root) }
+    }
+    visited: map<str, int>
+    work: list<str>
+    for seed in seeds.clone() {
+        if func_roots.get(seed.clone()).is_some && !visited.get(seed.clone()).is_some {
+            visited.put(seed.clone(), 1)
+            work.push(seed)
+        }
+    }
+    for work.len() > 0 {
+        popped := work.pop()
+        if !popped.is_some { break }
+        fname := if popped.is_some { popped.value } else { "" }
+        root_opt := func_roots.get(fname)
+        if root_opt.is_some {
+            node_stack: list<int> = [root_opt.value]
+            for node_stack.len() > 0 {
+                top := node_stack.pop()
+                if !top.is_some { break }
+                nid := if top.is_some { top.value } else { 0 }
+                node := module.1[nid].clone()
+                if (node.0 == "name" || node.0 == "projection") && node.1 != "" {
+                    cand := node.1.clone()
+                    if cand.starts_with("::") { cand = cand.slice(2, cand.len()) }
+                    if func_roots.get(cand.clone()).is_some && !visited.get(cand.clone()).is_some {
+                        visited.put(cand.clone(), 1)
+                        work.push(cand)
+                    }
+                }
+                for child in node.4 { node_stack.push(child) }
+            }
+        }
+    }
+    kept: list<int>
+    for root in module.2.clone() {
+        item := module.1[root.clone()].clone()
+        if item.0 != "function" || visited.get(item.1).is_some {
+            kept.push(root)
+        }
+    }
+    return (module.0, module.1, kept, module.3, module.4, module.5, module.6)
+}
+
+func collect_runtime_seeds(functions: &list<Function>, runtime: str) list<str> {
+    seen: map<str, int>
+    seeds: list<str>
+    base := ["drop_sync", "concat_lists", "big_add", "big_sub", "big_mul", "big_div", "big_rem",
+            "big_neg", "float_rem", "str_lt", "str_le", "str_gt", "str_ge", "big_lt", "big_le",
+            "big_gt", "big_ge", "equal", "render", "thread_entry"]
+    for name in base {
+        seen.put(name.clone(), 1)
+        seeds.push(name)
+    }
+    for fn in functions.clone() {
+        for instr in fn.4 {
+            op := instr.0
+            if op == "rt" || op == "call" || op == "fn-addr" {
+                target := instr.4
+                if target.starts_with(runtime.clone()) {
+                    rname := target.slice(runtime.len(), target.len())
+                    if !seen.get(rname.clone()).is_some {
+                        seen.put(rname.clone(), 1)
+                        seeds.push(rname)
+                    }
+                }
+            }
+        }
+    }
+    return seeds
+}
+
+func is_string_label(label: str) bool {
+    if label.len() < 2 || !label.starts_with("s") { return false }
+    bytes := label.bytes()
+    for i := 1; i < bytes.len(); i = i + 1 {
+        v := raw::byte_val(bytes[i.clone()].clone())
+        if v < 48 || v > 57 { return false }
+    }
+    return true
+}
+
+func intern_global(strings: &mut list<str>, str_map: &mut map<str, int>, text: str) int {
+    found := str_map.get(text.clone())
+    if found.is_some { return found.value }
+    idx := strings.len()
+    strings.push(text.clone())
+    str_map.put(text, idx.clone())
+    return idx
+}
+
+func remap_blocks(
+    blocks:     list<Block>,
+    mod_strs:   list<str>,
+    strings:    &mut list<str>,
+    str_map:    &mut map<str, int>,
+    runtime:    str,
+    seed_seen:  &mut map<str, int>,
+    seed_list:  &mut list<str>
+) list<Block> {
+    smap: list<int>
+    for s in mod_strs {
+        smap.push(intern_global(strings, str_map, s))
+    }
+    out: list<Block>
+    for block in blocks {
+        bname, bbytes, bfixups := block
+        if bname.starts_with("rtmod.") {
+            bname = runtime.clone() + bname.slice(6, bname.len())
+        }
+        nfixups: list<(str, int, str)>
+        for fixup in bfixups {
+            fkind, foff, ftarget := fixup
+            if ftarget.starts_with("rtmod.") {
+                rname := ftarget.slice(6, ftarget.len())
+                if !seed_seen.get(rname.clone()).is_some {
+                    seed_seen.put(rname.clone(), 1)
+                    seed_list.push(rname.clone())
+                }
+                ftarget = runtime.clone() + rname
+            } else if is_string_label(ftarget.clone()) {
+                parsed := ftarget.slice(1, ftarget.len()).to_int()
+                if parsed.is_some {
+                    pv := parsed.value
+                    if pv >= 0 && pv < smap.len() {
+                        ftarget = "s" + smap[pv].to_str()
+                    }
+                }
+            }
+            nfixups.push((fkind, foff, ftarget))
+        }
+        out.push((bname, bbytes, nfixups))
+    }
+    return out
+}
+
+func sort_strings(items: list<str>) list<str> {
+    out := items
+    for i := 1; i < out.len(); i = i + 1 {
+        key := out[i.clone()].clone()
+        j   := i.clone() - 1
+        for j >= 0 && out[j.clone()] > key {
+            out[j.clone() + 1] = out[j.clone()].clone()
+            j = j - 1
+        }
+        out[j + 1] = key
+    }
+    return out
+}
+
+func module_cache_key(
+    id:        int,
+    canon:     str,
+    opts:      OptConfig,
+    mod_src:   str,
+    std_name:  str,
+    mod:       &Module,
+    infos:     &list<map<str, FunctionInfo>>,
+    ext_s:     &map<str, list<Field>>,
+    ext_c:     &map<str, list<Variant>>,
+    tmap:      &map<str, str>,
+    std_mods:  &map<str, int>
+) str {
+    parts: list<str> = ["mod", id.to_str(), canon, cache::opt_key(opts), std_name, mod_src]
+    for imp in mod.4.clone() { parts.push("imp:" + imp) }
+    for alias in mod.3.keys() {
+        found := mod.3.get(alias.clone())
+        if found.is_some {
+            idx := found.value
+            parts.push("e:" + alias + "=" + idx.to_str())
+            fmap := infos[idx].clone()
+            for fname in sort_strings(fmap.keys()) {
+                fi := fmap.get(fname.clone())
+                if fi.is_some {
+                    parts.push("f:" + fname + "(" + str::join(",", fi.value.0) + ")" +
+                            str::join(",", fi.value.1))
+                }
+            }
+        }
+    }
+    for sname in sort_strings(std_mods.keys()) {
+        found := std_mods.get(sname.clone())
+        if found.is_some { parts.push("sm:" + sname + "=" + found.value.to_str()) }
+    }
+    for tk in sort_strings(tmap.keys()) {
+        tv := tmap.get(tk.clone())
+        if tv.is_some { parts.push("tm:" + tk + "=" + tv.value) }
+    }
+    for sn in sort_strings(ext_s.keys()) {
+        fv := ext_s.get(sn.clone())
+        if fv.is_some {
+            fields := fv.value
+            for field in fields { parts.push("es:" + sn.clone() + "." + field.0 + ":" + field.1) }
+        }
+    }
+    for cn in sort_strings(ext_c.keys()) {
+        cv := ext_c.get(cn.clone())
+        if cv.is_some {
+            variants := cv.value
+            for v in variants { parts.push("ec:" + cn.clone() + "." + v.0 + ":" + str::join(",", v.1)) }
+        }
+    }
+    return cache::digest_key(&parts)
+}
+
+func program_blocks_for_target(graph: Graph, target: str) (list<Block>, err) {
+    return program_blocks_for_target_with_opts(graph, target, (2, true, true, true, false))
+}
+
+func program_blocks_for_target_with_opts(graph: Graph, target: str, opts: OptConfig) (list<Block>, err) {
+    prefix_blocks, entry_blocks, meta, rt_idx, dep_std_seeds, sorted_seeds, prefix_strings, split_err := program_split_for_target_with_opts(
+            graph, target, opts)
+    if split_err != noerr { return [], split_err }
+    out := prefix_blocks
+    for b in entry_blocks { out.push(b) }
+    return out, noerr
+}
+
+func empty_base_meta() BaseMeta {
+    inf: list<map<str, FunctionInfo>>
+    es: map<str, list<Field>>
+    ec: map<str, list<Variant>>
+    ea: map<str, str>
+    et: map<str, str>
+    ap: list<str>
+    al: list<map<str, int>>
+    sm: map<str, int>
+    return (inf, es, ec, ea, et, ap, al, sm)
+}
+
+func std_type_prefix(name: str) str {
+    return "std:" + str::join("_", name.split("/")) + "::"
+}
+
+func program_split_for_target_with_opts(
+    graph:  Graph,
+    target: str,
+    opts:   OptConfig
+) (list<Block>, list<Block>, BaseMeta, int, list<str>, list<str>, list<str>, err) {
+    eb: list<Block>
+    em := empty_base_meta()
+    esl: list<str>
+    if graph.0.len() == 0 { return eb.clone(), eb, em, 0, esl.clone(), esl.clone(), esl, error("missing entry module") }
+    os, arch, canon, target_error := target_info(target)
+    if target_error != noerr { return eb.clone(), eb, em, 0, esl.clone(), esl.clone(), esl, target_error }
+    is_checked := ir::is_checked_storage()
+    use_cache  := cache::enabled(opts.clone(), is_checked.clone())
+    infos: list<map<str, FunctionInfo>>
+    strings: list<str>
+    str_map: map<str, int>
+    modules: list<Module>
+    mod_sources: list<str>
+    std_names: list<str>
+    std_modules: map<str, int>
+    ext_structs: list<map<str, list<Field>>>
+    ext_choices: list<map<str, list<Variant>>>
+    type_maps: list<map<str, str>>
+    all_module_prefixes: list<str>
+    all_module_locals: list<map<str, int>>
+    all_exported_structs: list<map<str, list<Field>>>
+    all_exported_choices: list<map<str, list<Variant>>>
+    all_exported_aliases: list<map<str, str>>
+    entry_imp_aliases: map<str, str>
+    # Pre-collect and analyze needed bundled std/* modules in topological order
+    # so exported std structs/choices/aliases are visible to dependent std modules
+    # and to all project modules.
+    std_needed: map<str, int>
+    std_queue: list<str>
+    for row in graph.1.clone() {
+        if row.1 == "" && (row.0 == "std" || row.0.starts_with("std/")) {
+            if !std_needed.get(row.0.clone()).is_some {
+                std_needed.put(row.0.clone(), 1)
+                std_queue.push(row.0)
+            }
+        }
+    }
+    std_raw_imports: list<list<str>>
+    std_raw_nodes: list<list<Node>>
+    std_raw_roots: list<list<int>>
+    std_raw_pos: map<str, int>
+    for qi := 0; qi < std_queue.len(); qi = qi + 1 {
+        sname := std_queue[qi.clone()].clone()
+        slines, sok := standard_source::module_lines(sname.clone())
+        if !sok { continue }
+        simps, snodes, sroots, serr := parser::program_lines(slines)
+        if serr != noerr { return eb.clone(), eb, em, 0, esl.clone(), esl.clone(), esl, error("%s: %s", sname, serr) }
+        std_raw_pos.put(sname, std_raw_nodes.len())
+        std_raw_imports.push(simps.clone())
+        std_raw_nodes.push(snodes)
+        std_raw_roots.push(sroots)
+        for simp in simps {
+            if (simp == "std" || simp.starts_with("std/")) && !std_needed.get(simp.clone()).is_some {
+                std_needed.put(simp.clone(), 1)
+                std_queue.push(simp)
+            }
+        }
+    }
+    for cand in standard_source::module_names() {
+        if std_raw_pos.get(cand.clone()).is_some { std_names.push(cand) }
+    }
+    std_analyzed_pos: map<str, int>
+    std_mods: list<Module>
+    std_imp_structs_list: list<map<str, list<Field>>>
+    std_imp_choices_list: list<map<str, list<Variant>>>
+    std_type_maps_list: list<map<str, str>>
+    std_prefixes_list: list<str>
+    std_locals_list: list<map<str, int>>
+    std_exp_structs_list: list<map<str, list<Field>>>
+    std_exp_choices_list: list<map<str, list<Variant>>>
+    std_exp_aliases_list: list<map<str, str>>
+    for sname in std_names.clone() {
+        rpos_opt := std_raw_pos.get(sname.clone())
+        if rpos_opt.is_some {
+            rpos   := rpos_opt.value
+            simps  := std_raw_imports[rpos.clone()].clone()
+            snodes := std_raw_nodes[rpos.clone()].clone()
+            sroots := std_raw_roots[rpos].clone()
+            s_imp_structs: map<str, list<Field>>
+            s_imp_choices: map<str, list<Variant>>
+            s_imp_aliases: map<str, str>
+            s_imp_types: map<str, str>
+            for simp in simps.clone() {
+                dopt := std_analyzed_pos.get(simp.clone())
+                if dopt.is_some {
+                    d     := dopt.value
+                    parts := simp.split("/")
+                    short := parts[parts.len() - 1].clone()
+                    ds    := std_exp_structs_list[d.clone()].clone()
+                    for stn in ds.keys() {
+                        found := ds.get(stn.clone())
+                        if found.is_some { s_imp_structs.put(stn, found.value) }
+                    }
+                    dc := std_exp_choices_list[d.clone()].clone()
+                    for chn in dc.keys() {
+                        found := dc.get(chn.clone())
+                        if found.is_some { s_imp_choices.put(chn, found.value) }
+                    }
+                    dl := std_locals_list[d.clone()].clone()
+                    dp := std_prefixes_list[d.clone()].clone()
+                    for lname in dl.keys() {
+                        s_imp_types.put(short.clone() + "::" + lname.clone(), dp.clone() + lname)
+                    }
+                    da := std_exp_aliases_list[d].clone()
+                    for aname in da.keys() {
+                        found := da.get(aname.clone())
+                        if found.is_some { s_imp_aliases.put(short.clone() + "::" + aname, found.value) }
+                    }
+                }
+            }
+            typed, annotations, sig_error := signatures::collect_with_imports(&snodes, &sroots,
+                    &simps, &s_imp_aliases, &s_imp_types)
+            if sig_error != noerr { return eb.clone(), eb, em, 0, esl.clone(), esl.clone(), esl, error("%s: %s", sname, sig_error) }
+            sprefix := std_type_prefix(sname.clone())
+            slocals: map<str, int>
+            for root in sroots.clone() {
+                item := snodes[root].clone()
+                if item.0 == "struct" || item.0 == "choice" { slocals.put(item.1, 1) }
+            }
+            sexp_structs := s_imp_structs.clone()
+            sexp_choices := s_imp_choices.clone()
+            sexp_aliases: map<str, str>
+            for root in sroots.clone() {
+                item := snodes[root].clone()
+                if item.0 == "struct" {
+                    fields: list<Field>
+                    for member_id in item.4.clone() {
+                        field := snodes[member_id].clone()
+                        ty    := ""
+                        if field.4.len() > 0 {
+                            ann := annotations.get(field.4[0].clone())
+                            if ann.is_some { ty = ann.value }
+                        }
+                        fields.push((field.1, signatures::qualify_type(ty, sprefix.clone(),
+                                &slocals)))
+                    }
+                    sexp_structs.put(sprefix.clone() + item.1, fields)
+                } else if item.0 == "choice" {
+                    variants: list<Variant>
+                    for member_id in item.4.clone() {
+                        variant := snodes[member_id].clone()
+                        payload: list<str>
+                        for type_node in variant.4.clone() {
+                            ann    := annotations.get(type_node)
+                            raw_ty := if ann.is_some { ann.value } else { "" }
+                            payload.push(signatures::qualify_type(raw_ty, sprefix.clone(),
+                                    &slocals))
+                        }
+                        variants.push((variant.1, payload))
+                    }
+                    sexp_choices.put(sprefix.clone() + item.1, variants)
+                } else if item.0 == "alias" {
+                    ann := annotations.get(item.4[0].clone())
+                    if ann.is_some {
+                        sexp_aliases.put(item.1, signatures::qualify_type(ann.value,
+                                sprefix.clone(), &slocals))
+                    }
+                }
+            }
+            std_mod: Module = (sname.clone(), snodes, sroots, map<str, int>{}, simps, typed,
+                    annotations)
+            std_analyzed_pos.put(sname, std_mods.len())
+            std_mods.push(std_mod)
+            std_imp_structs_list.push(s_imp_structs)
+            std_imp_choices_list.push(s_imp_choices)
+            std_type_maps_list.push(s_imp_types)
+            std_prefixes_list.push(sprefix)
+            std_locals_list.push(slocals)
+            std_exp_structs_list.push(sexp_structs)
+            std_exp_choices_list.push(sexp_choices)
+            std_exp_aliases_list.push(sexp_aliases)
+        }
+    }
+    entry_id := graph.0.len() - 1
+    for id := 0; id < graph.0.len(); id = id + 1 {
+        unit := graph.0[id.clone()].clone()
+        imp_structs: map<str, list<Field>>
+        imp_choices: map<str, list<Variant>>
+        imp_aliases: map<str, str>
+        imp_types: map<str, str>
+        for row := unit.2.clone(); row < unit.3; row = row + 1 {
+            alias, path := graph.1[row.clone()].clone()
+            if path != "" {
+                dep := graph.2.get(path)
+                if dep.is_some {
+                    d := dep.value
+                    ds := all_exported_structs[d.clone()].clone()
+                    for sname in ds.keys() {
+                        found := ds.get(sname.clone())
+                        if found.is_some { imp_structs.put(sname, found.value) }
+                    }
+                    dc := all_exported_choices[d.clone()].clone()
+                    for cname in dc.keys() {
+                        found := dc.get(cname.clone())
+                        if found.is_some { imp_choices.put(cname, found.value) }
+                    }
+                    dl := all_module_locals[d.clone()].clone()
+                    dp := all_module_prefixes[d.clone()].clone()
+                    for lname in dl.keys() {
+                        imp_types.put(alias.clone() + "::" + lname.clone(), dp.clone() + lname)
+                    }
+                    da := all_exported_aliases[d].clone()
+                    for aname in da.keys() {
+                        found := da.get(aname.clone())
+                        if found.is_some { imp_aliases.put(alias.clone() + "::" + aname, found.value) }
+                    }
+                }
+            } else if alias == "std" || alias.starts_with("std/") {
+                sopt := std_analyzed_pos.get(alias.clone())
+                if sopt.is_some {
+                    d     := sopt.value
+                    parts := alias.split("/")
+                    short := parts[parts.len() - 1].clone()
+                    ds    := std_exp_structs_list[d.clone()].clone()
+                    for sname in ds.keys() {
+                        found := ds.get(sname.clone())
+                        if found.is_some { imp_structs.put(sname, found.value) }
+                    }
+                    dc := std_exp_choices_list[d.clone()].clone()
+                    for cname in dc.keys() {
+                        found := dc.get(cname.clone())
+                        if found.is_some { imp_choices.put(cname, found.value) }
+                    }
+                    dl := std_locals_list[d.clone()].clone()
+                    dp := std_prefixes_list[d.clone()].clone()
+                    for lname in dl.keys() {
+                        imp_types.put(short.clone() + "::" + lname.clone(), dp.clone() + lname)
+                    }
+                    da := std_exp_aliases_list[d].clone()
+                    for aname in da.keys() {
+                        found := da.get(aname.clone())
+                        if found.is_some { imp_aliases.put(short.clone() + "::" + aname, found.value) }
+                    }
+                }
+            }
+        }
+        if id == entry_id { entry_imp_aliases = imp_aliases.clone() }
+        module, analysis_error := frontend::analyze_unit_with_imports(unit.clone(), &graph,
+                &imp_aliases, &imp_types)
+        if analysis_error != noerr { return eb.clone(), eb, em, 0, esl.clone(), esl.clone(), esl, analysis_error }
+        prefix := "project:" + id.to_str() + "::"
+        local_types: map<str, int>
+        for root in module.2.clone() {
+            item := module.1[root].clone()
+            if item.0 == "struct" || item.0 == "choice" { local_types.put(item.1, 1) }
+        }
+        exp_structs := imp_structs.clone()
+        exp_choices := imp_choices.clone()
+        exp_aliases: map<str, str>
+        for root in module.2.clone() {
+            item := module.1[root].clone()
+            if item.0 == "struct" {
+                fields: list<Field>
+                for member_id in item.4.clone() {
+                    field := module.1[member_id].clone()
+                    ty    := ""
+                    if field.4.len() > 0 {
+                        ann := module.6.get(field.4[0].clone())
+                        if ann.is_some { ty = ann.value }
+                    }
+                    fields.push((field.1, signatures::qualify_type(ty, prefix.clone(), &local_types)))
+                }
+                exp_structs.put(prefix.clone() + item.1, fields)
+            } else if item.0 == "choice" {
+                variants: list<Variant>
+                for member_id in item.4.clone() {
+                    variant := module.1[member_id].clone()
+                    payload: list<str>
+                    for type_node in variant.4.clone() {
+                        ann := module.6.get(type_node)
+                        raw_ty := if ann.is_some { ann.value } else { "" }
+                        payload.push(signatures::qualify_type(raw_ty, prefix.clone(), &local_types))
+                    }
+                    variants.push((variant.1, payload))
+                }
+                exp_choices.put(prefix.clone() + item.1, variants)
+            } else if item.0 == "alias" {
+                ann := module.6.get(item.4[0].clone())
+                if ann.is_some {
+                    exp_aliases.put(item.1, signatures::qualify_type(ann.value, prefix.clone(), &local_types))
+                }
+            }
+        }
+        ext_structs.push(imp_structs)
+        ext_choices.push(imp_choices)
+        type_maps.push(imp_types)
+        all_module_prefixes.push(prefix)
+        all_module_locals.push(local_types)
+        all_exported_structs.push(exp_structs)
+        all_exported_choices.push(exp_choices)
+        all_exported_aliases.push(exp_aliases)
+        infos.push(ir::function_infos(&module))
+        modules.push(module)
+        mod_sources.push(unit.1)
+    }
+    for sidx := 0; sidx < std_mods.len(); sidx = sidx + 1 {
+        std_mod  := std_mods[sidx.clone()].clone()
+        std_name := std_mod.0.clone()
+        idx      := modules.len()
+        std_modules.put(std_name.clone(), idx)
+        ext_structs.push(std_imp_structs_list[sidx.clone()].clone())
+        ext_choices.push(std_imp_choices_list[sidx.clone()].clone())
+        type_maps.push(std_type_maps_list[sidx.clone()].clone())
+        all_module_prefixes.push(std_prefixes_list[sidx.clone()].clone())
+        all_module_locals.push(std_locals_list[sidx].clone())
+        infos.push(ir::function_infos(&std_mod))
+        modules.push(std_mod)
+        mod_sources.push(std_name)
+    }
+    runtime_index := modules.len()
+    runtime := ir::label_name(runtime_index.clone(), "")
+    seed_seen: map<str, int>
+    seed_list: list<str>
+    base_seeds := ["drop_sync", "concat_lists", "big_add", "big_sub", "big_mul", "big_div",
+            "big_rem", "big_neg", "float_rem", "str_lt", "str_le", "str_gt", "str_ge", "big_lt",
+            "big_le", "big_gt", "big_ge", "equal", "render", "thread_entry"]
+    for bname in base_seeds {
+        seed_seen.put(bname.clone(), 1)
+        seed_list.push(bname)
+    }
+    entry := ir::label_name(entry_id.clone(), "main")
+    prefix_blocks := if arch == 1 {
+        emit_a64::startup_blocks_for_os(entry, runtime.clone(), os.clone())
+    } else {
+        emit::startup_blocks_for_os(entry, runtime.clone(), os.clone())
+    }
+    problems := ""
+    # Emit all dependency project modules (0..entry_id-1) and std modules (entry_id+1..modules.len()-1) first.
+    for id := 0; id < modules.len(); id = id + 1 {
+        if id == entry_id { continue }
+        mod_key := ""
+        mblocks: list<Block>
+        mstrs: list<str>
+        hit := false
+        if use_cache {
+            mod_key = module_cache_key(id.clone(), canon.clone(), opts.clone(),
+                    mod_sources[id.clone()].clone(), modules[id.clone()].0.clone(),
+                    &modules[id.clone()], &infos, &ext_structs[id.clone()],
+                    &ext_choices[id.clone()], &type_maps[id.clone()], &std_modules)
+            cb, cs, ok := cache::load_blocks(cache::module_path(mod_key.clone()))
+            if ok {
+                mblocks = cb
+                mstrs = cs
+                hit = true
+            }
+        }
+        if !hit {
+            lowered, problem := ir::module_functions_with_imports(&modules[id.clone()], &infos,
+                    id.clone(), &mut mstrs, "rtmod.", false, &std_modules,
+                    &ext_structs[id.clone()], &ext_choices[id.clone()], &type_maps[id.clone()],
+                    &all_module_prefixes, &all_module_locals)
+            if problem != noerr {
+                if problems != "" { problems = problems + " || " }
+                problems = problems + problem.to_str()
+                continue
+            }
+            opt_fns := optimize::optimize_module(lowered, "rtmod.", false, is_checked.clone(), opts.clone())
+            mblocks = if arch == 1 {
+                emit_a64::module_blocks_for_os(opt_fns, "rtmod.", os.clone())
+            } else {
+                emit::module_blocks_for_os(opt_fns, "rtmod.", os.clone())
+            }
+            if use_cache {
+                cache::store_blocks(cache::module_path(mod_key), &mblocks, &mstrs)
+            }
+        }
+        remapped := remap_blocks(mblocks, mstrs, &mut strings, &mut str_map, runtime.clone(),
+                &mut seed_seen, &mut seed_list)
+        for b in remapped { prefix_blocks.push(b) }
+    }
+    dep_std_seeds := seed_list.clone()
+    # Emit entry module blocks into a separate buffer (keeping its string/seed remapping deferred until after prefix strings!).
+    entry_mblocks: list<Block>
+    entry_mstrs: list<str>
+    entry_lowered, entry_prob := ir::module_functions_with_imports(&modules[entry_id.clone()],
+            &infos, entry_id.clone(), &mut entry_mstrs, "rtmod.", false, &std_modules,
+            &ext_structs[entry_id.clone()], &ext_choices[entry_id.clone()],
+            &type_maps[entry_id.clone()], &all_module_prefixes, &all_module_locals)
+    if entry_prob != noerr {
+        if problems != "" { problems = problems + " || " }
+        problems = problems + entry_prob.to_str()
+    } else {
+        entry_opt := optimize::optimize_module(entry_lowered, "rtmod.", false, is_checked.clone(),
+                opts.clone())
+        entry_mblocks = if arch == 1 {
+            emit_a64::module_blocks_for_os(entry_opt, "rtmod.", os.clone())
+        } else {
+            emit::module_blocks_for_os(entry_opt, "rtmod.", os.clone())
+        }
+        # Collect entry module's runtime seeds BEFORE lowering runtime so pruning matches cold builds.
+        for blk in entry_mblocks.clone() {
+            for fx in blk.2 {
+                if fx.2.starts_with("rtmod.") {
+                    rname := fx.2.slice(6, fx.2.len())
+                    if !seed_seen.get(rname.clone()).is_some {
+                        seed_seen.put(rname.clone(), 1)
+                        seed_list.push(rname)
+                    }
+                }
+            }
+        }
+    }
+    if problems != "" { return eb.clone(), eb, em, 0, esl.clone(), esl.clone(), esl, error("%s", problems) }
+    sorted_seeds := sort_strings(seed_list.clone())
+    rt_key := ""
+    rt_blocks: list<Block>
+    rt_strs: list<str>
+    rt_hit := false
+    if use_cache {
+        rt_parts: list<str> = ["rt", canon.clone(), cache::opt_key(opts.clone())]
+        for s in sorted_seeds.clone() { rt_parts.push(s) }
+        rt_key = cache::digest_key(&rt_parts)
+        cb, cs, ok := cache::load_blocks(cache::runtime_path(rt_key.clone()))
+        if ok {
+            rt_blocks = cb
+            rt_strs = cs
+            rt_hit = true
+        }
+    }
+    if !rt_hit {
+        core, core_error := runtime_module_for_os(os.clone())
+        if core_error != noerr { return eb.clone(), eb, em, 0, esl.clone(), esl.clone(), esl, core_error }
+        infos.push(ir::function_infos(&core))
+        pruned_core := prune_module_roots(core, &sorted_seeds)
+        lowered, problem := ir::module_functions(&pruned_core, &infos, runtime_index.clone(),
+                &mut rt_strs, "rtmod.", true, &std_modules)
+        if problem != noerr { return eb.clone(), eb, em, 0, esl.clone(), esl.clone(), esl, problem }
+        opt_rt := optimize::optimize_module(lowered, "rtmod.", true, is_checked, opts.clone())
+        rt_blocks = if arch == 1 {
+            emit_a64::module_blocks_for_os(opt_rt, "rtmod.", os.clone())
+        } else {
+            emit::module_blocks_for_os(opt_rt, "rtmod.", os.clone())
+        }
+        if use_cache {
+            cache::store_blocks(cache::runtime_path(rt_key), &rt_blocks, &rt_strs)
+        }
+    }
+    rt_remapped := remap_blocks(rt_blocks, rt_strs, &mut strings, &mut str_map, runtime.clone(),
+            &mut seed_seen, &mut seed_list)
+    for b in rt_remapped { prefix_blocks.push(b) }
+    if arch == 1 {
+        prefix_len := 0
+        for b in prefix_blocks.clone() { prefix_len = prefix_len + b.1.len() }
+        for b in emit_a64::runtime_tail_blocks_for_os(runtime.clone(), os, prefix_len) {
+            prefix_blocks.push(b)
+        }
+        for text, index in strings.clone() {
+            prefix_blocks.push(emit_a64::string_block("s" + index.to_str(), text))
+        }
+    } else {
+        for b in emit::runtime_tail_blocks_for_os(runtime.clone(), os) { prefix_blocks.push(b) }
+        for text, index in strings.clone() {
+            prefix_blocks.push(emit::string_block("s" + index.to_str(), text))
+        }
+    }
+    prefix_strings := strings.clone()
+    # Now remap entry module blocks against prefix_strings + append any new entry strings!
+    entry_blocks := remap_blocks(entry_mblocks, entry_mstrs, &mut strings, &mut str_map, runtime,
+            &mut seed_seen, &mut seed_list)
+    for sidx := prefix_strings.len(); sidx < strings.len(); sidx = sidx + 1 {
+        if arch == 1 {
+            entry_blocks.push(emit_a64::string_block("s" + sidx.to_str(),
+                    strings[sidx.clone()].clone()))
+        } else {
+            entry_blocks.push(emit::string_block("s" + sidx.to_str(),
+                    strings[sidx.clone()].clone()))
+        }
+    }
+    # Build BaseMeta for incremental snapshot (infos sliced to modules.len() with empty placeholder at entry_id).
+    meta_infos: list<map<str, FunctionInfo>>
+    for mi := 0; mi < runtime_index; mi = mi + 1 {
+        if mi == entry_id {
+            empty_fi: map<str, FunctionInfo>
+            meta_infos.push(empty_fi)
+        } else {
+            meta_infos.push(infos[mi.clone()].clone())
+        }
+    }
+    meta: BaseMeta = (meta_infos, ext_structs[entry_id.clone()].clone(),
+            ext_choices[entry_id.clone()].clone(), entry_imp_aliases,
+            type_maps[entry_id].clone(), all_module_prefixes, all_module_locals, std_modules)
+    return prefix_blocks, entry_blocks, meta, runtime_index, dep_std_seeds, sorted_seeds,
+            prefix_strings, noerr
+}

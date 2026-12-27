@@ -1,0 +1,511 @@
+import std/fmt
+import std/io
+import std/process
+
+import backend
+import checker
+import diagnostics
+import format
+import lexer
+import lint
+import parser
+import paths
+import project
+import standard_source
+import tooling
+import version
+
+import runtime/raw
+
+type OptConfig = (int, bool, bool, bool, bool)
+
+func dump_tokens(input: str) err {
+    source, read_error := io::read_file(input)
+    if read_error != noerr { return read_error }
+    tokens, lex_error := lexer::lex(source)
+    if lex_error != noerr { return lex_error }
+    for token in tokens {
+        line, format_error := fmt::sprintf("%s %d %d", token.0, token.2, token.3)
+        if format_error != noerr { return format_error }
+        print_error := io::print(line)
+        if print_error != noerr { return print_error }
+    }
+    return noerr
+}
+
+# The list text `to_str` gives, built by appending each element so native
+# code can format a runtime list of any length.
+func ids_text(ids: list<int>) str {
+    text := "["
+    for id, index in ids {
+        if index != 0 { text = text + ", " }
+        text = text + id.to_str()
+    }
+    return text + "]"
+}
+
+func names_text(names: list<str>) str {
+    text := "["
+    for name, index in names {
+        if index != 0 { text = text + ", " }
+        text = text + name
+    }
+    return text + "]"
+}
+
+func dump_ast(input: str) err {
+    source, read_error := io::read_file(input)
+    if read_error != noerr { return read_error }
+    imports, nodes, roots, parse_error := parser::program(source)
+    if parse_error != noerr { return parse_error }
+    header, header_error := fmt::sprintf("imports %s roots %s", names_text(imports),
+            ids_text(roots))
+    if header_error != noerr { return header_error }
+    print_error := io::print(header)
+    if print_error != noerr { return print_error }
+    for item, id in nodes {
+        line, format_error := fmt::sprintf("%d %s %d..%d %s %s", id, item.0, item.2, item.3,
+                ids_text(item.4.clone()), item.1)
+        if format_error != noerr { return format_error }
+        write_error := io::print(line)
+        if write_error != noerr { return write_error }
+    }
+    return noerr
+}
+
+func dump_modules(input: str, search: list<str>) err {
+    units, problem := project::load(input, search)
+    if problem != noerr { return problem }
+    for unit in units.0 {
+        printed := io::print(unit.0)
+        if printed != noerr { return printed }
+    }
+    return noerr
+}
+
+func default_dev_opts() OptConfig {
+    return (0, true, false, false, false)
+}
+
+func default_target_opts() OptConfig {
+    return (2, true, true, true, false)
+}
+
+func parse_opt_flag(flag: str, cfg: OptConfig) (OptConfig, bool) {
+    if flag == "-O0" { return (0, cfg.1, false, false, cfg.4), true }
+    if flag == "-O1" { return (1, cfg.1, false, false, cfg.4), true }
+    if flag == "-O2" { return (2, cfg.1, true, true, cfg.4), true }
+    if flag == "--no-cache" { return (cfg.0, false, cfg.2, cfg.3, cfg.4), true }
+    if flag == "--no-bce" { return (cfg.0, cfg.1, false, cfg.3, cfg.4), true }
+    if flag == "--no-rc-elide" { return (cfg.0, cfg.1, cfg.2, false, cfg.4), true }
+    if flag == "--bench-wrap-int" { return (cfg.0, cfg.1, cfg.2, cfg.3, true), true }
+    return cfg, false
+}
+
+func target_options(args: &list<str>, start: int) (list<str>, OptConfig, err) {
+    paths: list<str>
+    cfg := default_target_opts()
+    for index := start; index < args.len(); {
+        arg := args[index.clone()].clone()
+        if arg == "-l" {
+            if index + 1 >= args.len() {
+                return [], cfg, error("expected -l followed by a library directory")
+            }
+            paths.push(args[index + 1].clone())
+            index = index + 2
+            continue
+        }
+        next_cfg, ok := parse_opt_flag(arg.clone(), cfg.clone())
+        if ok {
+            cfg = next_cfg
+            index = index + 1
+            continue
+        }
+        return [], cfg, error("unknown option %s", arg)
+    }
+    return paths, cfg, noerr
+}
+
+func library_dirs(args: &list<str>, start: int) (list<str>, err) {
+    paths: list<str>
+    for index := start; index < args.len(); index = index + 2 {
+        if index + 1 >= args.len() || args[index] != "-l" {
+            return [], error("expected -l followed by a library directory")
+        }
+        paths.push(args[index + 1].clone())
+    }
+    return paths, noerr
+}
+
+# Build with the per-function backend.
+func calls_symbols(input: str, search: list<str>) err {
+    return calls_symbols_for_target(input, search, "linux-x86_64")
+}
+
+func calls_symbols_for_target(input: str, search: list<str>, target: str) err {
+    units, problem := project::load(input, search)
+    if problem != noerr { return problem }
+    lines, symbol_error := backend::symbols_for_target(units, target)
+    if symbol_error != noerr { return symbol_error }
+    for line in lines {
+        printed := io::print(line)
+        if printed != noerr { return printed }
+    }
+    return noerr
+}
+
+func calls_image(input: str, output: str, search: list<str>) (list<byte>, err) {
+    return calls_image_for_target(input, output, search, "linux-x86_64")
+}
+
+func calls_image_for_target(
+    input:  str,
+    output: str,
+    search: list<str>,
+    target: str
+) (list<byte>, err) {
+    return calls_image_for_target_with_opts(input, output, search, target, default_target_opts())
+}
+
+func calls_image_for_target_with_opts(
+    input:  str,
+    output: str,
+    search: list<str>,
+    target: str,
+    opts:   OptConfig
+) (list<byte>, err) {
+    units, problem := project::load(input, search)
+    if problem != noerr { return [], problem }
+    destination, lookup_error := io::canonical_file(output.clone())
+    if lookup_error != noerr { return [], error("%s: %s", output, lookup_error) }
+    if destination.is_some {
+        source := destination.value
+        if units.2.get(source.clone()).is_some {
+            return [],
+                    error("build output %s would replace source file %s; choose a different output path",
+                    output, source)
+        }
+    }
+    return backend::image_for_target_with_opts(units, target, opts)
+}
+
+# `build FILE [-o path] [-O0|-O1|-O2] [--no-cache] [--no-bce] [--no-rc-elide]
+#  [--bench-wrap-int] [-g] [-l dir]`
+func build_command(arguments: list<str>) err {
+    input  := ""
+    output := ""
+    opts   := default_dev_opts()
+    search: list<str>
+    for index := 0; index < arguments.len(); index = index + 1 {
+        argument := arguments[index.clone()].clone()
+        if argument == "-l" || argument == "-o" {
+            following := arguments.get(index + 1)
+            if !following.is_some {
+                if argument == "-l" { return error("-l requires a library directory") }
+                return error("-o requires an output path")
+            }
+            if following.is_some {
+                if argument == "-l" { search.push(following.value) } else { output = following.value }
+            }
+            index = index + 1
+            continue
+        }
+        next_opts, is_opt := parse_opt_flag(argument.clone(), opts.clone())
+        if is_opt {
+            opts = next_opts
+            continue
+        }
+        if argument == "-g" { continue }
+        if argument.starts_with("-") { return error("unknown option %s", argument) }
+        if input != "" { return error("expected exactly one input file") }
+        input = argument
+    }
+    if input == "" { return error("expected an input file") }
+    if output == "" { output = without_extension(input.clone()) + paths::exe_suffix(backend::default_target()) }
+    return build_file_with_opts(input, output, search, opts)
+}
+
+# A path without its file's extension, as Rust's with_extension("").
+func without_extension(path: str) str {
+    return paths::strip_extension(path)
+}
+
+func build_file(input: str, output: str, search: list<str>) err {
+    return build_file_with_opts(input, output, search, default_dev_opts())
+}
+
+func build_file_with_opts(input: str, output: str, search: list<str>, opts: OptConfig) err {
+    trimmed := paths::trimmed(output.clone())
+    name    := paths::base_name(trimmed.clone())
+    if name == "" || name == ".." || name == "." { return error("expected an output filename") }
+    dir    := paths::directory(trimmed.clone())
+    parent := if dir == "" { "." } else { dir }
+    if !io::exists(parent) { return error("%s: No such file or directory (os error 2)", output) }
+    # Sources exist, so only an existing output, or what a link at it
+    # names, can be one.
+    destination := trimmed
+    units, problem := project::load(input, search)
+    if problem != noerr { return diagnostics::display(problem) }
+    protected := protect_sources(units.0.clone(), destination.clone())
+    if protected != noerr { return protected }
+    inc_done, inc_err := backend::try_build_file_incremental(units.clone(),
+            backend::default_target(), opts.clone(), destination.clone())
+    if inc_err != noerr { return diagnostics::display(inc_err) }
+    if inc_done { return noerr }
+    image, build_error := backend::image_for_target_with_opts(units.clone(),
+            backend::default_target(), opts)
+    if build_error != noerr { return diagnostics::display(build_error) }
+    protected = protect_sources(units.0.clone(), destination.clone())
+    if protected != noerr { return protected }
+    # Replace an existing file or link rather than writing through it.
+    # A missing file is fine; any other failure shows when creating.
+    removed := io::remove(destination.clone())
+    if removed != noerr && io::exists(destination.clone()) { return error("%s: %s", destination, removed) }
+    return io::create_executable(destination, image)
+}
+
+func protect_sources(units: list<(str, str, int, int)>, output: str) err {
+    resolved, lookup_error := io::canonical_file(output.clone())
+    # An unresolvable output (missing, or a dangling link) replaces nothing.
+    target := if resolved.is_some { resolved.value } else { "" }
+    if lookup_error != noerr { target = "" }
+    for unit in units {
+        if unit.0 == output || unit.0 == target {
+            return error("build output %s would replace source file %s; choose a different output path", output, unit.0)
+        }
+    }
+    return noerr
+}
+
+# `check [-v | --certificates | --lint] FILE...`: run every check on each file's
+# project, print each failure as a diagnostic, and fail if any file failed.
+# `-v` also prints the join expansions of each file that passes,
+# `--certificates` the certificate of each module whose laws the kernel
+# accepted, for the Lean checker to replay, and `--lint` prints non-fatal
+# W101-W105 style warnings to stderr.
+func check_command(files: list<str>) err {
+    paths        := files.clone()
+    verbose      := false
+    certificates := false
+    lint_mode    := false
+    if paths.len() > 0 && paths[0] == "-v" {
+        paths = paths.slice(1, paths.len())
+        verbose = true
+    } else if paths.len() > 0 && paths[0] == "--certificates" {
+        paths = paths.slice(1, paths.len())
+        certificates = true
+    } else if paths.len() > 0 && paths[0] == "--lint" {
+        paths = paths.slice(1, paths.len())
+        lint_mode = true
+    }
+    if paths.len() == 0 { return usage_exit() }
+    if paths.len() == 1 && paths[0] == "--std" { return check_standard_library(certificates, "") }
+    if paths.len() == 2 && paths[0] == "--std-module" {
+        return check_standard_library(certificates, paths[1].clone())
+    }
+    output: list<str>
+    for path in paths {
+        expansions, problem := check_file(path.clone(), verbose || certificates || lint_mode)
+        if problem != noerr {
+            for line in diagnostics::lines(problem) { output.push(line) }
+        } else if lint_mode {
+            lint_err := lint_project(path)
+            if lint_err != noerr { return lint_err }
+        } else if verbose || certificates {
+            for line in expansions {
+                if line.starts_with("certificate ") == certificates {
+                    printed := io::print(line)
+                    if printed != noerr { return printed }
+                }
+            }
+        }
+    }
+    return diagnostics::report(output)
+}
+
+func lint_project(path: str) err {
+    source, read_error := io::read_file(path.clone())
+    if read_error != noerr { return read_error }
+    imports, nodes, roots, parse_error := parser::program(source.clone())
+    if parse_error != noerr { return parse_error }
+    warnings := lint::check_file(path, source, &nodes, &roots)
+    return lint::print_warnings(warnings)
+}
+
+# `fmt FILE...`: format each file in place, rewriting it only when the
+# formatted text differs. Print each failure as a diagnostic.
+func fmt_command(files: list<str>) err {
+    if files.len() == 0 { return usage_exit() }
+    output: list<str>
+    for path in files {
+        problem := format_file(path)
+        if problem != noerr {
+            for line in diagnostics::lines(problem) { output.push(line) }
+        }
+    }
+    return diagnostics::report(output)
+}
+
+func format_file(path: str) err {
+    source, read_error := io::read_file(path.clone())
+    if read_error != noerr { return error("%s: %s", path, read_error) }
+    lines, problem := format::format(source.clone())
+    if problem != noerr { return error("%s: %s", path, problem) }
+    # A string literal cannot hold a newline, so the text is assembled as
+    # bytes, and a changed file is replaced by a new one.
+    formatted: list<byte>
+    for line in lines {
+        for value in line.bytes() { formatted.push(value) }
+        formatted.push(0x0a)
+    }
+    original := source.bytes()
+    same     := formatted.len() == original.len()
+    for index := 0; same && index < original.len(); index = index + 1 {
+        left  := formatted.get(index.clone())
+        right := original.get(index.clone())
+        if left.is_some {
+            if right.is_some {
+                if left.value != right.value { same = false }
+            }
+        }
+    }
+    if same { return noerr }
+    tmp_path := path.clone() + ".pleb-fmt.tmp"
+    if io::exists(tmp_path.clone()) {
+        stale := io::remove(tmp_path.clone())
+        if stale != noerr { return error("%s: %s", path, stale) }
+    }
+    created := io::create_bytes(tmp_path.clone(), formatted.clone())
+    if created != noerr { return error("%s: %s", path, created) }
+    renamed := raw::rename_file(tmp_path.clone(), path.clone())
+    if renamed != noerr {
+        gone := io::remove(tmp_path)
+        if gone != noerr && raw::compiler_hash() != "" { return error("%s: %s", path, renamed) }
+        if raw::compiler_hash() != "" { return error("%s: %s", path, renamed) }
+        removed := io::remove(path.clone())
+        if removed != noerr { return error("%s: %s", path, removed) }
+        fallback := io::create_bytes(path.clone(), formatted)
+        if fallback != noerr { return error("%s: %s", path, fallback) }
+    }
+    return noerr
+}
+
+# `check --std`: check and prove every module of the bundled standard
+# library, as the seed does before each check and build.
+func check_standard_library(certificates: bool, only_module: str) err {
+    matched := only_module == ""
+    for name in standard_source::module_names() {
+        if only_module != "" && name != only_module { continue }
+        matched = true
+        lines, ok := standard_source::module_lines(name.clone())
+        if !ok { continue }
+        imports, nodes, roots, parse_error := parser::program_lines(lines.clone())
+        if parse_error != noerr { return diagnostics::report(bundled_failure(name, lines, parse_error)) }
+        expansions, problem := checker::check_bundled_full(name.clone(), lines.clone(), imports,
+                nodes, roots)
+        if problem != noerr { return diagnostics::report(bundled_failure(name, lines, problem)) }
+        if certificates {
+            for line in expansions {
+                if line.starts_with("certificate ") {
+                    printed := io::print(line)
+                    if printed != noerr { return printed }
+                }
+            }
+        }
+    }
+    if !matched {
+        return error("unknown bundled module %s", only_module)
+    }
+    return noerr
+}
+
+# The seed's report for a bundled module that fails: the code and a notice,
+# then the diagnostic located in the module.
+func bundled_failure(name: str, lines: list<str>, problem: err) list<str> {
+    text := problem.to_str()
+    parsed, ok := diagnostics::parse(name.clone() + ": " + text.clone())
+    if !ok { return ["bundled " + name + " failed verification", text] }
+    path, code, start, end, message, suggestion := parsed
+    row        := 0
+    line_start := 0
+    for index := 0; index < lines.len(); index = index + 1 {
+        next := line_start + lines[index.clone()].len() + 1
+        if next > start { break }
+        line_start = next
+        row = index + 1
+    }
+    found    := lines.get(row.clone())
+    line     := if found.is_some { found.value } else { "" }
+    column   := line.slice(0, start - line_start).chars().len() + 1
+    span_end := end - line_start
+    if span_end > line.len() { span_end = line.len() }
+    width := 1
+    if span_end > start - line_start { width = line.slice(start - line_start, span_end).chars().len() }
+    number := (row + 1).to_str()
+    if number.len() < 2 { number = " " + number }
+    return [code.clone() + ": bundled " + name.clone() + " failed verification",
+            name + ":" + (row + 1).to_str() + ":" + column.to_str() + ": error " + code + ": " +
+            message,
+            "   |",
+            number + " | " + line,
+            "   | " + " ".repeat(column - 1) + "^".repeat(width),
+            "   = " + suggestion]
+}
+
+# Check a file's project. Without -v a pass is cached, keyed by every
+# source, path and import of the project.
+func check_file(path: str, verbose: bool) (list<str>, err) {
+    units, problem := project::load(path, [])
+    if problem != noerr { return [], problem }
+    entry := if verbose { "" } else { tooling::cache_entry(units.0.clone(), units.1.clone()) }
+    if tooling::cached(entry.clone()) { return [], noerr }
+    expansions, check_error := backend::check(units)
+    if check_error != noerr { return [], check_error }
+    tooling::remember(entry)
+    return expansions, noerr
+}
+
+# Print the usage text to stderr and exit with status 2, as the seed does.
+func usage_exit() err {
+    for line in usage() {
+        printed := io::eprint(line)
+        if printed != noerr { return printed }
+    }
+    return process::exit(2)
+}
+
+# The seed's usage text.
+func usage() list<str> {
+    return ["usage: pleb <check|fmt|build|run|test|doc|init|get|mod> [arguments]",
+            "  -V, --version",
+            "  check [-v | --certificates | --lint] <file.pleb>... | check --std",
+            "  fmt <file.pleb>...",
+            "  build <file.pleb> [-o path] [-O0|-O1|-O2] [-g] [-l dir]",
+            "  run <file.pleb> [args...]",
+            "  test [path...]",
+            "  doc [path...] [--std] [--format html|json] [-o path]",
+            "  init [directory | module-path]",
+            "  get <module>[@<version>]",
+            "  mod <tidy|verify|vendor|graph|why <module>>"]
+}
+
+func help() err {
+    for line in usage() {
+        printed := io::print(line)
+        if printed != noerr { return printed }
+    }
+    return noerr
+}
+
+func version() err {
+    printed := io::print("pleb " + version::number())
+    if printed != noerr { return printed }
+    printed = io::print("target: " + backend::default_target())
+    if printed != noerr { return printed }
+    printed = io::print("compiler hash: " + tooling::compiler_fingerprint())
+    if printed != noerr { return printed }
+    if version::revision() != "" {
+        return io::print("source revision: " + version::revision())
+    }
+    return noerr
+}

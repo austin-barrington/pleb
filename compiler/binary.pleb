@@ -1,0 +1,14 @@
+func little_endian(fields: list<(int, int)>) (list<byte>, err) {
+    bytes: list<byte>
+    for field in fields {
+        value := field.0
+        if value < 0 { return [], error("cannot encode negative binary field") }
+        for index := 0; index < field.1; index = index + 1 {
+            low := (value % 256).to_byte()
+            if low.is_some { bytes.push(low.value) }
+            value = value / 256
+        }
+        if value != 0 { return [], error("value exceeds binary field width") }
+    }
+    return bytes, noerr
+}

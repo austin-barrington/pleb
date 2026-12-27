@@ -1,0 +1,172 @@
+# Pure HTTP route matching and status classification with Lean-replayed laws.
+
+choice Route {
+    index,
+    health,
+    tasks_list,
+    tasks_create,
+    telemetry_sse,
+    metrics,
+    method_not_allowed,
+    not_found,
+}
+
+# Pure helper: matches (method, path) to a deterministic Route.
+func match_route(method: str, path: str) Route {
+    if path == "/" {
+        if method == "GET" { return Route.index }
+        return Route.method_not_allowed
+    }
+    if path == "/healthz" {
+        if method == "GET" { return Route.health }
+        return Route.method_not_allowed
+    }
+    if path == "/api/tasks" {
+        if method == "GET" { return Route.tasks_list }
+        if method == "POST" { return Route.tasks_create }
+        return Route.method_not_allowed
+    }
+    if path == "/api/events" {
+        if method == "GET" { return Route.telemetry_sse }
+        return Route.method_not_allowed
+    }
+    if path == "/api/metrics" {
+        if method == "GET" { return Route.metrics }
+        return Route.method_not_allowed
+    }
+    return Route.not_found
+}
+
+# Pure helper: HTTP status code associated with each Route.
+func route_status(r: Route) int {
+    return case r{
+            index => 200,
+            health => 200,
+            tasks_list => 200,
+            tasks_create => 201,
+            telemetry_sse => 200,
+            metrics => 200,
+            method_not_allowed => 405,
+            not_found => 404,
+    }
+}
+
+# Pure helper: returns true when the Route is an HTTP 2xx success route.
+func route_is_ok(r: Route) bool {
+    code := route_status(r)
+    return code >= 200 && code <= 299
+}
+
+# Pure helper: returns true when the Route mutates persistent state.
+func route_mutates_state(r: Route) bool {
+    return case r{
+            tasks_create => true,
+            index => false,
+            health => false,
+            tasks_list => false,
+            telemetry_sse => false,
+            metrics => false,
+            method_not_allowed => false,
+            not_found => false,
+    }
+}
+
+law route_match_get_endpoints {
+    match_route("GET", "/") == Route.index &&
+            match_route("GET", "/healthz") == Route.health &&
+            match_route("GET", "/api/tasks") == Route.tasks_list &&
+            match_route("GET", "/api/events") == Route.telemetry_sse &&
+            match_route("GET", "/api/metrics") == Route.metrics
+}
+proof {
+    done
+}
+
+law route_match_post_tasks {
+    match_route("POST", "/api/tasks") == Route.tasks_create &&
+            match_route("DELETE", "/api/tasks") == Route.method_not_allowed &&
+            match_route("POST", "/healthz") == Route.method_not_allowed
+}
+proof {
+    done
+}
+
+law route_match_unknown_not_found {
+    match_route("GET", "/missing") == Route.not_found &&
+            match_route("POST", "/unknown") == Route.not_found
+}
+proof {
+    done
+}
+
+law route_status_valid_http {
+    for r: Route: route_status(r) >= 200 && route_status(r) <= 499
+}
+proof {
+    cases r {
+        case index {
+            done
+        }
+        case health {
+            done
+        }
+        case tasks_list {
+            done
+        }
+        case tasks_create {
+            done
+        }
+        case telemetry_sse {
+            done
+        }
+        case metrics {
+            done
+        }
+        case method_not_allowed {
+            done
+        }
+        case not_found {
+            done
+        }
+    }
+}
+
+law route_errors_not_ok {
+    !route_is_ok(Route.not_found) && !route_is_ok(Route.method_not_allowed) &&
+            route_is_ok(Route.index) && route_is_ok(Route.tasks_create)
+}
+proof {
+    done
+}
+
+law only_tasks_create_mutates {
+    for r: Route: if route_mutates_state(r) { route_status(r) == 201 } else { true }
+}
+proof {
+    cases r {
+        case index {
+            done
+        }
+        case health {
+            done
+        }
+        case tasks_list {
+            done
+        }
+        case tasks_create {
+            done
+        }
+        case telemetry_sse {
+            done
+        }
+        case metrics {
+            done
+        }
+        case method_not_allowed {
+            done
+        }
+        case not_found {
+            done
+        }
+    }
+}

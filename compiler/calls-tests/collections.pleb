@@ -1,0 +1,140 @@
+import std/io
+import std/fmt
+import std/str
+
+const limit = 3
+const words = ["alpha", "beta"]
+
+type Pair = (int, str)
+
+struct Stack {
+    items: list<int>,
+    name:  str,
+    seen:  map<str, int>,
+}
+
+choice Shape {
+    dot,
+    circle(int),
+    rect(int, int),
+}
+
+func area(shape: Shape) int {
+    return case shape{
+        dot => 0,
+        circle(r) => r * r * 3,
+        rect(w, h) => w * h,
+    }
+}
+
+func describe(value: opt<int>) str {
+    return case value{
+        some(inner) => "some " + inner.to_str(),
+        none => "nothing",
+    }
+}
+
+func split_pair(pair: Pair) (int, str) {
+    return pair
+}
+
+func fill(stack: &mut Stack, count: int) {
+    for index := 0; index < count; index = index + 1 {
+        stack.items.push(index * 10)
+        stack.seen.put("n" + index.to_str(), index.clone())
+    }
+    stack.name = stack.name + "!"
+}
+
+func show(text: str) err {
+    return io::print(text)
+}
+
+func main() err {
+    xs := [3, 1, 2]
+    xs.push(7)
+    xs[0] = 9
+    last := xs.pop()
+    total := 0
+    for x, i in xs.clone() { total = total + x * (i + 1) }
+    p := show(xs.to_str() + " " + total.to_str() + " " + last.to_str() + " " + xs.len().to_str())
+    if p != noerr { return p }
+    ys := xs.clone()
+    ys.reverse()
+    zs := xs + ys
+    p = show(ys.to_str() + zs.slice(1, 4).to_str() + xs.contains(2).to_str() + xs.contains(5).to_str())
+    if p != noerr { return p }
+
+    m := map<str, int>{"a": 1, "b": 2}
+    m.put("c", 3)
+    m.put("a", 10)
+    removed := m.delete("b")
+    keys := ""
+    for k, v in m.clone() { keys = keys + k + "=" + v.to_str() + ";" }
+    p = show(m.to_str() + " " + keys + " " + m["c"].to_str() + " " + m.get("z").to_str() + " " + removed.to_str() + m.keys().to_str())
+    if p != noerr { return p }
+
+    t: Pair = (4, "four")
+    a, b := split_pair(t.clone())
+    whole := split_pair(t.clone())
+    p = show(t.to_str() + " " + a.to_str() + b + " " + whole.1 + " " + t.0.to_str())
+    if p != noerr { return p }
+
+    stack := Stack{items: [], name: "s", seen: map<str, int>{}}
+    fill(&mut stack, limit)
+    stack.items[1] = 99
+    p = show(stack.to_str() + " " + stack.items.len().to_str())
+    if p != noerr { return p }
+
+    shapes := [Shape.dot, Shape.circle(2), Shape.rect(3, 4)]
+    areas := ""
+    for shape in shapes.clone() { areas = areas + area(shape.clone()).to_str() + " " }
+    p = show(areas + shapes.to_str())
+    if p != noerr { return p }
+
+    maybe := opt.some(5)
+    nothing: opt<int> = opt.none
+    if maybe.is_some {
+        p = show("value " + maybe.value.to_str())
+        if p != noerr { return p }
+    }
+    if p != noerr { return p }
+    p = show(describe(maybe) + " " + describe(nothing) + " " + opt.some("x").to_str())
+    if p != noerr { return p }
+
+    text := "  hello, world  "
+    trimmed := text.trim()
+    parts := trimmed.split(", ")
+    p = show(trimmed + "|" + parts.to_str() + "|" + str::join("+", parts.clone()) + "|" + trimmed.slice(0, 5))
+    if p != noerr { return p }
+    p = show(trimmed.starts_with("hell").to_str() + trimmed.ends_with("ld").to_str() + trimmed.contains("o, w").to_str() + "ab".repeat(3))
+    if p != noerr { return p }
+    p = show("héllo".chars().to_str() + " " + "AZ".bytes().to_str() + " " + "-42".to_int().to_str() + " " + "4x".to_int().to_str() + " " + "0x1f".to_int().to_str())
+    if p != noerr { return p }
+    p = show(200.to_byte().to_str() + " " + 300.to_byte().to_str() + " " + words.to_str() + " " + words[1].clone())
+    if p != noerr { return p }
+
+    message, problem := fmt::sprintf("%s has %d items (%v)", stack.name.clone(), stack.items.len(), xs.clone())
+    if problem != noerr { return problem }
+    p = show(message)
+    if p != noerr { return p }
+    failure := error("bad %s at %d", "thing", 7)
+    p = show(failure.to_str() + " " + (failure == error("bad thing at 7")).to_str())
+    if p != noerr { return p }
+
+    same := [1, 2] == [1, 2] && (1, "a") == (1, "a") && [1] != [2] && map<str, int>{"x": 1, "y": 2} == map<str, int>{"y": 2, "x": 1}
+    p = show(same.to_str() + " " + (stack == stack.clone()).to_str())
+    if p != noerr { return p }
+
+    grid: list<list<int>>
+    grid.push([1, 2])
+    grid.push([3])
+    grid[0].push(5)
+    names: list<str>
+    counts: map<int, str>
+    counts.put(1, "one")
+    pairs: list<(str, int)>
+    pairs.push(("z", 26))
+    pairs[0].1 = 27
+    return show(grid.to_str() + names.to_str() + counts.to_str() + pairs.to_str())
+}

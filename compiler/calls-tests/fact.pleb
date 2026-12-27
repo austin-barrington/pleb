@@ -1,0 +1,15 @@
+import std/io
+
+func fact(n: int) int {
+    total := 1
+    for i := 2; i <= n; i = i + 1 { total = total * i }
+    return total
+}
+
+func main() err {
+    for n := 0; n <= 20; n = n + 5 {
+        printed := io::print(n.to_str() + "! = " + fact(n.clone()).to_str())
+        if printed != noerr { return printed }
+    }
+    return noerr
+}

@@ -1,0 +1,1322 @@
+# macOS OS backend for the per-function runtime (macos-aarch64 and macos-x86_64).
+# Concatenated directly after compiler/runtime/core_common.pleb by embed.py
+# (shares `import raw` and core constants/helpers from core_common.pleb).
+#
+# Uses libSystem.B.dylib calls via Mach-O chained fixups (no raw Darwin syscalls).
+
+func macos_errno() int {
+    ptr := raw::ext("___error")
+    if ptr == 0 { return 1 }
+    return load_u32(ptr, 0)
+}
+
+func errno_text(code: int) str {
+    if code == 1 { return "Operation not permitted" }
+    if code == 2 { return "No such file or directory" }
+    if code == 4 { return "Interrupted system call" }
+    if code == 5 { return "Input/output error" }
+    if code == 9 { return "Bad file descriptor" }
+    if code == 12 { return "Cannot allocate memory" }
+    if code == 13 { return "Permission denied" }
+    if code == 17 { return "File exists" }
+    if code == 20 { return "Not a directory" }
+    if code == 21 { return "Is a directory" }
+    if code == 22 { return "Invalid argument" }
+    if code == 23 { return "Too many open files in system" }
+    if code == 24 { return "Too many open files" }
+    if code == 27 { return "File too large" }
+    if code == 28 { return "No space left on device" }
+    if code == 30 { return "Read-only file system" }
+    if code == 62 { return "Too many levels of symbolic links" }
+    if code == 63 { return "File name too long" }
+    if code == 69 { return "Disk quota exceeded" }
+    return ""
+}
+
+func os_error(result: int) int {
+    code  := 0 - result
+    block := builder()
+    text  := errno_text(code.clone())
+    if text == "" {
+        add_text(block.clone(), "Unknown error ")
+        add_int(block.clone(), code.clone())
+    } else {
+        add_text(block.clone(), text)
+    }
+    add_text(block.clone(), " (os error ")
+    add_int(block.clone(), code)
+    add_text(block.clone(), ")")
+    return finish(block)
+}
+
+func macos_err_now() int {
+    code := macos_errno()
+    if code == 0 { code = 1 }
+    return os_error(0 - code)
+}
+
+func load_u16_le(address: int, offset: int) int {
+    return raw::load_byte(address.clone(), offset.clone()) +
+            256 * raw::load_byte(address, offset + 1)
+}
+
+func macos_open(path: int, flags: int, mode: int) int {
+    for {
+        fd := raw::ext("_open", path.clone(), flags.clone(), mode.clone())
+        if fd == -1 && macos_errno() == 4 { continue }
+        return fd
+    }
+}
+
+func macos_read(fd: int, buf: int, count: int) int {
+    for {
+        n := raw::ext("_read", fd.clone(), buf.clone(), count.clone())
+        if n == -1 && macos_errno() == 4 { continue }
+        return n
+    }
+}
+
+func macos_write(fd: int, buf: int, count: int) int {
+    for {
+        n := raw::ext("_write", fd.clone(), buf.clone(), count.clone())
+        if n == -1 && macos_errno() == 4 { continue }
+        return n
+    }
+}
+
+func descriptor_mode(fd: int) int {
+    status := raw::alloc(144)
+    res    := raw::ext("_fstat", fd, status.clone())
+    # Darwin 64-bit struct stat (arm64 and x86_64 $INODE64): st_mode u16 at offset +4.
+    mode := load_u16_le(status.clone(), 4)
+    raw::free(status, 144)
+    if res != 0 { return 0 - macos_errno() }
+    return mode
+}
+
+func read_file(path_tag: int, path: int) (int, int, int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_str, new_str(0), tag_err, message("file name contained an unexpected NUL byte") }
+    # O_RDONLY | O_CLOEXEC (0x01000000 = 16777216)
+    fd := macos_open(name.clone(), 16777216, 0)
+    free_cstr(name, path)
+    if fd < 0 { return tag_str, new_str(0), tag_err, macos_err_now() }
+    block := builder()
+    reserve(block.clone(), 65536)
+    for {
+        length   := raw::load(block.clone(), 8)
+        capacity := raw::load(block.clone(), 16)
+        if capacity - length < 4096 {
+            reserve(block.clone(), capacity.clone())
+            capacity = raw::load(block.clone(), 16)
+        }
+        count := macos_read(fd.clone(), raw::load(block.clone(), 0) + length, capacity - length)
+        if count < 0 {
+            problem := macos_err_now()
+            raw::ext("_close", fd)
+            raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+            raw::free(block, 24)
+            return tag_str, new_str(0), tag_err, problem
+        }
+        if count == 0 { break }
+        raw::store(block.clone(), 8, length + count)
+    }
+    raw::ext("_close", fd)
+    if !valid_utf8(raw::load(block.clone(), 0), raw::load(block.clone(), 8)) {
+        raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        return tag_str, new_str(0), tag_err, message("stream did not contain valid UTF-8")
+    }
+    return tag_str, finish(block), tag_err, 0
+}
+
+func read_bytes(path_tag: int, path: int) (int, int, int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_list, new_list(0), tag_err, message("file name contained an unexpected NUL byte") }
+    fd := macos_open(name.clone(), 16777216, 0)
+    free_cstr(name, path)
+    if fd < 0 { return tag_list, new_list(0), tag_err, macos_err_now() }
+    block := builder()
+    reserve(block.clone(), 65536)
+    for {
+        length   := raw::load(block.clone(), 8)
+        capacity := raw::load(block.clone(), 16)
+        if capacity - length < 4096 {
+            reserve(block.clone(), capacity.clone())
+            capacity = raw::load(block.clone(), 16)
+        }
+        count := macos_read(fd.clone(), raw::load(block.clone(), 0) + length, capacity - length)
+        if count < 0 {
+            problem := macos_err_now()
+            raw::ext("_close", fd)
+            raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+            raw::free(block, 24)
+            return tag_list, new_list(0), tag_err, problem
+        }
+        if count == 0 { break }
+        raw::store(block.clone(), 8, length + count)
+    }
+    raw::ext("_close", fd)
+    length := raw::load(block.clone(), 8)
+    buffer := raw::load(block.clone(), 0)
+    cap    := raw::load(block.clone(), 16)
+    out    := byte_list_from_raw(buffer.clone(), length)
+    raw::free(buffer, cap)
+    raw::free(block, 24)
+    return tag_list, out, tag_err, 0
+}
+
+func canonical_file(path_tag: int, path: int) (int, int, int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_opt, 0, tag_err, message("file name contained an unexpected NUL byte") }
+    fd := macos_open(name.clone(), 16777216, 0)
+    free_cstr(name, path)
+    if fd < 0 {
+        code := macos_errno()
+        if code == 2 || code == 20 { return tag_opt, 0, tag_err, 0 }
+        return tag_opt, 0, tag_err, os_error(0 - code)
+    }
+    mode := descriptor_mode(fd.clone())
+    if mode < 0 {
+        raw::ext("_close", fd)
+        return tag_opt, 0, tag_err, os_error(mode)
+    }
+    if mode / 4096 % 16 != 8 {
+        raw::ext("_close", fd)
+        return tag_opt, 0, tag_err, 0
+    }
+    target := raw::alloc(4096)
+    # F_GETPATH = 50
+    res := raw::ext("_fcntl", fd.clone(), 50, target.clone())
+    raw::ext("_close", fd)
+    if res != 0 {
+        problem := macos_err_now()
+        raw::free(target, 4096)
+        return tag_opt, 0, tag_err, problem
+    }
+    length := cstr_len(target.clone())
+    if !valid_utf8(target.clone(), length.clone()) {
+        raw::free(target, 4096)
+        return tag_opt, 0, tag_err, message("canonical path is not valid UTF-8")
+    }
+    result := str_from(target.clone(), length)
+    raw::free(target, 4096)
+    return tag_opt, new_opt(tag_str, result), tag_err, 0
+}
+
+func exists(path_tag: int, path: int) (int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_bool, 0 }
+    status := raw::alloc(144)
+    res    := raw::ext("_stat", name.clone(), status.clone())
+    raw::free(status, 144)
+    free_cstr(name, path)
+    return tag_bool, if res == 0 { 1 } else { 0 }
+}
+
+func create(path: int, list: int, executable: bool) (int, int) {
+    length := raw::load(list.clone(), 8)
+    buffer := raw::alloc(length + 1)
+    if is_packed_list(list.clone()) {
+        if length > 0 { raw::copy(buffer.clone(), list + 32, length.clone()) }
+    } else {
+        for index := 0; index < length; index = index + 1 {
+            if value_tag(list.clone(), 32 + 16 * index) != tag_byte {
+                raw::free(buffer, length + 1)
+                raw::fault("create_bytes requires byte elements")
+            }
+            raw::store_byte(buffer.clone(), index.clone(), value_payload(list.clone(), 32 + 16 *
+                    index))
+        }
+    }
+    name := cstr(path.clone())
+    if name == 0 {
+        raw::free(buffer, length + 1)
+        return tag_err, message("file name contained an unexpected NUL byte")
+    }
+    # O_WRONLY (1) | O_CREAT (512) | O_EXCL (2048) | O_CLOEXEC (16777216) = 16779777
+    fd := macos_open(name.clone(), 16779777, 438)
+    free_cstr(name, path)
+    if fd < 0 {
+        raw::free(buffer, length + 1)
+        return tag_err, macos_err_now()
+    }
+    written := 0
+    problem := 0
+    for written < length {
+        count := macos_write(fd.clone(), buffer + written, length - written)
+        if count < 0 {
+            problem = macos_err_now()
+            break
+        }
+        if count == 0 {
+            problem = message("failed to write whole buffer")
+            break
+        }
+        written = written + count
+    }
+    raw::free(buffer, length + 1)
+    if problem == 0 && executable {
+        mode := descriptor_mode(fd.clone())
+        if mode < 0 {
+            problem = os_error(mode)
+        } else {
+            perms := mode % 4096
+            if perms / 64 % 2 == 0 { perms = perms + 64 }
+            if raw::ext("_fchmod", fd.clone(), perms) != 0 { problem = macos_err_now() }
+        }
+    }
+    raw::ext("_close", fd)
+    return tag_err, problem
+}
+
+func create_bytes(path_tag: int, path: int, list_tag: int, list: int) (int, int) {
+    return create(path, list, false)
+}
+
+func create_executable(path_tag: int, path: int, list_tag: int, list: int) (int, int) {
+    return create(path, list, true)
+}
+
+func write_all_fd(fd: int, address: int, length: int) int {
+    written := 0
+    for written < length {
+        count := macos_write(fd.clone(), address.clone() + written.clone(),
+                length - written.clone())
+        if count <= 0 { return count }
+        written = written + count
+    }
+    return 0
+}
+
+func write_file_mode(path: int, content: int, flags: int) (int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_err, message("file name contained an unexpected NUL byte") }
+    fd := macos_open(name.clone(), flags, 438)
+    free_cstr(name, path)
+    if fd < 0 { return tag_err, macos_err_now() }
+    problem := 0
+    res     := write_all_fd(fd.clone(), content.clone() + 16, str_len(content))
+    if res < 0 { problem = macos_err_now() }
+    raw::ext("_close", fd)
+    return tag_err, problem
+}
+
+func write_file(path_tag: int, path: int, content_tag: int, content: int) (int, int) {
+    # O_WRONLY (1) | O_CREAT (512) | O_TRUNC (1024) | O_CLOEXEC (16777216) = 16778753
+    return write_file_mode(path, content, 16778753)
+}
+
+func append_file(path_tag: int, path: int, content_tag: int, content: int) (int, int) {
+    # O_WRONLY (1) | O_CREAT (512) | O_APPEND (8) | O_CLOEXEC (16777216) = 16777737
+    return write_file_mode(path, content, 16777737)
+}
+
+func remove(path_tag: int, path: int) (int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_err, message("file name contained an unexpected NUL byte") }
+    res := raw::ext("_unlink", name.clone())
+    free_cstr(name, path)
+    if res != 0 { return tag_err, macos_err_now() }
+    return tag_err, 0
+}
+
+func rename(from_tag: int, from: int, to_tag: int, to: int) (int, int) {
+    src := cstr(from.clone())
+    if src == 0 { return tag_err, message("file name contained an unexpected NUL byte") }
+    dst := cstr(to.clone())
+    if dst == 0 {
+        free_cstr(src, from)
+        return tag_err, message("file name contained an unexpected NUL byte")
+    }
+    res := raw::ext("_rename", src.clone(), dst.clone())
+    free_cstr(src, from)
+    free_cstr(dst, to)
+    if res != 0 { return tag_err, macos_err_now() }
+    return tag_err, 0
+}
+
+func create_dir(path_tag: int, path: int) (int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_err, message("file name contained an unexpected NUL byte") }
+    res := raw::ext("_mkdir", name.clone(), 511)
+    free_cstr(name, path)
+    if res != 0 { return tag_err, macos_err_now() }
+    return tag_err, 0
+}
+
+func remove_dir(path_tag: int, path: int) (int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_err, message("file name contained an unexpected NUL byte") }
+    res := raw::ext("_rmdir", name.clone())
+    free_cstr(name, path)
+    if res != 0 { return tag_err, macos_err_now() }
+    return tag_err, 0
+}
+
+func kind(path_tag: int, path: int, follow_tag: int, follow: int) (int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_str, new_str(0) }
+    status := raw::alloc(144)
+    res    := if follow == 1 {
+        raw::ext("_stat", name.clone(), status.clone())
+    } else {
+        raw::ext("_lstat", name.clone(), status.clone())
+    }
+    mode := load_u16_le(status.clone(), 4)
+    raw::free(status, 144)
+    free_cstr(name, path)
+    if res != 0 { return tag_str, new_str(0) }
+    format := mode / 4096 % 16
+    if format == 8 { return tag_str, message("file") }
+    if format == 4 { return tag_str, message("dir") }
+    if format == 10 { return tag_str, message("link") }
+    return tag_str, message("other")
+}
+
+func list_dir(path_tag: int, path: int) (int, int, int, int) {
+    name := cstr(path.clone())
+    if name == 0 { return tag_list, new_list(0), tag_err, message("file name contained an unexpected NUL byte") }
+    dirp := raw::ext("_opendir", name.clone())
+    free_cstr(name, path)
+    if dirp == 0 { return tag_list, new_list(0), tag_err, macos_err_now() }
+    result  := new_list(8)
+    problem := 0
+    for problem == 0 {
+        ent := raw::ext("_readdir", dirp.clone())
+        if ent == 0 { break }
+        # Darwin 64-bit struct dirent: d_namlen u16 at +18, d_name at +21.
+        size  := load_u16_le(ent.clone(), 18)
+        entry := ent + 21
+        dot   := raw::load_byte(entry.clone(), 0) == 46
+        if dot && (size == 1 || (size == 2 && raw::load_byte(entry.clone(), 1) == 46)) { continue }
+        if !valid_utf8(entry.clone(), size.clone()) {
+            problem = message("file name is not valid UTF-8")
+            break
+        }
+        result = list_add(result, tag_str, str_from(entry, size))
+    }
+    raw::ext("_closedir", dirp)
+    if problem != 0 {
+        raw::release(tag_list, result)
+        return tag_list, new_list(0), tag_err, problem
+    }
+    length := raw::load(result.clone(), 8)
+    for index := 1; index < length; index = index + 1 {
+        for position := index.clone(); position > 0; position = position - 1 {
+            left  := raw::load(result.clone(), 24 + 16 * position)
+            right := raw::load(result.clone(), 40 + 16 * position)
+            if str_order(left.clone(), right.clone()) <= 0 { break }
+            raw::store(result.clone(), 24 + 16 * position, right)
+            raw::store(result.clone(), 40 + 16 * position, left)
+        }
+    }
+    return tag_list, result, tag_err, 0
+}
+
+func current_dir() (int, int, int, int) {
+    buffer := raw::alloc(4096)
+    res    := raw::ext("_getcwd", buffer.clone(), 4096)
+    if res == 0 {
+        problem := macos_err_now()
+        raw::free(buffer, 4096)
+        return tag_str, new_str(0), tag_err, problem
+    }
+    length := cstr_len(buffer.clone())
+    if !valid_utf8(buffer.clone(), length.clone()) {
+        raw::free(buffer, 4096)
+        return tag_str, new_str(0), tag_err, message("current directory is not valid UTF-8")
+    }
+    text := str_from(buffer.clone(), length)
+    raw::free(buffer, 4096)
+    return tag_str, text, tag_err, 0
+}
+
+func exit(code_tag: int, code: int) (int, int) {
+    if code_tag == tag_big || code < 0 || code > 255 { return tag_err, message("exit status must be between 0 and 255") }
+    raw::ext("__exit", code)
+    return tag_err, 0
+}
+
+func wait_status(pid: int) int {
+    buffer := raw::alloc(8)
+    raw::store(buffer.clone(), 0, 0)
+    for {
+        res := raw::ext("_wait4", pid.clone(), buffer.clone(), 0, 0)
+        if res == -1 && macos_errno() == 4 { continue }
+        break
+    }
+    status := load_u32(buffer.clone(), 0)
+    raw::free(buffer, 8)
+    if status % 128 == 0 { return status / 256 % 256 }
+    return 128 + status % 128
+}
+
+func set_cloexec(fd: int) {
+    # F_SETFD = 2, FD_CLOEXEC = 1
+    raw::ext("_fcntl", fd, 2, 1)
+}
+
+func spawn(path: int, list: int, capture: bool) int {
+    result := raw::alloc(32)
+    raw::store(result.clone(), 0, 0)
+    raw::store(result.clone(), 8, 0)
+    count := raw::load(list.clone(), 8)
+    argv  := raw::alloc(8 * count + 16)
+    raw::store(argv.clone(), 8 * count + 8, 0)
+    valid := true
+    for index := 0; index <= count; index = index + 1 {
+        text := if index == 0 { path.clone() } else { raw::load(list.clone(), 24 + 16 * index) }
+        copy := cstr(text)
+        if copy == 0 { valid = false }
+        raw::store(argv.clone(), 8 * index, copy)
+    }
+    candidates := new_list(4)
+    if valid {
+        slash := false
+        for index := 0; index < str_len(path.clone()); index = index + 1 {
+            if str_byte(path.clone(), index.clone()) == 47 { slash = true }
+        }
+        if slash {
+            candidates = list_add(candidates, tag_int, cstr(path.clone()))
+        } else {
+            variable := message("PATH")
+            tag, directories, err_tag, problem := paths(tag_str, variable.clone())
+            raw::release(tag_str, variable)
+            if problem != 0 { raw::release(tag_str, problem) }
+            if raw::load(directories.clone(), 8) == 0 {
+                directories = list_add(directories, tag_str, message("/bin"))
+                directories = list_add(directories, tag_str, message("/usr/bin"))
+            }
+            for index := 0; index < raw::load(directories.clone(), 8); index = index + 1 {
+                block := builder()
+                add_str(block.clone(), raw::load(directories.clone(), 40 + 16 * index))
+                add_byte(block.clone(), 47)
+                add_str(block.clone(), path.clone())
+                joined := finish(block)
+                candidates = list_add(candidates, tag_int, cstr(joined.clone()))
+                raw::release(tag_str, joined)
+            }
+            raw::release(tag_list, directories)
+        }
+    }
+    if !valid {
+        raw::store(result.clone(), 8, message("file name contained an unexpected NUL byte"))
+    } else {
+        g           := raw::globals()
+        environment := raw::load(g, 528)
+        pipes       := raw::alloc(24)
+        raw::ext("_pipe", pipes.clone())
+        failed_read  := load_u32(pipes.clone(), 0)
+        failed_write := load_u32(pipes.clone(), 4)
+        set_cloexec(failed_read.clone())
+        set_cloexec(failed_write.clone())
+        out_read  := -1
+        out_write := -1
+        err_read  := -1
+        err_write := -1
+        null_fd   := -1
+        if capture {
+            raw::ext("_pipe", pipes.clone() + 8)
+            raw::ext("_pipe", pipes.clone() + 16)
+            out_read = load_u32(pipes.clone(), 8)
+            out_write = load_u32(pipes.clone(), 12)
+            err_read = load_u32(pipes.clone(), 16)
+            err_write = load_u32(pipes.clone(), 20)
+            set_cloexec(out_read.clone())
+            set_cloexec(out_write.clone())
+            set_cloexec(err_read.clone())
+            set_cloexec(err_write.clone())
+            device := message("/dev/null")
+            dname  := cstr(device.clone())
+            null_fd = macos_open(dname.clone(), 16777216, 0)
+            free_cstr(dname, device.clone())
+            raw::release(tag_str, device)
+        }
+        report := raw::alloc(8)
+        pid    := raw::ext("_fork")
+        if pid == 0 {
+            if capture {
+                if null_fd != 0 { raw::ext("_dup2", null_fd, 0) }
+                if out_write != 1 { raw::ext("_dup2", out_write, 1) }
+                if err_write != 2 { raw::ext("_dup2", err_write, 2) }
+            }
+            failure := 2
+            for index := 0; index < raw::load(candidates.clone(), 8); index = index + 1 {
+                raw::ext("_execve", raw::load(candidates.clone(), 40 + 16 * index), argv.clone(),
+                        environment.clone())
+                code := macos_errno()
+                if code != 2 && code != 20 && failure == 2 { failure = code }
+            }
+            raw::store(report.clone(), 0, failure)
+            macos_write(failed_write.clone(), report.clone(), 8)
+            raw::ext("__exit", 127)
+        }
+        raw::ext("_close", failed_write)
+        if capture {
+            raw::ext("_close", out_write)
+            raw::ext("_close", err_write)
+            raw::ext("_close", null_fd)
+        }
+        if pid < 0 {
+            raw::store(result.clone(), 8, macos_err_now())
+        } else {
+            raw::store(report.clone(), 0, 0)
+            got := macos_read(failed_read.clone(), report.clone(), 8)
+            if got == 8 {
+                wait_status(pid.clone())
+                raw::store(result.clone(), 8, os_error(0 - raw::load(report.clone(), 0)))
+            }
+            raw::store(result.clone(), 0, pid)
+        }
+        raw::ext("_close", failed_read)
+        if raw::load(result.clone(), 8) != 0 && capture {
+            raw::ext("_close", out_read.clone())
+            raw::ext("_close", err_read.clone())
+        }
+        raw::store(result.clone(), 16, out_read)
+        raw::store(result.clone(), 24, err_read)
+        raw::free(report, 8)
+        raw::free(pipes, 24)
+    }
+    for index := 0; index <= count; index = index + 1 {
+        copy := raw::load(argv.clone(), 8 * index)
+        if copy != 0 { raw::free(copy.clone(), cstr_len(copy) + 1) }
+    }
+    raw::free(argv, 8 * count + 16)
+    for index := 0; index < raw::load(candidates.clone(), 8); index = index + 1 {
+        copy := raw::load(candidates.clone(), 40 + 16 * index)
+        raw::free(copy.clone(), cstr_len(copy) + 1)
+    }
+    raw::release(tag_list, candidates)
+    return result
+}
+
+func run(path_tag: int, path: int, list_tag: int, list: int) (int, int, int, int) {
+    process := spawn(path, list, false)
+    pid     := raw::load(process.clone(), 0)
+    problem := raw::load(process.clone(), 8)
+    raw::free(process, 32)
+    if problem != 0 { return tag_int, 0, tag_err, problem }
+    return tag_int, wait_status(pid), tag_err, 0
+}
+
+func drain(block: int) int {
+    text := lossy(raw::load(block.clone(), 0), raw::load(block.clone(), 8))
+    raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+    raw::free(block, 24)
+    return text
+}
+
+func output(
+    path_tag: int,
+    path:     int,
+    list_tag: int,
+    list:     int
+) (int, int, int, int, int, int, int, int) {
+    process := spawn(path, list, true)
+    pid     := raw::load(process.clone(), 0)
+    problem := raw::load(process.clone(), 8)
+    out     := raw::load(process.clone(), 16)
+    errors  := raw::load(process.clone(), 24)
+    raw::free(process, 32)
+    if problem != 0 { return tag_int, 0, tag_str, new_str(0), tag_str, new_str(0), tag_err, problem }
+    out_block := builder()
+    err_block := builder()
+    polls     := raw::alloc(16)
+    raw::store(polls.clone(), 0, out.clone() + 4294967296)
+    raw::store(polls.clone(), 8, errors.clone() + 4294967296)
+    open := 2
+    for open > 0 {
+        ready := raw::ext("_poll", polls.clone(), 2, -1)
+        if ready < 0 {
+            if macos_errno() == 4 { continue }
+            break
+        }
+        for index := 0; index < 2; index = index + 1 {
+            descriptor := raw::load(polls.clone(), 8 * index) % 4294967296
+            revents    := raw::load(polls.clone(), 8 * index) / 281474976710656
+            if descriptor == 4294967295 || revents == 0 { continue }
+            block := if index == 0 { out_block.clone() } else { err_block.clone() }
+            reserve(block.clone(), 65536)
+            length := raw::load(block.clone(), 8)
+            count  := macos_read(descriptor.clone(), raw::load(block.clone(), 0) + length, 65536)
+            if count <= 0 {
+                raw::ext("_close", descriptor)
+                raw::store(polls.clone(), 8 * index, 4294967295 + 4294967296)
+                open = open - 1
+            } else {
+                raw::store(block, 8, length + count)
+            }
+        }
+    }
+    raw::free(polls, 16)
+    status := wait_status(pid)
+    return tag_int, status, tag_str, drain(out_block), tag_str, drain(err_block), tag_err, 0
+}
+
+func args() (int, int, int, int) {
+    g      := raw::globals()
+    count  := raw::load(g.clone(), 512)
+    argv   := raw::load(g, 520)
+    result := new_list(count.clone())
+    for index := 1; index < count; index = index + 1 {
+        address := raw::load(argv.clone(), 8 * index)
+        length  := cstr_len(address.clone())
+        if !valid_utf8(address.clone(), length.clone()) {
+            raw::release(tag_list, result)
+            return tag_list, new_list(0), tag_err, message("argument is not valid UTF-8")
+        }
+        result = list_add(result, tag_str, str_from(address, length))
+    }
+    return tag_list, result, tag_err, 0
+}
+
+func paths(name_tag: int, name: int) (int, int, int, int) {
+    g      := raw::globals()
+    envp   := raw::load(g, 528)
+    size   := str_len(name.clone())
+    result := new_list(4)
+    for index := 0; raw::load(envp.clone(), 8 * index) != 0; index = index + 1 {
+        entry := raw::load(envp.clone(), 8 * index)
+        if raw::same_bytes(entry.clone(), name.clone() + 16, size.clone()) != 1 { continue }
+        if raw::load_byte(entry.clone(), size.clone()) != 61 { continue }
+        value  := entry + size + 1
+        length := cstr_len(value.clone())
+        start  := 0
+        for position := 0; position <= length; position = position + 1 {
+            if position < length && raw::load_byte(value.clone(), position.clone()) != 58 { continue }
+            if position > start {
+                if !valid_utf8(value + start, position - start) {
+                    raw::release(tag_list, result)
+                    return tag_list, new_list(0), tag_err, message("search path is not valid UTF-8")
+                }
+                result = list_add(result, tag_str, str_from(value + start, position - start))
+            }
+            start = position + 1
+        }
+        break
+    }
+    return tag_list, result, tag_err, 0
+}
+
+func executable_hash() (int, int) {
+    size_buf := raw::alloc(8)
+    raw::store(size_buf.clone(), 0, 4096)
+    path_buf := raw::alloc(4096)
+    res      := raw::ext("__NSGetExecutablePath", path_buf.clone(), size_buf.clone())
+    raw::free(size_buf, 8)
+    if res != 0 {
+        raw::free(path_buf, 4096)
+        return tag_str, new_str(0)
+    }
+    fd := macos_open(path_buf.clone(), 16777216, 0)
+    raw::free(path_buf, 4096)
+    if fd < 0 { return tag_str, new_str(0) }
+    buf   := raw::alloc(65536)
+    h0    := 1732584193
+    h1    := 4023233417
+    h2    := 2562383102
+    h3    := 271733878
+    h4    := 3285377520
+    h5    := 1013904242
+    h6    := 1664525
+    h7    := 2246822519
+    total := 0
+    for {
+        count := macos_read(fd.clone(), buf.clone(), 65536)
+        if count <= 0 { break }
+        total = total + count.clone()
+        pos := 0
+        for pos + 4 <= count {
+            w := load_u32(buf.clone(), pos.clone())
+            h0 = (h0 * 1000003 + w.clone() + 1) % 4294967291
+            h1 = (h1 * 1000033 + w.clone() + 3) % 4294967279
+            h2 = (h2 * 1000037 + w.clone() + 5) % 4294967231
+            h3 = (h3 * 1000039 + w.clone() + 7) % 4294967197
+            h4 = (h4 * 1000081 + w.clone() + 11) % 4294967189
+            h5 = (h5 * 1000099 + w.clone() + 13) % 4294967161
+            h6 = (h6 * 1000117 + w.clone() + 17) % 4294967143
+            h7 = (h7 * 1000121 + w + 19) % 4294967111
+            pos = pos + 4
+        }
+        for pos < count {
+            b := raw::load_byte(buf.clone(), pos.clone())
+            h0 = (h0 * 257 + b.clone() + 1) % 4294967291
+            h1 = (h1 * 263 + b.clone() + 3) % 4294967279
+            h2 = (h2 * 269 + b.clone() + 5) % 4294967231
+            h3 = (h3 * 271 + b.clone() + 7) % 4294967197
+            h4 = (h4 * 277 + b.clone() + 11) % 4294967189
+            h5 = (h5 * 281 + b.clone() + 13) % 4294967161
+            h6 = (h6 * 283 + b.clone() + 17) % 4294967143
+            h7 = (h7 * 293 + b + 19) % 4294967111
+            pos = pos + 1
+        }
+    }
+    raw::free(buf, 65536)
+    raw::ext("_close", fd)
+    h0 = (h0 * 1000003 + total.clone()) % 4294967291
+    h1 = (h1 * 1000033 + total.clone()) % 4294967279
+    h2 = (h2 * 1000037 + total.clone()) % 4294967231
+    h3 = (h3 * 1000039 + total.clone()) % 4294967197
+    h4 = (h4 * 1000081 + total.clone()) % 4294967189
+    h5 = (h5 * 1000099 + total.clone()) % 4294967161
+    h6 = (h6 * 1000117 + total.clone()) % 4294967143
+    h7 = (h7 * 1000121 + total) % 4294967111
+    block := builder()
+    add_hex_u32(block.clone(), h0)
+    add_hex_u32(block.clone(), h1)
+    add_hex_u32(block.clone(), h2)
+    add_hex_u32(block.clone(), h3)
+    add_hex_u32(block.clone(), h4)
+    add_hex_u32(block.clone(), h5)
+    add_hex_u32(block.clone(), h6)
+    add_hex_u32(block.clone(), h7)
+    return tag_str, finish(block)
+}
+
+func input() (int, int, int, int) {
+    block    := builder()
+    byte_buf := raw::alloc(8)
+    saw_any  := false
+    problem  := 0
+    for {
+        count := macos_read(0, byte_buf.clone(), 1)
+        if count < 0 {
+            problem = macos_err_now()
+            break
+        }
+        if count == 0 { break }
+        saw_any = true
+        b := raw::load_byte(byte_buf.clone(), 0)
+        if b == 10 { break }
+        add_byte(block.clone(), b)
+    }
+    raw::free(byte_buf, 8)
+    if problem != 0 {
+        raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        return tag_str, new_str(0), tag_err, problem
+    }
+    if !saw_any {
+        raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        return tag_str, new_str(0), tag_err, message("end of input")
+    }
+    length := raw::load(block.clone(), 8)
+    buffer := raw::load(block.clone(), 0)
+    if length > 0 && raw::load_byte(buffer.clone(), length - 1) == 13 {
+        raw::store(block.clone(), 8, length - 1)
+    }
+    length = raw::load(block.clone(), 8)
+    if !valid_utf8(buffer.clone(), length) {
+        raw::free(buffer, raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        return tag_str, new_str(0), tag_err, message("stream did not contain valid UTF-8")
+    }
+    return tag_str, finish(block), tag_err, 0
+}
+
+func now() (int, int, int, int) {
+    ts  := raw::alloc(16)
+    res := raw::ext("_clock_gettime", 0, ts.clone())
+    if res != 0 {
+        problem := macos_err_now()
+        raw::free(ts, 16)
+        return tag_int, 0, tag_err, problem
+    }
+    secs := raw::load(ts.clone(), 0)
+    raw::free(ts, 16)
+    return tag_int, secs, tag_err, 0
+}
+
+func now_ns() (int, int, int, int) {
+    ts  := raw::alloc(16)
+    res := raw::ext("_clock_gettime", 0, ts.clone())
+    if res != 0 {
+        problem := macos_err_now()
+        raw::free(ts, 16)
+        return tag_int, 0, tag_err, problem
+    }
+    secs  := raw::load(ts.clone(), 0)
+    nsecs := raw::load(ts.clone(), 8)
+    raw::free(ts, 16)
+    t1, v1 := big_mul(tag_int, secs, tag_int, 1000000000)
+    t2, v2 := big_add(t1, v1, tag_int, nsecs)
+    return t2, v2, tag_err, 0
+}
+
+func sleep(dur_tag: int, dur: int) (int, int) {
+    ns_tag := value_tag(dur.clone(), 32)
+    ns_val := value_payload(dur, 32)
+    if ns_tag == tag_int && ns_val < 0 {
+        return tag_err, message("duration must be nonnegative and fit in the host timer")
+    }
+    if ns_tag == tag_big && negative_big(ns_val.clone()) {
+        return tag_err, message("duration must be nonnegative and fit in the host timer")
+    }
+    sec_val := 0
+    rem_val := 0
+    if ns_tag == tag_int {
+        sec_val = ns_val.clone() / 1000000000
+        rem_val = ns_val % 1000000000
+    } else {
+        q, r := big_divide(ns_tag, ns_val, tag_int, 1000000000)
+        qt, qv := big_result(q)
+        rt, rv := big_result(r)
+        if qt != tag_int || qv < 0 {
+            return tag_err, message("duration must be nonnegative and fit in the host timer")
+        }
+        sec_val = qv
+        rem_val = rv
+    }
+    req := raw::alloc(16)
+    rem := raw::alloc(16)
+    raw::store(req.clone(), 0, sec_val)
+    raw::store(req.clone(), 8, rem_val)
+    for {
+        res := raw::ext("_nanosleep", req.clone(), rem.clone())
+        if res == -1 && macos_errno() == 4 {
+            raw::store(req.clone(), 0, raw::load(rem.clone(), 0))
+            raw::store(req.clone(), 8, raw::load(rem.clone(), 8))
+            continue
+        }
+        problem := if res != 0 { macos_err_now() } else { 0 }
+        raw::free(req, 16)
+        raw::free(rem, 16)
+        return tag_err, problem
+    }
+    raw::free(req, 16)
+    raw::free(rem, 16)
+    return tag_err, 0
+}
+
+func hash_seed() (int, int) {
+    g := raw::globals()
+    if raw::load(g.clone(), 48) == 0 {
+        raw::ext("_arc4random_buf", g.clone() + 32, 16)
+        raw::store(g.clone(), 48, 1)
+    }
+    s0 := raw::load(g.clone(), 32)
+    s1 := raw::load(g, 40)
+    if s0 < 0 { s0 = 0 - (s0 + 1) }
+    if s1 < 0 { s1 = 0 - (s1 + 1) }
+    return s0 % 4294967291, s1 % 4294967279
+}
+
+func futex_wait(address: int, expected: int) {
+    # UL_COMPARE_AND_WAIT (1) | ULF_NO_ERRNO (0x01000000) = 16777217
+    raw::ext("___ulock_wait", 16777217, address, expected, 0)
+}
+
+func futex_wake_all(address: int) {
+    # UL_COMPARE_AND_WAIT (1) | ULF_WAKE_ALL (0x00000100) | ULF_NO_ERRNO (0x01000000) = 16777473
+    raw::ext("___ulock_wake", 16777473, address, 0)
+}
+
+func os_alloc_stack(size: int) int {
+    return 0
+}
+
+func os_free_stack(address: int, size: int) {
+}
+
+func slice_str(
+    data_tag:  int,
+    data:      int,
+    start_tag: int,
+    start:     int,
+    len_tag:   int,
+    length:    int
+) (int, int, int, int) {
+    list := data
+    if data_tag == tag_ref { list = raw::load(list, 8) }
+    total := raw::load(list.clone(), 8)
+    if start < 0 || length < 0 || start + length > total {
+        return tag_str, new_str(0), tag_bool, 0
+    }
+    if is_packed_list(list.clone()) {
+        if !valid_utf8(list.clone() + 32 + start.clone(), length.clone()) {
+            return tag_str, new_str(0), tag_bool, 0
+        }
+        return tag_str, str_from(list + 32 + start, length), tag_bool, 1
+    }
+    out := new_str(length.clone())
+    off := 40 + 16 * start
+    for i := 0; i < length; i = i + 1 {
+        raw::store_byte(out.clone(), 16 + i.clone(), raw::load(list.clone(), off.clone()))
+        off = off + 16
+    }
+    if !valid_utf8(out.clone() + 16, length) {
+        raw::release(tag_str, out)
+        return tag_str, new_str(0), tag_bool, 0
+    }
+    return tag_str, out, tag_bool, 1
+}
+
+func emit_patched_elf(
+    prefix_tag:  int,
+    prefix_path: int,
+    hdr_tag:     int,
+    hdr_list:    int,
+    entry_tag:   int,
+    entry_list:  int,
+    offs_tag:    int,
+    offs_list:   int,
+    words_tag:   int,
+    words_list:  int,
+    out_tag:     int,
+    out_path:    int
+) (int, int) {
+    return tag_err, message("emit_patched_elf unsupported on macos")
+}
+
+# ---------------------------------------------------------------------------
+# Phase 5: monotonic clock, host/rand, host/math, and clean S4 stubs for
+# Linux-primary host/os & host/net hooks so cross-target compilation stays green.
+
+func monotonic_ns() (int, int, int, int) {
+    ts  := raw::alloc(16)
+    res := raw::ext("_clock_gettime", 6, ts.clone())
+    if res != 0 {
+        problem := macos_err_now()
+        raw::free(ts, 16)
+        return tag_int, 0, tag_err, problem
+    }
+    secs  := raw::load(ts.clone(), 0)
+    nsecs := raw::load(ts.clone(), 8)
+    raw::free(ts, 16)
+    t1, v1 := big_mul(tag_int, secs, tag_int, 1000000000)
+    t2, v2 := big_add(t1, v1, tag_int, nsecs)
+    return t2, v2, tag_err, 0
+}
+
+func env_get(name_tag: int, name: int) (int, int, int, int) {
+    return tag_opt, 0, tag_err, message("host/os::env_get unsupported on macos")
+}
+
+func env_list() (int, int, int, int) {
+    return tag_list, new_list(0), tag_err, message("host/os::env_list unsupported on macos")
+}
+
+func fd_open(
+    path_tag:  int,
+    path:      int,
+    flags_tag: int,
+    flags:     int,
+    mode_tag:  int,
+    mode:      int
+) (int, int, int, int) {
+    return tag_int, -1, tag_err, message("host/os::fd_open unsupported on macos")
+}
+
+func fd_read(fd_tag: int, fd: int, max_tag: int, max_len: int) (int, int, int, int) {
+    return tag_list, new_list(0), tag_err, message("host/os::fd_read unsupported on macos")
+}
+
+func fd_write(fd_tag: int, fd: int, data_tag: int, data: int) (int, int, int, int) {
+    return tag_int, 0, tag_err, message("host/os::fd_write unsupported on macos")
+}
+
+func fd_seek(
+    fd_tag:  int,
+    fd:      int,
+    off_tag: int,
+    off:     int,
+    wh_tag:  int,
+    whence:  int
+) (int, int, int, int) {
+    return tag_int, 0, tag_err, message("host/os::fd_seek unsupported on macos")
+}
+
+func fd_close(fd_tag: int, fd: int) (int, int) {
+    return tag_err, message("host/os::fd_close unsupported on macos")
+}
+
+func fd_stat_size(fd_tag: int, fd: int) (int, int, int, int) {
+    return tag_int, 0, tag_err, message("host/os::fd_stat_size unsupported on macos")
+}
+
+func file_size(path_tag: int, path: int) (int, int, int, int) {
+    return tag_int, 0, tag_err, message("host/os::file_size unsupported on macos")
+}
+
+func chdir(path_tag: int, path: int) (int, int) {
+    return tag_err, message("host/os::chdir unsupported on macos")
+}
+
+func pid() (int, int) {
+    return tag_int, 0
+}
+
+func write_bytes(path_tag: int, path: int, data_tag: int, data: int) (int, int) {
+    return tag_err, message("host/os::write_bytes unsupported on macos")
+}
+
+func tcp_listen(
+    ip_tag:   int,
+    ip:       int,
+    port_tag: int,
+    port:     int,
+    back_tag: int,
+    backlog:  int
+) (int, int, int, int, int, int) {
+    return tag_int, -1, tag_int, 0, tag_err, message("host/net::tcp_listen unsupported on macos")
+}
+
+func tcp_accept(fd_tag: int, fd: int) (int, int, int, int, int, int, int, int) {
+    return tag_int, -1, tag_str, new_str(0), tag_int, 0, tag_err,
+            message("host/net::tcp_accept unsupported on macos")
+}
+
+func tcp_connect(ip_tag: int, ip: int, port_tag: int, port: int) (int, int, int, int) {
+    return tag_int, -1, tag_err, message("host/net::tcp_connect unsupported on macos")
+}
+
+func udp_bind(ip_tag: int, ip: int, port_tag: int, port: int) (int, int, int, int, int, int) {
+    return tag_int, -1, tag_int, 0, tag_err, message("host/net::udp_bind unsupported on macos")
+}
+
+func udp_send_to(
+    fd_tag:   int,
+    fd:       int,
+    ip_tag:   int,
+    ip:       int,
+    port_tag: int,
+    port:     int,
+    data_tag: int,
+    data:     int
+) (int, int, int, int) {
+    return tag_int, 0, tag_err, message("host/net::udp_send_to unsupported on macos")
+}
+
+func udp_recv_from(
+    fd_tag:  int,
+    fd:      int,
+    max_tag: int,
+    max_len: int
+) (int, int, int, int, int, int, int, int) {
+    return tag_list, new_list(0), tag_str, new_str(0), tag_int, 0, tag_err,
+            message("host/net::udp_recv_from unsupported on macos")
+}
+
+func unix_connect(path_tag: int, path: int) (int, int, int, int) {
+    return tag_int, -1, tag_err, message("host/net::unix_connect unsupported on macos")
+}
+
+func sock_read(fd_tag: int, fd: int, max_tag: int, max_len: int) (int, int, int, int) {
+    return tag_list, new_list(0), tag_err, message("host/net::sock_read unsupported on macos")
+}
+
+func sock_write(fd_tag: int, fd: int, data_tag: int, data: int) (int, int, int, int) {
+    return tag_int, 0, tag_err, message("host/net::sock_write unsupported on macos")
+}
+
+func sock_poll(
+    fd_tag:  int,
+    fd:      int,
+    ev_tag:  int,
+    events:  int,
+    to_tag:  int,
+    timeout: int
+) (int, int, int, int) {
+    return tag_int, 0, tag_err, message("host/net::sock_poll unsupported on macos")
+}
+
+func sock_poll_many(
+    fds_tag: int,
+    fds:     int,
+    evs_tag: int,
+    evs:     int,
+    to_tag:  int,
+    timeout: int
+) (int, int, int, int) {
+    return tag_list, new_list(0), tag_err, message("host/net::sock_poll_many unsupported on macos")
+}
+
+func sock_close(fd_tag: int, fd: int) (int, int) {
+    return tag_err, message("host/net::sock_close unsupported on macos")
+}
+
+func sock_shutdown(fd_tag: int, fd: int, how_tag: int, how: int) (int, int) {
+    return tag_err, message("host/net::sock_shutdown unsupported on macos")
+}
+
+func sock_set_nonblock(fd_tag: int, fd: int, nb_tag: int, nb: int) (int, int) {
+    return tag_err, message("host/net::sock_set_nonblock unsupported on macos")
+}
+
+func epoll_create() (int, int, int, int) {
+    return tag_int, -1, tag_err, message("host/net::epoll_create unsupported on macos")
+}
+
+func epoll_ctl(
+    ep_tag:  int,
+    epfd:    int,
+    op_tag:  int,
+    op:      int,
+    fd_tag:  int,
+    fd:      int,
+    ev_tag:  int,
+    events:  int,
+    tok_tag: int,
+    token:   int
+) (int, int) {
+    return tag_err, message("host/net::epoll_ctl unsupported on macos")
+}
+
+func epoll_wait(
+    ep_tag:     int,
+    epfd:       int,
+    max_tag:    int,
+    max_events: int,
+    to_tag:     int,
+    timeout_ms: int
+) (int, int, int, int, int, int) {
+    return tag_list, new_list(0), tag_list, new_list(0), tag_err,
+            message("host/net::epoll_wait unsupported on macos")
+}
+
+func tcp_accept_nb(fd_tag: int, fd: int) (int, int, int, int, int, int, int, int, int, int) {
+    return tag_int, -1, tag_str, new_str(0), tag_int, 0, tag_bool, 0, tag_err,
+            message("host/net::tcp_accept_nb unsupported on macos")
+}
+
+func sock_read_nb(fd_tag: int, fd: int, max_tag: int, max_len: int) (int, int, int, int, int, int) {
+    return tag_list, new_byte_list(0), tag_bool, 0, tag_err,
+            message("host/net::sock_read_nb unsupported on macos")
+}
+
+func sock_write_nb(fd_tag: int, fd: int, data_tag: int, data: int) (int, int, int, int, int, int) {
+    return tag_int, 0, tag_bool, 0, tag_err,
+            message("host/net::sock_write_nb unsupported on macos")
+}
+
+func fill_bytes(count_tag: int, count: int) (int, int, int, int) {
+    if count_tag == tag_big || count < 0 || count > 1048576 {
+        return tag_list, new_byte_list(0), tag_err, message("random byte count out of range")
+    }
+    if count == 0 { return tag_list, new_byte_list(0), tag_err, 0 }
+    buf := raw::alloc(count.clone() + 1)
+    raw::ext("_arc4random_buf", buf.clone(), count.clone())
+    out := byte_list_from_raw(buf.clone(), count)
+    raw::free(buf, count + 1)
+    return tag_list, out, tag_err, 0
+}
+
+func float_to_bits(x_tag: int, x: int) (int, int) {
+    lo := raw::bit_and(x.clone(), 4294967295)
+    hi := raw::bit_and(raw::bit_shr(x, 32), 4294967295)
+    return u64_result(hi, lo)
+}
+
+func from_utf8(data_tag: int, data: int) (int, int, int, int) {
+    length := raw::load(data.clone(), 8)
+    st, sv, bt, ok := slice_str(data_tag, data, tag_int, 0, tag_int, length)
+    if ok == 0 {
+        raw::release(st, sv)
+        return tag_str, new_str(0), tag_err, message("stream did not contain valid UTF-8")
+    }
+    return st, sv, tag_err, 0
+}
+
+func bits_to_float(b_tag: int, b: int) (int, int) {
+    if b_tag == tag_int { return tag_float, b }
+    if b_tag != tag_big { return tag_float, 0 }
+    l0  := limb(b.clone(), 0)
+    l1  := limb(b.clone(), 1)
+    l2  := raw::bit_and(limb(b.clone(), 2), 15)
+    mag := raw::bit_or(l0, raw::bit_or(raw::bit_shl(l1, 30), raw::bit_shl(l2, 60)))
+    if negative_big(b) { mag = 0 - mag }
+    return tag_float, mag
+}
+
+func int_to_float(n_tag: int, n: int) (int, int) {
+    if n_tag == tag_big {
+        block := builder()
+        render_into(block.clone(), n_tag, n)
+        bits, ok := parse_float_bytes(raw::load(block.clone(), 0), raw::load(block.clone(), 8))
+        raw::free(raw::load(block.clone(), 0), raw::load(block.clone(), 16))
+        raw::free(block, 24)
+        if !ok { return tag_float, 0 }
+        return tag_float, bits
+    }
+    if n == 0 { return tag_float, 0 }
+    min_i64 := raw::bit_shl(1, 63)
+    if n == min_i64 {
+        return tag_float, raw::bit_or(min_i64, raw::bit_shl(1086, 52))
+    }
+    neg := n < 0
+    mag := if neg { 0 - n } else { n }
+    msb := 0
+    for bit := 62; bit >= 0; bit = bit - 1 {
+        if raw::bit_and(raw::bit_shr(mag.clone(), bit.clone()), 1) != 0 {
+            msb = bit
+            break
+        }
+    }
+    exp  := 1023 + msb.clone()
+    frac := 0
+    if msb <= 52 {
+        frac = raw::bit_shl(mag - raw::bit_shl(1, msb.clone()), 52 - msb)
+    } else {
+        shift   := msb - 52
+        shifted := raw::bit_shr(mag.clone(), shift.clone())
+        rem     := raw::bit_and(mag, raw::bit_shl(1, shift.clone()) - 1)
+        half    := raw::bit_shl(1, shift - 1)
+        if rem > half || (rem == half && raw::bit_and(shifted.clone(), 1) == 1) {
+            shifted = shifted + 1
+        }
+        if shifted >= 9007199254740992 {
+            shifted = raw::bit_shr(shifted, 1)
+            exp = exp + 1
+        }
+        frac = shifted - 4503599627370496
+    }
+    bits := raw::bit_or(raw::bit_shl(exp, 52), frac)
+    if neg { bits = raw::bit_or(bits, min_i64) }
+    return tag_float, bits
+}
+
+func float_to_int(x_tag: int, x: int) (int, int, int, int) {
+    sign     := raw::bit_and(raw::bit_shr(x.clone(), 63), 1)
+    exp_bits := raw::bit_and(raw::bit_shr(x.clone(), 52), 2047)
+    frac     := raw::bit_and(x, 4503599627370495)
+    if exp_bits == 2047 {
+        return tag_int, 0, tag_err, message("cannot convert NaN or infinity to int")
+    }
+    exp := exp_bits - 1023
+    if exp < 0 { return tag_int, 0, tag_err, 0 }
+    sig := raw::bit_or(4503599627370496, frac.clone())
+    if exp <= 52 {
+        mag := raw::bit_shr(sig, 52 - exp)
+        val := if sign == 1 { 0 - mag } else { mag }
+        return tag_int, val, tag_err, 0
+    }
+    if exp <= 62 {
+        mag := raw::bit_shl(sig, exp - 52)
+        val := if sign == 1 { 0 - mag } else { mag }
+        return tag_int, val, tag_err, 0
+    }
+    if exp == 63 && sign == 1 && frac == 0 {
+        return tag_int, raw::bit_shl(1, 63), tag_err, 0
+    }
+    cur_t := tag_int
+    cur_v := sig
+    rem   := exp - 52
+    for rem > 0 {
+        step := if rem > 30 { 30 } else { rem.clone() }
+        nt, nv := big_mul(cur_t.clone(), cur_v.clone(), tag_int, raw::bit_shl(1, step.clone()))
+        if cur_t == tag_big { raw::release(tag_big, cur_v) }
+        cur_t = nt
+        cur_v = nv
+        rem = rem - step
+    }
+    if sign == 1 {
+        nt, nv := big_neg(cur_t.clone(), cur_v.clone())
+        if cur_t == tag_big { raw::release(tag_big, cur_v) }
+        cur_t = nt
+        cur_v = nv
+    }
+    return cur_t, cur_v, tag_err, 0
+}

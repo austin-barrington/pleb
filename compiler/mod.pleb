@@ -1,0 +1,1269 @@
+# Go-style package manager: pleb.toml v2, pleb.sum (h1: SHA-256 tree hash +
+# laws: attestation), Minimal Version Selection (MVS), immutable module cache,
+# offline vendoring, and pure-Pleb HTTP/file proxy fetch.
+
+import std/io
+import std/process
+import std/str
+
+import backend
+import diagnostics
+import manifest
+import parser
+import paths
+import project
+import sha256
+import tooling
+
+import runtime/raw
+
+# ---------------------------------------------------------------------------
+# Byte / hex / string helpers (Stage 0 seed compatible)
+
+func nl_str() str {
+    bs: list<byte> = [0x0a]
+    s, ok := raw::slice_str(&bs, 0, 1)
+    if ok { return s }
+    return ""
+}
+
+func crlf_str() str {
+    bs: list<byte> = [0x0d, 0x0a]
+    s, ok := raw::slice_str(&bs, 0, 2)
+    if ok { return s }
+    return ""
+}
+
+func hex_byte(v: int) str {
+    digits := "0123456789abcdef"
+    hi     := raw::bit_and(raw::bit_shr(v.clone(), 4), 15)
+    lo     := raw::bit_and(v, 15)
+    return digits.slice(hi.clone(), hi + 1) + digits.slice(lo.clone(), lo + 1)
+}
+
+func sha256_hex(data: &list<byte>) str {
+    digest := sha256::digest_slice(data, 0, data.len())
+    out    := ""
+    for octet in digest { out = out + hex_byte(raw::byte_val(octet)) }
+    return out
+}
+
+func sha256_str_hex(text: str) str {
+    bs := text.bytes()
+    return sha256_hex(&bs)
+}
+
+func read_file_raw(path: str) (list<byte>, err) {
+    if raw::compiler_hash() != "" { return raw::read_bytes(path) }
+    txt, rerr := io::read_file(path)
+    if rerr != noerr { return [], rerr }
+    return txt.bytes(), noerr
+}
+
+func bytes_to_str(data: &list<byte>) (str, err) {
+    if data.len() == 0 { return "", noerr }
+    s, ok := raw::slice_str(data, 0, data.len())
+    if !ok { return "", error("invalid UTF-8 sequence") }
+    return s, noerr
+}
+
+func bytes_slice(data: &list<byte>, start: int, end: int) list<byte> {
+    out: list<byte>
+    s := if start < 0 { 0 } else { start }
+    e := if end > data.len() { data.len() } else { end }
+    for i := s; i < e; i = i + 1 { out.push(data[i.clone()].clone()) }
+    return out
+}
+
+func u16_le(data: &list<byte>, pos: int) (int, bool) {
+    if pos < 0 || pos + 2 > data.len() { return 0, false }
+    b0 := raw::byte_val(data[pos.clone()].clone())
+    b1 := raw::byte_val(data[pos + 1].clone())
+    return b0 + b1 * 256, true
+}
+
+func u32_le(data: &list<byte>, pos: int) (int, bool) {
+    if pos < 0 || pos + 4 > data.len() { return 0, false }
+    b0 := raw::byte_val(data[pos.clone()].clone())
+    b1 := raw::byte_val(data[pos.clone() + 1].clone())
+    b2 := raw::byte_val(data[pos.clone() + 2].clone())
+    b3 := raw::byte_val(data[pos + 3].clone())
+    return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216, true
+}
+
+func parse_int_dec(text: str) (int, bool) {
+    t  := text.trim()
+    bs := t.bytes()
+    if bs.len() == 0 { return 0, false }
+    v := 0
+    for i := 0; i < bs.len(); i = i + 1 {
+        c := raw::byte_val(bs[i.clone()].clone())
+        if c < 48 || c > 57 { return 0, false }
+        v = v * 10 + (c - 48)
+    }
+    return v, true
+}
+
+func parse_hex_int(text: str) (int, bool) {
+    t  := text.trim()
+    bs := t.bytes()
+    if bs.len() == 0 { return 0, false }
+    v := 0
+    for i := 0; i < bs.len(); i = i + 1 {
+        c := raw::byte_val(bs[i.clone()].clone())
+        d := -1
+        if c >= 48 && c <= 57 {
+            d = c - 48
+        } else if c >= 97 && c <= 102 {
+            d = c - 87
+        } else if c >= 65 && c <= 70 {
+            d = c - 55
+        } else {
+            return 0, false
+        }
+        v = v * 16 + d
+    }
+    return v, true
+}
+
+func env_var(name: str) str {
+    found, e := raw::env_get(name.clone())
+    if e == noerr {
+        if found.is_some { return found.value }
+    }
+    vals, pe := process::paths(name)
+    if pe == noerr && vals.len() > 0 { return vals[0].clone() }
+    return ""
+}
+
+func mod_cache_root() (str, err) {
+    dir := project::pkg_cache_dir()
+    if dir == "" { return "", error("mod: cannot determine module cache directory (set PLEB_PKG_CACHE or HOME)") }
+    made := tooling::create_dir_all(dir.clone())
+    if made != noerr { return "", made }
+    return dir, noerr
+}
+
+func proxy_url() str {
+    v := env_var("PLEB_PROXY")
+    if v != "" { return v }
+    return "off"
+}
+
+# ---------------------------------------------------------------------------
+# Pure-Pleb RFC 1951 raw DEFLATE inflater + ZIP reader (stored & deflate)
+
+func flate_read_bits(src: &list<byte>, st: &mut list<int>, count: int) (int, bool) {
+    if count == 0 { return 0, true }
+    pos := st[0].clone()
+    bit := st[1].clone()
+    val := 0
+    for i := 0; i < count; i = i + 1 {
+        if pos >= src.len() { return 0, false }
+        b := raw::bit_and(raw::bit_shr(raw::byte_val(src[pos.clone()].clone()), bit.clone()), 1)
+        val = val + raw::bit_shl(b, i.clone())
+        bit = bit + 1
+        if bit == 8 {
+            bit = 0
+            pos = pos + 1
+        }
+    }
+    st[0] = pos
+    st[1] = bit
+    return val, true
+}
+
+func flate_align(st: &mut list<int>) {
+    if st[1] != 0 {
+        st[0] = st[0].clone() + 1
+        st[1] = 0
+    }
+}
+
+func flate_build_huff(lengths: &list<int>, max_bits: int) (list<int>, list<int>, err) {
+    tsize := raw::bit_shl(1, max_bits.clone())
+    syms: list<int>
+    lens: list<int>
+    for i := 0; i < tsize; i = i + 1 {
+        syms.push(-1)
+        lens.push(0)
+    }
+    bl_count: list<int>
+    for i := 0; i <= max_bits; i = i + 1 { bl_count.push(0) }
+    for i := 0; i < lengths.len(); i = i + 1 {
+        l := lengths[i.clone()].clone()
+        if l > 0 && l <= max_bits { bl_count[l.clone()] = bl_count[l].clone() + 1 }
+    }
+    next_code: list<int>
+    for i := 0; i <= max_bits; i = i + 1 { next_code.push(0) }
+    code := 0
+    for b := 1; b <= max_bits; b = b + 1 {
+        code = raw::bit_shl(code + bl_count[b.clone() - 1].clone(), 1)
+        next_code[b.clone()] = code.clone()
+    }
+    for s := 0; s < lengths.len(); s = s + 1 {
+        l := lengths[s.clone()].clone()
+        if l == 0 || l > max_bits { continue }
+        c := next_code[l.clone()].clone()
+        next_code[l.clone()] = c.clone() + 1
+        rev := 0
+        for j := 0; j < l; j = j + 1 {
+            rev = raw::bit_or(raw::bit_shl(rev, 1), raw::bit_and(raw::bit_shr(c.clone(), j.clone()),
+                    1))
+        }
+        step := raw::bit_shl(1, l.clone())
+        for idx := rev; idx < tsize; idx = idx + step.clone() {
+            syms[idx.clone()] = s.clone()
+            lens[idx.clone()] = l.clone()
+        }
+    }
+    return syms, lens, noerr
+}
+
+func flate_decode_sym(
+    src:      &list<byte>,
+    st:       &mut list<int>,
+    syms:     &list<int>,
+    lens:     &list<int>,
+    max_bits: int
+) (int, err) {
+    pos   := st[0].clone()
+    bit   := st[1].clone()
+    peek  := 0
+    avail := 0
+    p2    := pos.clone()
+    b2    := bit.clone()
+    for i := 0; i < max_bits; i = i + 1 {
+        if p2 >= src.len() { break }
+        v := raw::bit_and(raw::bit_shr(raw::byte_val(src[p2.clone()].clone()), b2.clone()), 1)
+        peek = peek + raw::bit_shl(v, i.clone())
+        avail = avail + 1
+        b2 = b2 + 1
+        if b2 == 8 {
+            b2 = 0
+            p2 = p2 + 1
+        }
+    }
+    sym := syms[peek.clone()].clone()
+    bl  := lens[peek].clone()
+    if sym < 0 || bl <= 0 || bl > avail { return 0, error("zip: invalid deflate Huffman code") }
+    total := bit + bl
+    st[0] = pos + total.clone() / 8
+    st[1] = total % 8
+    return sym, noerr
+}
+
+func flate_inflate(src: &list<byte>) (list<byte>, err) {
+    st := [0, 0]
+    out: list<byte>
+    len_bases := [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83,
+            99, 115, 131, 163, 195, 227, 258]
+    len_extras := [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5,
+            5, 0]
+    dst_bases := [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769,
+            1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+    dst_extras := [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11,
+            12, 12, 13, 13]
+    cl_order := [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    for step := 0; step < 65536; step = step + 1 {
+        bfinal, okf := flate_read_bits(src, &mut st, 1)
+        if !okf { return [], error("zip: truncated deflate block header") }
+        btype, okt := flate_read_bits(src, &mut st, 2)
+        if !okt || btype == 3 { return [], error("zip: invalid deflate block type") }
+        if btype == 0 {
+            flate_align(&mut st)
+            if st[0] + 4 > src.len() { return [], error("zip: truncated stored block") }
+            l0, okl := u16_le(src, st[0].clone())
+            n0, okn := u16_le(src, st[0].clone() + 2)
+            if !okl || !okn || l0 + n0 != 65535 {
+                return [], error("zip: stored block length complement mismatch")
+            }
+            st[0] = st[0].clone() + 4
+            if st[0] + l0 > src.len() { return [], error("zip: truncated stored block data") }
+            for i := 0; i < l0; i = i + 1 {
+                out.push(src[st[0].clone() + i].clone())
+            }
+            st[0] = st[0].clone() + l0
+        } else {
+            ll_lens: list<int>
+            dd_lens: list<int>
+            if btype == 1 {
+                for i := 0; i < 144; i = i + 1 { ll_lens.push(8) }
+                for i := 144; i < 256; i = i + 1 { ll_lens.push(9) }
+                for i := 256; i < 280; i = i + 1 { ll_lens.push(7) }
+                for i := 280; i < 288; i = i + 1 { ll_lens.push(8) }
+                for i := 0; i < 32; i = i + 1 { dd_lens.push(5) }
+            } else {
+                hlit, o1 := flate_read_bits(src, &mut st, 5)
+                hdist, o2 := flate_read_bits(src, &mut st, 5)
+                hclen, o3 := flate_read_bits(src, &mut st, 4)
+                if !o1 || !o2 || !o3 { return [], error("zip: truncated dynamic header") }
+                nl := hlit + 257
+                nd := hdist + 1
+                nc := hclen + 4
+                cl_lens: list<int>
+                for i := 0; i < 19; i = i + 1 { cl_lens.push(0) }
+                for i := 0; i < nc; i = i + 1 {
+                    v, okc := flate_read_bits(src, &mut st, 3)
+                    if !okc { return [], error("zip: truncated code-length table") }
+                    cl_lens[cl_order[i.clone()].clone()] = v
+                }
+                cl_syms, cl_l, cle := flate_build_huff(&cl_lens, 7)
+                if cle != noerr { return [], cle }
+                all_lens: list<int>
+                total := nl.clone() + nd.clone()
+                for all_lens.len() < total {
+                    cs, cse := flate_decode_sym(src, &mut st, &cl_syms, &cl_l, 7)
+                    if cse != noerr { return [], cse }
+                    if cs < 16 {
+                        all_lens.push(cs)
+                    } else if cs == 16 {
+                        if all_lens.len() == 0 { return [], error("zip: repeat with no previous length") }
+                        rep, okr := flate_read_bits(src, &mut st, 2)
+                        if !okr { return [], error("zip: truncated repeat bits") }
+                        prev := all_lens[all_lens.len() - 1].clone()
+                        for r := 0; r < rep + 3; r = r + 1 { all_lens.push(prev.clone()) }
+                    } else if cs == 17 {
+                        rep, okr := flate_read_bits(src, &mut st, 3)
+                        if !okr { return [], error("zip: truncated zero-repeat bits") }
+                        for r := 0; r < rep + 3; r = r + 1 { all_lens.push(0) }
+                    } else {
+                        rep, okr := flate_read_bits(src, &mut st, 7)
+                        if !okr { return [], error("zip: truncated zero-repeat18 bits") }
+                        for r := 0; r < rep + 11; r = r + 1 { all_lens.push(0) }
+                    }
+                }
+                for i := 0; i < nl; i = i + 1 { ll_lens.push(all_lens[i.clone()].clone()) }
+                for i := 0; i < nd; i = i + 1 { dd_lens.push(all_lens[nl.clone() + i].clone()) }
+            }
+            ll_syms, ll_l, lle := flate_build_huff(&ll_lens, 15)
+            if lle != noerr { return [], lle }
+            dd_syms, dd_l, dde := flate_build_huff(&dd_lens, 15)
+            if dde != noerr { return [], dde }
+            for {
+                sym, se := flate_decode_sym(src, &mut st, &ll_syms, &ll_l, 15)
+                if se != noerr { return [], se }
+                if sym < 256 {
+                    ob := raw::bit_and(sym, 255).to_byte()
+                    if ob.is_some { out.push(ob.value) } else { out.push(0x00) }
+                } else if sym == 256 {
+                    break
+                } else {
+                    li := sym - 257
+                    if li < 0 || li >= 29 { return [], error("zip: invalid deflate length symbol") }
+                    eb, oke := flate_read_bits(src, &mut st, len_extras[li.clone()].clone())
+                    if !oke { return [], error("zip: truncated length extra bits") }
+                    mlen := len_bases[li].clone() + eb
+                    dsym, dse := flate_decode_sym(src, &mut st, &dd_syms, &dd_l, 15)
+                    if dse != noerr { return [], dse }
+                    if dsym < 0 || dsym >= 30 { return [], error("zip: invalid deflate distance symbol") }
+                    db, okd := flate_read_bits(src, &mut st, dst_extras[dsym.clone()].clone())
+                    if !okd { return [], error("zip: truncated distance extra bits") }
+                    dist := dst_bases[dsym].clone() + db
+                    if dist < 1 || dist > out.len() { return [], error("zip: LZ77 distance out of range") }
+                    for k := 0; k < mlen; k = k + 1 {
+                        idx := out.len() - dist.clone()
+                        b   := out[idx].clone()
+                        out.push(b)
+                    }
+                }
+            }
+        }
+        if bfinal == 1 { break }
+    }
+    return out, noerr
+}
+
+func zip_extract(archive: &list<byte>, dest_dir: str) err {
+    n := archive.len()
+    if n < 22 { return error("zip: archive too short") }
+    eocd  := -1
+    min_s := if n > 65557 { n.clone() - 65557 } else { 0 }
+    for p := n.clone() - 22; p >= min_s; p = p - 1 {
+        sig, oks := u32_le(archive, p.clone())
+        if oks && sig == 101010256 {
+            eocd = p
+            break
+        }
+    }
+    if eocd < 0 { return error("zip: missing EOCD signature") }
+    count, okc := u16_le(archive, eocd.clone() + 10)
+    cd_off, oko := u32_le(archive, eocd + 16)
+    if !okc || !oko { return error("zip: malformed EOCD record") }
+    made_root := tooling::create_dir_all(dest_dir.clone())
+    if made_root != noerr { return made_root }
+    pos := cd_off
+    for i := 0; i < count; i = i + 1 {
+        csig, ok1 := u32_le(archive, pos.clone())
+        if !ok1 || csig != 33639248 { return error("zip: malformed central directory entry") }
+        method, ok2 := u16_le(archive, pos.clone() + 10)
+        comp_sz, ok3 := u32_le(archive, pos.clone() + 20)
+        nlen, ok4 := u16_le(archive, pos.clone() + 28)
+        elen, ok5 := u16_le(archive, pos.clone() + 30)
+        clen, ok6 := u16_le(archive, pos.clone() + 32)
+        lh_off, ok7 := u32_le(archive, pos.clone() + 42)
+        if !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 {
+            return error("zip: truncated central directory header")
+        }
+        name_bs := bytes_slice(archive, pos.clone() + 46, pos.clone() + 46 + nlen.clone())
+        name, nerr := bytes_to_str(&name_bs)
+        if nerr != noerr { return nerr }
+        pos = pos + 46 + nlen + elen + clen
+        if name == "" || name.starts_with("/") || name.contains("..") {
+            return error("zip: unsafe entry path %s", name)
+        }
+        if name.ends_with("/") {
+            mkd := tooling::create_dir_all(paths::join(dest_dir.clone(), name))
+            if mkd != noerr { return mkd }
+            continue
+        }
+        lsig, okl1 := u32_le(archive, lh_off.clone())
+        lnlen, okl2 := u16_le(archive, lh_off.clone() + 26)
+        lelen, okl3 := u16_le(archive, lh_off.clone() + 28)
+        if !okl1 || lsig != 67324752 || !okl2 || !okl3 {
+            return error("zip: malformed local header for %s", name)
+        }
+        dstart := lh_off + 30 + lnlen + lelen
+        if dstart + comp_sz > n { return error("zip: truncated entry data for %s", name) }
+        raw_d := bytes_slice(archive, dstart.clone(), dstart + comp_sz)
+        plain: list<byte>
+        if method == 0 {
+            plain = raw_d
+        } else if method == 8 {
+            inf, ierr := flate_inflate(&raw_d)
+            if ierr != noerr { return ierr }
+            plain = inf
+        } else {
+            return error("zip: unsupported compression method %d for %s", method, name)
+        }
+        out_path := paths::join(dest_dir.clone(), name)
+        parent   := paths::directory(out_path.clone())
+        if parent != "" {
+            mkp := tooling::create_dir_all(parent)
+            if mkp != noerr { return mkp }
+        }
+        if io::exists(out_path.clone()) {
+            rm := io::remove(out_path.clone())
+            if rm != noerr { return rm }
+        }
+        we := io::create_bytes(out_path, plain)
+        if we != noerr { return we }
+    }
+    return noerr
+}
+
+# ---------------------------------------------------------------------------
+# Pure-Pleb HTTP/1.1 & file:// proxy client
+
+func parse_http_url(url_str: str) (str, int, str, err) {
+    if !url_str.starts_with("http://") {
+        return "", 0, "",
+                error("mod: unsupported proxy URL scheme in %s (expected http:// or file://)",
+                url_str)
+    }
+    rest   := url_str.slice(7, url_str.len())
+    slash  := -1
+    rbytes := rest.bytes()
+    for i := 0; i < rbytes.len(); i = i + 1 {
+        if raw::byte_val(rbytes[i.clone()].clone()) == 47 {
+            slash = i
+            break
+        }
+    }
+    hostport := if slash < 0 { rest.clone() } else { rest.slice(0, slash.clone()) }
+    req_path := if slash < 0 { "/" } else { rest.slice(slash, rest.len()) }
+    colon    := -1
+    hpbytes  := hostport.bytes()
+    for i := 0; i < hpbytes.len(); i = i + 1 {
+        if raw::byte_val(hpbytes[i.clone()].clone()) == 58 {
+            colon = i
+            break
+        }
+    }
+    host := if colon < 0 { hostport.clone() } else { hostport.slice(0, colon.clone()) }
+    port := 80
+    if colon >= 0 {
+        p, ok := parse_int_dec(hostport.slice(colon + 1, hostport.len()))
+        if !ok || p < 1 || p > 65535 { return "", 0, "", error("mod: invalid port in %s", url_str) }
+        port = p
+    }
+    return host, port, req_path, noerr
+}
+
+func sock_write_all(fd: int, data: &list<byte>) err {
+    pos := 0
+    for pos < data.len() {
+        chunk := bytes_slice(data, pos.clone(), data.len())
+        n, we := raw::sock_write(fd.clone(), chunk)
+        if we != noerr { return we }
+        if n <= 0 { return error("mod: short socket write") }
+        pos = pos + n
+    }
+    return noerr
+}
+
+func find_crlf2(buf: &list<byte>) int {
+    for i := 0; i + 3 < buf.len(); i = i + 1 {
+        if raw::byte_val(buf[i.clone()].clone()) == 13 &&
+                raw::byte_val(buf[i.clone() + 1].clone()) == 10 &&
+                raw::byte_val(buf[i.clone() + 2].clone()) == 13 &&
+                raw::byte_val(buf[i.clone() + 3].clone()) == 10 {
+            return i
+        }
+    }
+    return -1
+}
+
+func decode_chunked_body(raw_body: &list<byte>) (list<byte>, err) {
+    out: list<byte>
+    pos := 0
+    n   := raw_body.len()
+    for pos < n {
+        eol := -1
+        for i := pos.clone(); i + 1 < n; i = i + 1 {
+            if raw::byte_val(raw_body[i.clone()].clone()) == 13 &&
+                    raw::byte_val(raw_body[i.clone() + 1].clone()) == 10 {
+                eol = i
+                break
+            }
+        }
+        if eol < 0 { return [], error("mod: malformed chunked response") }
+        sz_bs := bytes_slice(raw_body, pos.clone(), eol.clone())
+        sz_s, se := bytes_to_str(&sz_bs)
+        if se != noerr { return [], se }
+        csize, ok := parse_hex_int(sz_s)
+        if !ok { return [], error("mod: invalid chunk size") }
+        pos = eol + 2
+        if csize == 0 { break }
+        if pos + csize + 2 > n { return [], error("mod: truncated chunk") }
+        for k := 0; k < csize; k = k + 1 { out.push(raw_body[pos.clone() + k].clone()) }
+        pos = pos + csize + 2
+    }
+    return out, noerr
+}
+
+func close_sock_err(fd: int, problem: err) err {
+    ce := raw::sock_close(fd)
+    if ce != noerr { return problem }
+    return problem
+}
+
+func http_get_bytes(full_url: str) (int, list<byte>, err) {
+    if full_url.starts_with("file://") {
+        local_path := full_url.slice(7, full_url.len())
+        if !io::exists(local_path.clone()) { return 404, [], noerr }
+        data, re := read_file_raw(local_path)
+        if re != noerr { return 500, [], re }
+        return 200, data, noerr
+    }
+    host, port, req_path, uerr := parse_http_url(full_url)
+    if uerr != noerr { return 0, [], uerr }
+    fd, cerr := raw::tcp_connect(host.clone(), port.clone())
+    if cerr != noerr { return 0, [], cerr }
+    sep      := crlf_str()
+    host_hdr := if port == 80 { host } else { host + ":" + port.to_str() }
+    req_txt  := "GET " + req_path + " HTTP/1.1" + sep.clone() + "Host: " + host_hdr + sep.clone() +
+            "User-Agent: pleb-mod/1.0" + sep.clone() + "Connection: close" + sep.clone() + sep
+    req_bs := req_txt.bytes()
+    we     := sock_write_all(fd.clone(), &req_bs)
+    if we != noerr { return 0, [], close_sock_err(fd, we) }
+    resp: list<byte>
+    for {
+        chunk, re := raw::sock_read(fd.clone(), 16384)
+        if re != noerr { return 0, [], close_sock_err(fd, re) }
+        if chunk.len() == 0 { break }
+        for b in chunk { resp.push(b) }
+    }
+    ce := raw::sock_close(fd)
+    if ce != noerr { return 0, [], ce }
+    hend := find_crlf2(&resp)
+    if hend < 0 { return 0, [], error("mod: malformed HTTP response from proxy") }
+    hbs := bytes_slice(&resp, 0, hend.clone())
+    hstr, hse := bytes_to_str(&hbs)
+    if hse != noerr { return 0, [], hse }
+    hlines := hstr.split(nl_str())
+    if hlines.len() == 0 { return 0, [], error("mod: empty HTTP status line") }
+    sparts := hlines[0].trim().split(" ")
+    if sparts.len() < 2 { return 0, [], error("mod: invalid HTTP status line") }
+    status, ok := parse_int_dec(sparts[1].clone())
+    if !ok { return 0, [], error("mod: invalid HTTP status code") }
+    is_chunked := false
+    for i := 1; i < hlines.len(); i = i + 1 {
+        hl := hlines[i.clone()].trim().to_lower()
+        if hl.starts_with("transfer-encoding:") && hl.contains("chunked") { is_chunked = true }
+    }
+    body := bytes_slice(&resp, hend + 4, resp.len())
+    if is_chunked {
+        dec, de := decode_chunked_body(&body)
+        if de != noerr { return 0, [], de }
+        body = dec
+    }
+    return status, body, noerr
+}
+
+# ---------------------------------------------------------------------------
+# Recursive file walking, tree hashing (h1:), and law attestation (laws:)
+
+func walk_rel_files(root: str) (list<str>, err) {
+    files: list<str>
+    stack := [""]
+    for stack.len() > 0 {
+        rel := stack[stack.len() - 1].clone()
+        stack.pop()
+        cur := if rel == "" { root.clone() } else { paths::join(root.clone(), rel.clone()) }
+        entries, le := io::list_dir(cur.clone())
+        if le != noerr { return [], le }
+        sorted := manifest::sort_strs(entries)
+        for name in sorted {
+            if name == ".git" { continue }
+            child_rel := if rel == "" { name.clone() } else { rel.clone() + "/" + name.clone() }
+            full      := paths::join(cur.clone(), name)
+            k         := io::kind(full, false)
+            if k == "dir" {
+                stack.push(child_rel)
+            } else if k == "file" {
+                files.push(child_rel)
+            }
+        }
+    }
+    return manifest::sort_strs(files), noerr
+}
+
+# Deterministic SHA-256 directory tree hash: "h1:<64-hex>".
+func hash_tree(dir: str) (str, err) {
+    files, we := walk_rel_files(dir.clone())
+    if we != noerr { return "", we }
+    nl      := nl_str()
+    summary := ""
+    for rel in files {
+        data, re := read_file_raw(paths::join(dir.clone(), rel.clone()))
+        if re != noerr { return "", re }
+        summary = summary + sha256_hex(&data) + "  " + rel + nl.clone()
+    }
+    return "h1:" + sha256_str_hex(summary), noerr
+}
+
+func hash_file(path: str) (str, err) {
+    data, re := read_file_raw(path)
+    if re != noerr { return "", re }
+    return "h1:" + sha256_hex(&data), noerr
+}
+
+# Compute cryptographic attestation of every `law` in a module directory:
+# "laws:<sha256>" over sorted `certificate law ...` records, or "laws:none".
+func hash_laws(dir: str) (str, err) {
+    files, we := walk_rel_files(dir.clone())
+    if we != noerr { return "", we }
+    certs: list<str>
+    nl := nl_str()
+    for rel in files {
+        if !rel.ends_with(".pleb") || rel.ends_with("_test.pleb") { continue }
+        full := paths::join(dir.clone(), rel.clone())
+        src, re := io::read_file(full.clone())
+        if re != noerr { return "", re }
+        has_law := false
+        for line in src.split(nl.clone()) {
+            if line.starts_with("law ") {
+                has_law = true
+                break
+            }
+        }
+        if !has_law { continue }
+        units, pe := project::load(full.clone(), [])
+        if pe != noerr { return "", diagnostics::display(pe) }
+        exps, ce := backend::check(units)
+        if ce != noerr { return "", diagnostics::display(ce) }
+        for line in exps {
+            if line.starts_with("certificate law ") { certs.push(rel.clone() + ":" + line) }
+        }
+    }
+    if certs.len() == 0 { return "laws:none", noerr }
+    sorted := manifest::sort_strs(certs)
+    body   := str::join(nl.clone(), sorted) + nl
+    return "laws:" + sha256_str_hex(body), noerr
+}
+
+# ---------------------------------------------------------------------------
+# pleb.sum read / write
+
+func sum_key(mod_path: str, ver: str, kind: str) str {
+    return mod_path + " " + ver + " " + kind
+}
+
+func read_sum(sum_path: str) (map<str, str>, err) {
+    entries: map<str, str>
+    if !io::exists(sum_path.clone()) { return entries, noerr }
+    src, re := io::read_file(sum_path)
+    if re != noerr { return entries, re }
+    for raw_line in src.split(nl_str()) {
+        line := raw_line.trim()
+        if line == "" || line.starts_with("#") { continue }
+        parts := line.split(" ")
+        if parts.len() != 3 { return entries, error("pleb.sum: malformed line: %s", line) }
+        m    := parts[0].clone()
+        v    := parts[1].clone()
+        dig  := parts[2].clone()
+        kind := if dig.starts_with("laws:") { "laws" } else { "h1" }
+        entries.put(sum_key(m, v, kind), dig)
+    }
+    return entries, noerr
+}
+
+func write_sum(sum_path: str, entries: &map<str, str>) err {
+    lines: list<str>
+    for k in manifest::sort_strs(entries.keys()) {
+        vopt := entries.get(k.clone())
+        if vopt.is_some {
+            parts := k.split(" ")
+            if parts.len() >= 2 {
+                lines.push(parts[0].clone() + " " + parts[1].clone() + " " + vopt.value)
+            }
+        }
+    }
+    return tooling::write_lines(sum_path, lines)
+}
+
+# ---------------------------------------------------------------------------
+# Module fetching into cache & MVS resolver
+
+func proxy_base_trimmed() str {
+    p := proxy_url()
+    for p.ends_with("/") && p.len() > 1 { p = p.slice(0, p.len() - 1) }
+    return p
+}
+
+func fetch_latest_version(mod_path: str) (str, err) {
+    base := proxy_base_trimmed()
+    if base == "off" || base == "" {
+        return "", error("mod: PLEB_PROXY is off; cannot query versions for %s", mod_path)
+    }
+    status, body, he := http_get_bytes(base + "/" + mod_path.clone() + "/@v/list")
+    if he != noerr { return "", he }
+    if status != 200 {
+        return "", error("mod: proxy returned HTTP %d for %s/@v/list", status, mod_path)
+    }
+    txt, te := bytes_to_str(&body)
+    if te != noerr { return "", te }
+    best := ""
+    for raw_line in txt.split(nl_str()) {
+        v := raw_line.trim()
+        if manifest::valid_semver(v.clone()) {
+            if best == "" { best = v } else { best = manifest::max_semver(best, v) }
+        }
+    }
+    if best == "" { return "", error("mod: no valid versions listed for %s", mod_path) }
+    return best, noerr
+}
+
+func ensure_cached(
+    root:     str,
+    mod_path: str,
+    ver:      str,
+    replaces: &map<str, str>
+) (str, err) {
+    rep := replaces.get(mod_path.clone())
+    if rep.is_some {
+        rdir := paths::join(root, rep.value)
+        if !io::exists(rdir.clone()) {
+            return "", error("mod: replace path %s for %s does not exist", rdir, mod_path)
+        }
+        return rdir, noerr
+    }
+    vendored := paths::join(paths::join(root, "vendor"), mod_path.clone())
+    if io::exists(vendored.clone()) { return vendored, noerr }
+    cache_root, ce := mod_cache_root()
+    if ce != noerr { return "", ce }
+    target := paths::join(cache_root, mod_path.clone() + "@" + ver.clone())
+    if io::exists(paths::join(target.clone(), "pleb.toml")) || io::exists(target.clone()) {
+        entries, le := io::list_dir(target.clone())
+        if le == noerr && entries.len() > 0 { return target, noerr }
+    }
+    base := proxy_base_trimmed()
+    if base == "off" || base == "" {
+        return "", error("mod: %s@%s is not cached and PLEB_PROXY is off", mod_path, ver)
+    }
+    zip_url := base + "/" + mod_path.clone() + "/@v/" + ver.clone() + ".zip"
+    status, zip_bytes, he := http_get_bytes(zip_url)
+    if he != noerr { return "", he }
+    if status != 200 {
+        return "", error("mod: proxy returned HTTP %d for %s@%s", status, mod_path, ver)
+    }
+    xe := zip_extract(&zip_bytes, target.clone())
+    if xe != noerr { return "", xe }
+    return target, noerr
+}
+
+# Deterministic Minimal Version Selection (MVS) across transitive pleb.toml graphs.
+# Returns (selected_versions, graph_edges, err).
+func mvs_resolve(
+    root:      str,
+    root_mod:  str,
+    root_deps: &map<str, str>,
+    replaces:  &map<str, str>
+) (map<str, str>, list<(str, str, str)>, err) {
+    selected: map<str, str>
+    edges: list<(str, str, str)>
+    edge_seen: map<str, int>
+    queue: list<str>
+    for m in manifest::sort_strs(root_deps.keys()) {
+        vopt := root_deps.get(m.clone())
+        if vopt.is_some {
+            v := vopt.value
+            selected.put(m.clone(), v.clone())
+            queue.push(m.clone())
+            ek := root_mod.clone() + " " + m.clone() + "@" + v.clone()
+            if !edge_seen.get(ek.clone()).is_some {
+                edge_seen.put(ek, 1)
+                edges.push((root_mod.clone(), m, v))
+            }
+        }
+    }
+    inspected: map<str, str>
+    for step := 0; step < 4096; step = step + 1 {
+        if queue.len() == 0 { break }
+        cur_mod := queue[0].clone()
+        queue = queue.slice(1, queue.len())
+        cur_vopt := selected.get(cur_mod.clone())
+        if cur_vopt.is_some {
+            cur_ver := cur_vopt.value
+            prev_v  := inspected.get(cur_mod.clone())
+            if prev_v.is_some {
+                if prev_v.value == cur_ver { continue }
+            }
+            inspected.put(cur_mod.clone(), cur_ver.clone())
+            dir, de := ensure_cached(root.clone(), cur_mod.clone(), cur_ver.clone(), replaces)
+            if de != noerr { return selected, edges, de }
+            mfile := paths::join(dir, "pleb.toml")
+            if !io::exists(mfile.clone()) { continue }
+            msrc, re := io::read_file(mfile.clone())
+            if re != noerr { return selected, edges, re }
+            pn, mp, pv, pd, sub_deps, sub_rep, pe := manifest::parse_v2(msrc)
+            if pe != noerr { return selected, edges, error("%s: %s", mfile, pe) }
+            for dep_m in manifest::sort_strs(sub_deps.keys()) {
+                dv_opt := sub_deps.get(dep_m.clone())
+                if dv_opt.is_some {
+                    req_ver    := dv_opt.value
+                    parent_lbl := cur_mod.clone() + "@" + cur_ver.clone()
+                    ek         := parent_lbl.clone() + " " + dep_m.clone() + "@" + req_ver.clone()
+                    if !edge_seen.get(ek.clone()).is_some {
+                        edge_seen.put(ek, 1)
+                        edges.push((parent_lbl, dep_m.clone(), req_ver.clone()))
+                    }
+                    existing := selected.get(dep_m.clone())
+                    if existing.is_some {
+                        prev_ex  := existing.value
+                        upgraded := manifest::max_semver(prev_ex.clone(), req_ver)
+                        if upgraded != prev_ex {
+                            selected.put(dep_m.clone(), upgraded)
+                            queue.push(dep_m)
+                        }
+                    } else {
+                        selected.put(dep_m.clone(), req_ver)
+                        queue.push(dep_m)
+                    }
+                }
+            }
+        }
+    }
+    return selected, edges, noerr
+}
+
+func load_root_manifest() (str, str, str, str, map<str, str>, map<str, str>, map<str, str>, err) {
+    empty_m: map<str, str>
+    cwd, ce := process::current_dir()
+    if ce != noerr {
+        return "", "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(), ce
+    }
+    mpath := paths::join(cwd.clone(), "pleb.toml")
+    if !io::exists(mpath.clone()) {
+        return "", "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                error("mod: no pleb.toml found in %s (run `pleb init <module>`)", cwd)
+    }
+    src, re := io::read_file(mpath.clone())
+    if re != noerr {
+        return "", "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(), re
+    }
+    pn, mp, pv, pd, vd, rep, pe := manifest::parse_v2(src)
+    if pe != noerr {
+        return "", "", "", "", empty_m.clone(), empty_m.clone(), empty_m.clone(),
+                error("%s: %s", mpath, pe)
+    }
+    return cwd, pn, mp, pv, pd, vd, rep, noerr
+}
+
+func record_module_sums(
+    root:     str,
+    mod_path: str,
+    ver:      str,
+    replaces: &map<str, str>,
+    sums:     &mut map<str, str>
+) err {
+    dir, de := ensure_cached(root, mod_path.clone(), ver.clone(), replaces)
+    if de != noerr { return de }
+    tree_h, te := hash_tree(dir.clone())
+    if te != noerr { return te }
+    k_tree := sum_key(mod_path.clone(), ver.clone(), "h1")
+    prev_t := sums.get(k_tree.clone())
+    if prev_t.is_some {
+        pt := prev_t.value
+        if pt != tree_h {
+            return error("pleb.sum checksum mismatch for %s@%s: sum=%s actual=%s", mod_path, ver,
+                    pt, tree_h)
+        }
+    }
+    sums.put(k_tree, tree_h)
+    mfile := paths::join(dir.clone(), "pleb.toml")
+    if io::exists(mfile.clone()) {
+        mh, me := hash_file(mfile)
+        if me != noerr { return me }
+        k_mod  := sum_key(mod_path.clone(), ver.clone() + "/pleb.toml", "h1")
+        prev_m := sums.get(k_mod.clone())
+        if prev_m.is_some {
+            if prev_m.value != mh {
+                return error("pleb.sum manifest checksum mismatch for %s@%s", mod_path, ver)
+            }
+        }
+        sums.put(k_mod, mh)
+    }
+    laws_h, le := hash_laws(dir)
+    if le != noerr { return le }
+    k_laws := sum_key(mod_path.clone(), ver.clone(), "laws")
+    prev_l := sums.get(k_laws.clone())
+    if prev_l.is_some {
+        pl := prev_l.value
+        if pl != laws_h {
+            return error("pleb.sum law attestation mismatch for %s@%s: sum=%s actual=%s", mod_path,
+                    ver, pl, laws_h)
+        }
+    }
+    sums.put(k_laws, laws_h)
+    return noerr
+}
+
+func copy_tree(src_dir: str, dst_dir: str) err {
+    files, we := walk_rel_files(src_dir.clone())
+    if we != noerr { return we }
+    made := tooling::create_dir_all(dst_dir.clone())
+    if made != noerr { return made }
+    for rel in files {
+        data, re := read_file_raw(paths::join(src_dir.clone(), rel.clone()))
+        if re != noerr { return re }
+        out_p  := paths::join(dst_dir.clone(), rel)
+        parent := paths::directory(out_p.clone())
+        if parent != "" {
+            mkp := tooling::create_dir_all(parent)
+            if mkp != noerr { return mkp }
+        }
+        if io::exists(out_p.clone()) {
+            rm := io::remove(out_p.clone())
+            if rm != noerr { return rm }
+        }
+        ce := io::create_bytes(out_p, data)
+        if ce != noerr { return ce }
+    }
+    return noerr
+}
+
+# ---------------------------------------------------------------------------
+# CLI subcommands: `pleb get` and `pleb mod {tidy,verify,vendor,graph,why}`
+
+func get_command(arguments: list<str>) err {
+    if arguments.len() != 1 { return error("usage: pleb get <module>[@<version>]") }
+    spec     := arguments[0].clone()
+    mod_path := spec.clone()
+    ver      := "latest"
+    at_idx   := -1
+    sbytes   := spec.bytes()
+    for i := 0; i < sbytes.len(); i = i + 1 {
+        if raw::byte_val(sbytes[i.clone()].clone()) == 64 {
+            at_idx = i
+            break
+        }
+    }
+    if at_idx >= 0 {
+        mod_path = spec.slice(0, at_idx.clone())
+        ver = spec.slice(at_idx + 1, spec.len())
+    }
+    if !manifest::valid_module_path(mod_path.clone()) {
+        return error("mod: invalid module path %s", mod_path)
+    }
+    if ver == "" || ver == "latest" {
+        v, ve := fetch_latest_version(mod_path.clone())
+        if ve != noerr { return ve }
+        ver = v
+    } else if !manifest::valid_semver(ver.clone()) {
+        return error("mod: invalid semantic version %s (expected vMAJOR.MINOR.PATCH)", ver)
+    }
+    root, pn, mp, pv, pd, vd, rep, le := load_root_manifest()
+    if le != noerr { return le }
+    ver_deps := vd
+    existing := ver_deps.get(mod_path.clone())
+    if existing.is_some {
+        ver_deps.put(mod_path.clone(), manifest::max_semver(existing.value, ver.clone()))
+    } else {
+        ver_deps.put(mod_path.clone(), ver.clone())
+    }
+    root_lbl := if mp != "" { mp.clone() } else { pn.clone() }
+    selected, edges, me := mvs_resolve(root.clone(), root_lbl, &ver_deps, &rep)
+    if me != noerr { return me }
+    sum_path := paths::join(root.clone(), "pleb.sum")
+    sums, se := read_sum(sum_path.clone())
+    if se != noerr { return se }
+    for sm in manifest::sort_strs(selected.keys()) {
+        sv_opt := selected.get(sm.clone())
+        if sv_opt.is_some {
+            sv := sv_opt.value
+            re := record_module_sums(root.clone(), sm.clone(), sv.clone(), &rep, &mut sums)
+            if re != noerr { return re }
+            ver_deps.put(sm, sv)
+        }
+    }
+    wt := tooling::write_lines(paths::join(root.clone(), "pleb.toml"), manifest::format_v2(pn, mp,
+            pv, &pd, &ver_deps, &rep))
+    if wt != noerr { return wt }
+    ws := write_sum(sum_path, &sums)
+    if ws != noerr { return ws }
+    final_v := selected.get(mod_path.clone())
+    shown   := if final_v.is_some { final_v.value } else { ver }
+    return io::print("added " + mod_path + " " + shown)
+}
+
+func mod_tidy() err {
+    root, pn, mp, pv, pd, vd, rep, le := load_root_manifest()
+    if le != noerr { return le }
+    # Scan project .pleb files (excluding vendor/) to discover imported aliases.
+    files, we := walk_rel_files(root.clone())
+    if we != noerr { return we }
+    used_aliases: map<str, int>
+    for rel in files {
+        if !rel.ends_with(".pleb") || rel.starts_with("vendor/") { continue }
+        src, re := io::read_file(paths::join(root.clone(), rel))
+        if re != noerr { return re }
+        imps, ie := parser::import_paths(src)
+        if ie != noerr { return ie }
+        for imp in imps {
+            parts := imp.split("/")
+            if parts.len() > 0 && parts[0] != "std" && parts[0] != "host" {
+                used_aliases.put(parts[0].clone(), 1)
+            }
+        }
+    }
+    # Keep directly imported deps + transitively required deps via MVS.
+    direct: map<str, str>
+    for m in manifest::sort_strs(vd.keys()) {
+        alias := manifest::module_alias(m.clone())
+        if used_aliases.get(alias).is_some || rep.get(m.clone()).is_some {
+            vopt := vd.get(m.clone())
+            if vopt.is_some { direct.put(m, vopt.value) }
+        }
+    }
+    root_lbl := if mp != "" { mp.clone() } else { pn.clone() }
+    selected, edges, me := mvs_resolve(root.clone(), root_lbl, &direct, &rep)
+    if me != noerr { return me }
+    sum_path := paths::join(root.clone(), "pleb.sum")
+    prev_sums, se := read_sum(sum_path.clone())
+    if se != noerr { return se }
+    new_sums: map<str, str>
+    for sm in manifest::sort_strs(selected.keys()) {
+        sv_opt := selected.get(sm.clone())
+        if sv_opt.is_some {
+            sv := sv_opt.value
+            # Carry forward prior hashes so record_module_sums verifies no silent drift.
+            for k in [sum_key(sm.clone(), sv.clone(), "h1"),
+                    sum_key(sm.clone(), sv.clone() + "/pleb.toml", "h1"),
+                    sum_key(sm.clone(), sv.clone(), "laws")] {
+                pv_opt := prev_sums.get(k.clone())
+                if pv_opt.is_some { new_sums.put(k, pv_opt.value) }
+            }
+            re := record_module_sums(root.clone(), sm, sv, &rep, &mut new_sums)
+            if re != noerr { return re }
+        }
+    }
+    wt := tooling::write_lines(paths::join(root, "pleb.toml"), manifest::format_v2(pn, mp, pv, &pd,
+            &selected, &rep))
+    if wt != noerr { return wt }
+    ws := write_sum(sum_path, &new_sums)
+    if ws != noerr { return ws }
+    return io::print("pleb.toml and pleb.sum are tidy (" + selected.keys().len().to_str() +
+            " modules)")
+}
+
+func mod_verify() err {
+    root, pn, mp, pv, pd, vd, rep, le := load_root_manifest()
+    if le != noerr { return le }
+    sum_path := paths::join(root.clone(), "pleb.sum")
+    if !io::exists(sum_path.clone()) {
+        return error("mod verify: pleb.sum not found (run `pleb mod tidy`)")
+    }
+    sums, se := read_sum(sum_path)
+    if se != noerr { return se }
+    root_lbl := if mp != "" { mp.clone() } else { pn.clone() }
+    selected, edges, me := mvs_resolve(root.clone(), root_lbl, &vd, &rep)
+    if me != noerr { return me }
+    checked := 0
+    for sm in manifest::sort_strs(selected.keys()) {
+        sv_opt := selected.get(sm.clone())
+        if sv_opt.is_some {
+            sv := sv_opt.value
+            dir, de := ensure_cached(root.clone(), sm.clone(), sv.clone(), &rep)
+            if de != noerr { return de }
+            want_h1 := sums.get(sum_key(sm.clone(), sv.clone(), "h1"))
+            if want_h1.is_some {
+                wh1 := want_h1.value
+                got_h1, he := hash_tree(dir.clone())
+                if he != noerr { return he }
+                if got_h1 != wh1 {
+                    return error("mod verify: %s@%s tree hash mismatch (expected %s, got %s)", sm,
+                            sv, wh1, got_h1)
+                }
+            } else {
+                return error("mod verify: missing h1 entry in pleb.sum for %s@%s", sm, sv)
+            }
+            mfile := paths::join(dir.clone(), "pleb.toml")
+            if io::exists(mfile.clone()) {
+                want_m := sums.get(sum_key(sm.clone(), sv.clone() + "/pleb.toml", "h1"))
+                if want_m.is_some {
+                    got_m, mhe := hash_file(mfile)
+                    if mhe != noerr { return mhe }
+                    if got_m != want_m.value {
+                        return error("mod verify: %s@%s pleb.toml hash mismatch", sm, sv)
+                    }
+                }
+            }
+            want_laws := sums.get(sum_key(sm.clone(), sv.clone(), "laws"))
+            if want_laws.is_some {
+                wl := want_laws.value
+                got_laws, lwe := hash_laws(dir)
+                if lwe != noerr { return lwe }
+                if got_laws != wl {
+                    return error("mod verify: %s@%s laws attestation mismatch (expected %s, got %s)",
+                            sm, sv, wl, got_laws)
+                }
+            } else {
+                return error("mod verify: missing laws attestation in pleb.sum for %s@%s", sm, sv)
+            }
+            checked = checked + 1
+        }
+    }
+    return io::print("all modules verified (" + checked.to_str() + " modules, h1 + laws OK)")
+}
+
+func mod_vendor() err {
+    root, pn, mp, pv, pd, vd, rep, le := load_root_manifest()
+    if le != noerr { return le }
+    root_lbl := if mp != "" { mp.clone() } else { pn.clone() }
+    selected, edges, me := mvs_resolve(root.clone(), root_lbl, &vd, &rep)
+    if me != noerr { return me }
+    vendor_dir := paths::join(root.clone(), "vendor")
+    mk         := tooling::create_dir_all(vendor_dir.clone())
+    if mk != noerr { return mk }
+    manifest_lines: list<str>
+    for sm in manifest::sort_strs(selected.keys()) {
+        sv_opt := selected.get(sm.clone())
+        if sv_opt.is_some {
+            sv := sv_opt.value
+            src_dir, de := ensure_cached(root.clone(), sm.clone(), sv.clone(), &rep)
+            if de != noerr { return de }
+            dst_dir := paths::join(vendor_dir.clone(), sm.clone())
+            if src_dir != dst_dir {
+                cp := copy_tree(src_dir, dst_dir)
+                if cp != noerr { return cp }
+            }
+            manifest_lines.push("# " + sm + " " + sv)
+        }
+    }
+    wm := tooling::write_lines(paths::join(vendor_dir, "modules.txt"), manifest_lines)
+    if wm != noerr { return wm }
+    return io::print("vendored " + selected.keys().len().to_str() + " modules into vendor/")
+}
+
+func mod_graph() err {
+    root, pn, mp, pv, pd, vd, rep, le := load_root_manifest()
+    if le != noerr { return le }
+    root_lbl := if mp != "" { mp.clone() } else { pn.clone() }
+    selected, edges, me := mvs_resolve(root, root_lbl, &vd, &rep)
+    if me != noerr { return me }
+    lines: list<str>
+    for e in edges { lines.push(e.0 + " " + e.1 + "@" + e.2) }
+    for line in manifest::sort_strs(lines) {
+        pe := io::print(line)
+        if pe != noerr { return pe }
+    }
+    return noerr
+}
+
+func mod_why(target_mod: str) err {
+    root, pn, mp, pv, pd, vd, rep, le := load_root_manifest()
+    if le != noerr { return le }
+    root_lbl := if mp != "" { mp.clone() } else { pn.clone() }
+    selected, edges, me := mvs_resolve(root, root_lbl.clone(), &vd, &rep)
+    if me != noerr { return me }
+    if !selected.get(target_mod.clone()).is_some {
+        return io::print("# " + target_mod + " (main module does not need module " + target_mod +
+                ")")
+    }
+    # BFS over module names (stripping @ver from edge parent) to find shortest path.
+    adj: map<str, list<str>>
+    for e in edges {
+        p_mod := e.0.split("@")[0].clone()
+        cur   := adj.get(p_mod.clone())
+        list_c: list<str>
+        if cur.is_some { list_c = cur.value }
+        list_c.push(e.1)
+        adj.put(p_mod, list_c)
+    }
+    parent_of: map<str, str>
+    visited: map<str, int>
+    visited.put(root_lbl.clone(), 1)
+    q     := [root_lbl.clone()]
+    found := false
+    for step := 0; step < 4096; step = step + 1 {
+        if q.len() == 0 { break }
+        u := q[0].clone()
+        q = q.slice(1, q.len())
+        if u == target_mod {
+            found = true
+            break
+        }
+        nbrs_opt := adj.get(u.clone())
+        if nbrs_opt.is_some {
+            nbrs := nbrs_opt.value
+            for v in manifest::sort_strs(nbrs) {
+                if !visited.get(v.clone()).is_some {
+                    visited.put(v.clone(), 1)
+                    parent_of.put(v.clone(), u.clone())
+                    q.push(v)
+                }
+            }
+        }
+    }
+    if !found { return io::print("# " + target_mod + " (no path found)") }
+    chain: list<str>
+    cur := target_mod.clone()
+    for step := 0; step < 256; step = step + 1 {
+        chain.push(cur.clone())
+        if cur == root_lbl { break }
+        p := parent_of.get(cur.clone())
+        if p.is_some { cur = p.value } else { break }
+    }
+    p1 := io::print("# " + target_mod)
+    if p1 != noerr { return p1 }
+    for i := chain.len() - 1; i >= 0; i = i - 1 {
+        pe := io::print(chain[i.clone()].clone())
+        if pe != noerr { return pe }
+    }
+    return noerr
+}
+
+func mod_command(arguments: list<str>) err {
+    if arguments.len() == 0 {
+        return error("usage: pleb mod <tidy|verify|vendor|graph|why <module>>")
+    }
+    sub := arguments[0].clone()
+    if sub == "tidy" && arguments.len() == 1 { return mod_tidy() }
+    if sub == "verify" && arguments.len() == 1 { return mod_verify() }
+    if sub == "vendor" && arguments.len() == 1 { return mod_vendor() }
+    if sub == "graph" && arguments.len() == 1 { return mod_graph() }
+    if sub == "why" && arguments.len() == 2 { return mod_why(arguments[1].clone()) }
+    return error("usage: pleb mod <tidy|verify|vendor|graph|why <module>>")
+}
