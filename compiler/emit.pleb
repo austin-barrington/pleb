@@ -10,7 +10,9 @@
 # Runtime routines take a left value in rdi:rsi and a right value in rdx:rcx
 # and return a value in rax:rdx. Every register except rbp, rsp and r15 may
 # change across a routine. r15 points at the globals page: the heap cursor
-# at +0, the heap limit at +8 and the initial stack pointer at +16.
+# at +0, the heap limit at +8 and the initial stack pointer at +16. On Linux
+# r15 points at the running thread's heap page instead, which holds the
+# address of the globals page at +16 (see thread_heap_routines).
 #
 # Static strings use the heap object layout: a refcount word (-1, never
 # freed), a length word and the bytes.
@@ -1125,7 +1127,8 @@ func intrinsic(asm: &mut Asm, dst: int, name: str, operands: list<int>, runtime:
         word(asm, rdx, &operands, 0)
         int_result(asm, dst, rdx)
     } else if name == "stack" {
-        x86::load(asm, rdx, r15, 16)
+        globals_page(asm, rdx, os.clone())
+        x86::load(asm, rdx, rdx, 16)
         int_result(asm, dst, rdx)
     } else if name == "arch" {
         x86::set(asm, rdx, 0)
@@ -1171,7 +1174,7 @@ func intrinsic(asm: &mut Asm, dst: int, name: str, operands: list<int>, runtime:
             x86::store(asm, rbp, payload_offset(dst), rdx)
         }
     } else if name == "globals" {
-        x86::move(asm, rdx, r15)
+        globals_page(asm, rdx, os.clone())
         int_result(asm, dst, rdx)
     } else if name == "call_cmp" {
         # operands: fn_addr, a_tag, a_pay, b_tag, b_pay, out_buf
@@ -1280,11 +1283,18 @@ func intrinsic(asm: &mut Asm, dst: int, name: str, operands: list<int>, runtime:
             x86::load(asm, r10, rsp, 8)
             x86::add_imm(asm, rsp, 16)
             x86::set(asm, rbp, 0)
+            # r15 is still the parent's until this returns.
+            x86::push(asm, r11)
+            x86::push(asm, r10)
+            x86::call(asm, "rt.heap.enter")
+            x86::pop(asm, r10)
+            x86::pop(asm, r11)
             x86::sub_imm(asm, rsp, 16)
             x86::push(asm, r10)
             x86::set(asm, rax, tag_int)
             x86::push(asm, rax)
             x86::call_reg(asm, r11)
+            x86::call(asm, "rt.heap.leave")
             x86::load(asm, rdi, rsp, 24)
             x86::test(asm, rdi, rdi)
             x86::branch(asm, cc_e, "rt.spawn.exit-" + uid.clone())
@@ -1554,13 +1564,15 @@ func startup(asm: &mut Asm, entry: str, os: str) {
     }
     x86::move(asm, r10, rsp)
     x86::push(asm, r10)
-    x86::set(asm, rcx, 4096)
+    x86::set(asm, rcx, 8192)
     mmap(asm, rcx, os.clone())
     x86::pop(asm, r10)
-    x86::move(asm, r15, rax)
     x86::test(asm, rax, rax)
     x86::branch(asm, cc_s, "rt.start-failed")
-    x86::store(asm, r15, 16, r10)
+    x86::store(asm, rax, 16, r10)
+    # The main thread's heap page follows the globals page.
+    x86::lea(asm, r15, rax, 4096)
+    x86::store(asm, r15, 16, rax)
     x86::sub_imm(asm, rsp, 16)
     x86::call(asm, entry)
     x86::load(asm, rdi, rsp, 8)
@@ -1770,7 +1782,282 @@ func heap_unlock(asm: &mut Asm) {
     x86::store(asm, r15, 24, r11)
 }
 
+# Loads the address of the globals page.
+func globals_page(asm: &mut Asm, reg: int, os: str) {
+    if os == "linux" { x86::load(asm, reg, r15, 16) } else { x86::move(asm, reg, r15) }
+}
+
+# Linux gives each thread a heap of its own in front of the shared one, so
+# that threads rarely meet at the heap lock. A thread's heap page holds:
+#
+#   +0, +8        the cursor and limit of its current 64 KiB chunk
+#   +16           the address of the globals page
+#   +24           the next page in the list of pages without a thread
+#   +64 + 32 * c  for size class c up to 12 (4096 bytes): a list of free
+#                 blocks and its length, then a second list, full or empty,
+#                 and its length
+#
+# Blocks go to the heap of the thread that frees them, whichever allocated
+# them. A thread that frees more than it allocates passes full lists to the
+# shared heap, 64 blocks at a time, and one that allocates more takes them
+# from there. So memory can't pile up in one thread while another asks the
+# system for more, and each trip to the shared heap pays for 64 blocks.
+#
+# In a free block, word 0 links to the next block. The first block of a list
+# in the shared heap has the next list in word 1 and its length in word 2.
+# The heads of those lists are at [globals + 64 + 8 * c]; for larger classes
+# the same place holds a plain free list. [globals + 1024] heads the list of
+# heap pages that ended threads left, contents included, for new ones.
+func thread_heap_routines(asm: &mut Asm) {
+    # Takes the heap lock of the globals page in r9. Changes only r11.
+    x86::label(asm, "rt.heap.lock")
+    x86::set(asm, r11, 1)
+    x86::xchg_mem(asm, r11, r9, 24)
+    x86::test(asm, r11, r11)
+    x86::branch(asm, cc_e, "rt.heap.locked")
+    # Whoever holds it may be waiting for a processor: offer ours.
+    x86::push(asm, rax)
+    x86::push(asm, rcx)
+    x86::set(asm, rax, 24)
+    x86::syscall(asm)
+    x86::pop(asm, rcx)
+    x86::pop(asm, rax)
+    x86::jump(asm, "rt.heap.lock")
+    x86::label(asm, "rt.heap.locked")
+    x86::ret(asm)
+
+    x86::label(asm, "rt.heap.unlock")
+    x86::set(asm, r11, 0)
+    x86::store(asm, r9, 24, r11)
+    x86::ret(asm)
+
+    # Returns rdi new bytes in rax. Needs the lock, and globals in r9.
+    x86::label(asm, "rt.heap.shared")
+    x86::load(asm, rax, r9, 0)
+    x86::move(asm, rdx, rax)
+    x86::add(asm, rdx, rdi)
+    x86::load(asm, r11, r9, 8)
+    x86::cmp(asm, rdx, r11)
+    x86::branch(asm, cc_a, "rt.heap.grow")
+    x86::store(asm, r9, 0, rdx)
+    x86::ret(asm)
+    x86::label(asm, "rt.heap.grow")
+    x86::set(asm, rsi, 67108864)
+    x86::cmp(asm, rdi, rsi)
+    x86::branch(asm, cc_be, "rt.heap.map")
+    x86::move(asm, rsi, rdi)
+    x86::label(asm, "rt.heap.map")
+    x86::push(asm, rdi)
+    x86::push(asm, rsi)
+    x86::push(asm, r9)
+    mmap(asm, rsi, "linux")
+    x86::pop(asm, r9)
+    x86::pop(asm, rsi)
+    x86::pop(asm, rdi)
+    x86::test(asm, rax, rax)
+    x86::branch(asm, cc_s, "rt.heap.failed")
+    x86::move(asm, rdx, rax)
+    x86::add(asm, rdx, rdi)
+    x86::store(asm, r9, 0, rdx)
+    x86::move(asm, rdx, rax)
+    x86::add(asm, rdx, rsi)
+    x86::store(asm, r9, 8, rdx)
+    x86::ret(asm)
+    x86::label(asm, "rt.heap.failed")
+    x86::call(asm, "rt.heap.unlock")
+    fault_with(asm, "rt.m.memory")
+
+    # Gives a new thread its heap page. r15 is the page of its parent.
+    x86::label(asm, "rt.heap.enter")
+    x86::load(asm, r9, r15, 16)
+    x86::call(asm, "rt.heap.lock")
+    x86::load(asm, rax, r9, 1024)
+    x86::test(asm, rax, rax)
+    x86::branch(asm, cc_e, "rt.heap.enter.new")
+    x86::load(asm, rdx, rax, 24)
+    x86::store(asm, r9, 1024, rdx)
+    x86::call(asm, "rt.heap.unlock")
+    x86::move(asm, r15, rax)
+    x86::ret(asm)
+    x86::label(asm, "rt.heap.enter.new")
+    x86::set(asm, rdi, 4096)
+    x86::call(asm, "rt.heap.shared")
+    x86::call(asm, "rt.heap.unlock")
+    # Memory in the shared heap that was never handed out is still zero.
+    x86::store(asm, rax, 16, r9)
+    x86::move(asm, r15, rax)
+    x86::ret(asm)
+
+    # Leaves the page of a thread that ends to one that starts.
+    x86::label(asm, "rt.heap.leave")
+    x86::load(asm, r9, r15, 16)
+    x86::call(asm, "rt.heap.lock")
+    x86::load(asm, rdx, r9, 1024)
+    x86::store(asm, r15, 24, rdx)
+    x86::store(asm, r9, 1024, r15)
+    x86::call(asm, "rt.heap.unlock")
+    x86::ret(asm)
+
+    x86::label(asm, "rt.alloc")
+    x86::cmp_imm(asm, rdi, 1)
+    x86::branch(asm, cc_ge, "rt.alloc.sized")
+    x86::set(asm, rdi, 1)
+    x86::label(asm, "rt.alloc.sized")
+    size_class(asm, rdi)
+    x86::cmp_imm(asm, rcx, 12)
+    x86::branch(asm, cc_g, "rt.alloc.large")
+    # r8 = this thread's lists for the class
+    x86::move(asm, r9, rcx)
+    x86::shift_left_imm(asm, r9, 5)
+    x86::lea(asm, r8, r15, 64)
+    x86::add(asm, r8, r9)
+    x86::load(asm, rax, r8, 0)
+    x86::test(asm, rax, rax)
+    x86::branch(asm, cc_e, "rt.alloc.second")
+    x86::label(asm, "rt.alloc.take")
+    x86::load(asm, rdx, rax, 0)
+    x86::store(asm, r8, 0, rdx)
+    x86::load(asm, rdx, r8, 8)
+    x86::sub_imm(asm, rdx, 1)
+    x86::store(asm, r8, 8, rdx)
+    x86::ret(asm)
+    x86::label(asm, "rt.alloc.second")
+    x86::load(asm, rax, r8, 16)
+    x86::test(asm, rax, rax)
+    x86::branch(asm, cc_e, "rt.alloc.bump")
+    x86::load(asm, rdx, r8, 24)
+    x86::store(asm, r8, 8, rdx)
+    x86::set(asm, rdx, 0)
+    x86::store(asm, r8, 16, rdx)
+    x86::store(asm, r8, 24, rdx)
+    x86::jump(asm, "rt.alloc.take")
+    x86::label(asm, "rt.alloc.bump")
+    # Look for a list in the shared heap, without the lock at first.
+    x86::load(asm, r9, r15, 16)
+    x86::move(asm, r10, rcx)
+    x86::shift_left_imm(asm, r10, 3)
+    x86::add(asm, r10, r9)
+    x86::load(asm, rax, r10, 64)
+    x86::test(asm, rax, rax)
+    x86::branch(asm, cc_e, "rt.alloc.chunk")
+    x86::call(asm, "rt.heap.lock")
+    x86::load(asm, rax, r10, 64)
+    x86::test(asm, rax, rax)
+    x86::branch(asm, cc_e, "rt.alloc.missed")
+    x86::load(asm, rdx, rax, 8)
+    x86::store(asm, r10, 64, rdx)
+    x86::call(asm, "rt.heap.unlock")
+    x86::load(asm, rdx, rax, 16)
+    x86::store(asm, r8, 8, rdx)
+    x86::jump(asm, "rt.alloc.take")
+    x86::label(asm, "rt.alloc.missed")
+    x86::call(asm, "rt.heap.unlock")
+    x86::label(asm, "rt.alloc.chunk")
+    x86::set(asm, rdi, 1)
+    x86::shift_left(asm, rdi)
+    x86::load(asm, rax, r15, 0)
+    x86::move(asm, rdx, rax)
+    x86::add(asm, rdx, rdi)
+    x86::load(asm, r8, r15, 8)
+    x86::cmp(asm, rdx, r8)
+    x86::branch(asm, cc_a, "rt.alloc.new-chunk")
+    x86::store(asm, r15, 0, rdx)
+    x86::ret(asm)
+    x86::label(asm, "rt.alloc.new-chunk")
+    x86::push(asm, rcx)
+    x86::call(asm, "rt.heap.lock")
+    x86::set(asm, rdi, 65536)
+    x86::call(asm, "rt.heap.shared")
+    x86::call(asm, "rt.heap.unlock")
+    x86::pop(asm, rcx)
+    x86::store(asm, r15, 0, rax)
+    x86::add_imm(asm, rax, 65536)
+    x86::store(asm, r15, 8, rax)
+    x86::jump(asm, "rt.alloc.chunk")
+    x86::label(asm, "rt.alloc.large")
+    x86::load(asm, r9, r15, 16)
+    x86::lea(asm, r8, r9, 64)
+    x86::move(asm, r10, rcx)
+    x86::shift_left_imm(asm, r10, 3)
+    x86::add(asm, r8, r10)
+    x86::call(asm, "rt.heap.lock")
+    x86::load(asm, rax, r8, 0)
+    x86::test(asm, rax, rax)
+    x86::branch(asm, cc_e, "rt.alloc.large.new")
+    x86::load(asm, rdx, rax, 0)
+    x86::store(asm, r8, 0, rdx)
+    x86::call(asm, "rt.heap.unlock")
+    x86::ret(asm)
+    x86::label(asm, "rt.alloc.large.new")
+    x86::set(asm, rdi, 1)
+    x86::shift_left(asm, rdi)
+    x86::call(asm, "rt.heap.shared")
+    x86::call(asm, "rt.heap.unlock")
+    x86::ret(asm)
+
+    x86::label(asm, "rt.free")
+    if checked_storage == 1 {
+        x86::set(asm, rax, 0)
+        x86::store(asm, rdi, 0, rax)
+        x86::ret(asm)
+    }
+    size_class(asm, rsi)
+    x86::cmp_imm(asm, rcx, 12)
+    x86::branch(asm, cc_g, "rt.free.large")
+    x86::move(asm, rsi, rcx)
+    x86::shift_left_imm(asm, rsi, 5)
+    x86::lea(asm, r8, r15, 64)
+    x86::add(asm, r8, rsi)
+    x86::load(asm, rax, r8, 8)
+    x86::cmp_imm(asm, rax, 64)
+    x86::branch(asm, cc_ge, "rt.free.full")
+    x86::label(asm, "rt.free.put")
+    x86::load(asm, rsi, r8, 0)
+    x86::store(asm, rdi, 0, rsi)
+    x86::store(asm, r8, 0, rdi)
+    x86::add_imm(asm, rax, 1)
+    x86::store(asm, r8, 8, rax)
+    x86::ret(asm)
+    x86::label(asm, "rt.free.full")
+    x86::load(asm, rax, r8, 16)
+    x86::test(asm, rax, rax)
+    x86::branch(asm, cc_e, "rt.free.keep")
+    # Both lists are full: the second goes to the shared heap.
+    x86::load(asm, rsi, r8, 24)
+    x86::store(asm, rax, 16, rsi)
+    x86::load(asm, r9, r15, 16)
+    x86::shift_left_imm(asm, rcx, 3)
+    x86::add(asm, rcx, r9)
+    x86::call(asm, "rt.heap.lock")
+    x86::load(asm, rsi, rcx, 64)
+    x86::store(asm, rax, 8, rsi)
+    x86::store(asm, rcx, 64, rax)
+    x86::call(asm, "rt.heap.unlock")
+    x86::label(asm, "rt.free.keep")
+    x86::load(asm, rsi, r8, 0)
+    x86::store(asm, r8, 16, rsi)
+    x86::load(asm, rsi, r8, 8)
+    x86::store(asm, r8, 24, rsi)
+    x86::set(asm, rax, 0)
+    x86::store(asm, r8, 0, rax)
+    x86::jump(asm, "rt.free.put")
+    x86::label(asm, "rt.free.large")
+    x86::load(asm, r9, r15, 16)
+    x86::shift_left_imm(asm, rcx, 3)
+    x86::add(asm, rcx, r9)
+    x86::call(asm, "rt.heap.lock")
+    x86::load(asm, rsi, rcx, 64)
+    x86::store(asm, rdi, 0, rsi)
+    x86::store(asm, rcx, 64, rdi)
+    x86::call(asm, "rt.heap.unlock")
+    x86::ret(asm)
+}
+
 func alloc_routine(asm: &mut Asm, os: str) {
+    if os == "linux" {
+        thread_heap_routines(asm)
+        return
+    }
     x86::label(asm, "rt.alloc")
     heap_lock(asm, "alloc")
     x86::cmp_imm(asm, rdi, 1)
