@@ -438,6 +438,50 @@ func main() err {
             "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
     testing::assert_eq_bytes(&mut t, "x25519 symmetric", &s1, &s2)
 
+    # RFC 7748 Section 5.2: both vectors (the second point has its top bit set), and 1,000 iterations
+    xk1, e_xk1 := hex::decode("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+    testing::assert_true(&mut t, "x25519 xk1", e_xk1 == noerr)
+    xu1, e_xu1 := hex::decode("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+    testing::assert_true(&mut t, "x25519 xu1", e_xu1 == noerr)
+    xo1, e_xo1 := ed25519::x25519(&xk1, &xu1)
+    testing::assert_true(&mut t, "x25519 rfc7748 5.2 #1", e_xo1 == noerr)
+    testing::assert_eq_str(&mut t, "x25519 rfc7748 5.2 #1 out", hex::encode(&xo1),
+            "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+    xk2, e_xk2 := hex::decode("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d")
+    testing::assert_true(&mut t, "x25519 xk2", e_xk2 == noerr)
+    xu2, e_xu2 := hex::decode("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493")
+    testing::assert_true(&mut t, "x25519 xu2", e_xu2 == noerr)
+    xo2, e_xo2 := ed25519::x25519(&xk2, &xu2)
+    testing::assert_true(&mut t, "x25519 rfc7748 5.2 #2", e_xo2 == noerr)
+    testing::assert_eq_str(&mut t, "x25519 rfc7748 5.2 #2 out", hex::encode(&xo2),
+            "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957")
+    xik, e_xik := hex::decode("0900000000000000000000000000000000000000000000000000000000000000")
+    testing::assert_true(&mut t, "x25519 xik", e_xik == noerr)
+    xiu := xik.clone()
+    for i := 0; i < 1000; i = i + 1 {
+        xir, e_xir := ed25519::x25519(&xik, &xiu)
+        if e_xir != noerr { return e_xir }
+        xiu = xik
+        xik = xir
+    }
+    testing::assert_eq_str(&mut t, "x25519 rfc7748 iterated", hex::encode(&xik),
+            "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51")
+    # p + 9 is another way to write the base point; 0, 1, p - 1 and p have a small order
+    xnine, e_xnine := hex::decode("f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+    testing::assert_true(&mut t, "x25519 xnine", e_xnine == noerr)
+    xn, e_xn := ed25519::x25519(&xa_priv, &xnine)
+    testing::assert_true(&mut t, "x25519 point above p", e_xn == noerr)
+    testing::assert_eq_bytes(&mut t, "x25519 point above p out", &xn, &xa_pub)
+    for low in ["0000000000000000000000000000000000000000000000000000000000000000",
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"] {
+        xlow, e_xlow := hex::decode(low)
+        if e_xlow != noerr { return e_xlow }
+        xz, e_xzero := ed25519::x25519(&xa_priv, &xlow)
+        testing::assert_true(&mut t, "x25519 small order rejected", e_xzero != noerr && xz.len() == 0)
+    }
+
     # RFC 8032 Section 7.1 Ed25519 Test 1 (empty message)
     ed_seed, e_eds := hex::decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
     testing::assert_true(&mut t, "ed25519 seed hex", e_eds == noerr)
