@@ -164,7 +164,7 @@ func parse_host_port(addr: str) (str, int, err) {
 func listen_tcp(host: str, port: int) (TcpListener, err) {
     empty := TcpListener{fd: -1, host: host.clone(), port: 0, closed: true}
     if !valid_bind_port(port.clone()) { return empty, error("net: port out of range 0..65535") }
-    fd, actual_port, problem := net::tcp_listen(host.clone(), port, clamp_backlog(128))
+    fd, actual_port, problem := net::tcp_listen(host.clone(), port, clamp_backlog(4096))
     if problem != noerr { return empty, problem }
     return TcpListener{fd: fd, host: host, port: actual_port, closed: false}, noerr
 }
@@ -192,6 +192,16 @@ func dial_tcp(host: str, port: int) (TcpConn, err) {
     empty := TcpConn{fd: -1, peer_host: host.clone(), peer_port: port.clone(), closed: true}
     if !valid_dial_port(port.clone()) { return empty, error("net: dial port must be 1..65535") }
     fd, problem := net::tcp_connect(host.clone(), port.clone())
+    if problem != noerr { return empty, problem }
+    return TcpConn{fd: fd, peer_host: host, peer_port: port, closed: false}, noerr
+}
+
+# Connects to a remote TCP server at host:port, waiting at most timeout_ms milliseconds for it to answer.
+func dial_tcp_within(host: str, port: int, timeout_ms: int) (TcpConn, err) {
+    empty := TcpConn{fd: -1, peer_host: host.clone(), peer_port: port.clone(), closed: true}
+    if !valid_dial_port(port.clone()) { return empty, error("net: dial port must be 1..65535") }
+    if timeout_ms < 1 { return empty, error("net: dial timeout must be at least 1 ms") }
+    fd, problem := net::tcp_connect_within(host.clone(), port.clone(), timeout_ms)
     if problem != noerr { return empty, problem }
     return TcpConn{fd: fd, peer_host: host, peer_port: port, closed: false}, noerr
 }

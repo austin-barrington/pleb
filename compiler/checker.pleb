@@ -755,6 +755,7 @@ func exports(name: str) list<(str, str)> {
         rows = [("tcp_listen", "func(str, int, int) (int, int, err)"),
                 ("tcp_accept", "func(int) (int, str, int, err)"),
                 ("tcp_connect", "func(str, int) (int, err)"),
+                ("tcp_connect_within", "func(str, int, int) (int, err)"),
                 ("udp_bind", "func(str, int) (int, int, err)"),
                 ("udp_send_to", "func(int, str, int, list<byte>) (int, err)"),
                 ("udp_recv_from", "func(int, int) (list<byte>, str, int, err)"),
