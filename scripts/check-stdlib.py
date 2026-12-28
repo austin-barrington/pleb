@@ -298,6 +298,7 @@ import std/encoding/csv
 import std/encoding/hex
 import std/encoding/json
 import std/encoding/toml
+import std/math/bits
 import std/os
 import std/path
 import std/str
@@ -402,6 +403,52 @@ func main() err {
     ctamp[5] = 0x00
     cbad, e_cb := chacha20::open(&ckey, &cnonce, &ctamp, &caad)
     testing::assert_true(&mut t, "chacha20 tamper rejected", e_cb != noerr)
+
+    # Every length from 0 to 200, so that all block edges come up: SHA-256 over all sealed messages
+    csum: list<byte>
+    for n := 0; n <= 200; n = n + 1 {
+        cp: list<byte>
+        for i := 0; i < n; i = i + 1 { cp.push(bits::low_byte(i.clone() * 7 + n)) }
+        ca: list<byte>
+        for i := 0; i < n % 37; i = i + 1 { ca.push(bits::low_byte(i.clone() + n)) }
+        cs, e_cs2 := chacha20::seal(&ckey, &cnonce, &cp, &ca)
+        if e_cs2 != noerr { return e_cs2 }
+        cback, e_cback := chacha20::open(&ckey, &cnonce, &cs, &ca)
+        if e_cback != noerr { return e_cback }
+        testing::assert_eq_bytes(&mut t, "chacha20-poly1305 length roundtrip", &cback, &cp)
+        at := n.clone() / 2
+        cs[at.clone()] = bits::low_byte(bits::bit_xor(bits::byte_to_int(cs[at.clone()].clone()), 128))
+        cflip, e_cflip := chacha20::open(&ckey, &cnonce, &cs, &ca)
+        testing::assert_true(&mut t, "chacha20-poly1305 flipped bit rejected",
+                e_cflip != noerr && cflip.len() == 0)
+        cs[at.clone()] = bits::low_byte(bits::bit_xor(bits::byte_to_int(cs[at.clone()].clone()), 128))
+        for b in cs { csum.push(b) }
+    }
+    csumh := sha256::sum(&csum)
+    testing::assert_eq_str(&mut t, "chacha20-poly1305 all lengths", hex::encode(&csumh),
+            "a185c84d6f1fc9407e93cebeb1be6429bfec0f7fec5a561e596b9f75b5bbe2ec")
+    cw0 := chacha20::chacha20_block(&ckey, 0, &cnonce)
+    cw1 := chacha20::chacha20_block(&ckey, 4294967296, &cnonce)
+    testing::assert_eq_bytes(&mut t, "chacha20 counter is 32 bits", &cw1, &cw0)
+
+    # Poly1305 at the edges of its arithmetic: RFC 8439 A.3 #7 to #11, then a wrapping sum and all-ones keys and messages
+    for v in [["0100000000000000000000000000000000000000000000000000000000000000", "fffffffffffffffffffffffffffffffff0ffffffffffffffffffffffffffffff11000000000000000000000000000000", "05000000000000000000000000000000"],
+            ["0100000000000000000000000000000000000000000000000000000000000000", "fffffffffffffffffffffffffffffffffbfefefefefefefefefefefefefefefe01010101010101010101010101010101", "00000000000000000000000000000000"],
+            ["0200000000000000000000000000000000000000000000000000000000000000", "fdffffffffffffffffffffffffffffff", "faffffffffffffffffffffffffffffff"],
+            ["0100000000000000040000000000000000000000000000000000000000000000", "e33594d7505e43b900000000000000003394d7505e4379cd01000000000000000000000000000000000000000000000001000000000000000000000000000000", "14000000000000005500000000000000"],
+            ["0100000000000000040000000000000000000000000000000000000000000000", "e33594d7505e43b900000000000000003394d7505e4379cd010000000000000000000000000000000000000000000000", "13000000000000000000000000000000"],
+            ["02000000000000000000000000000000ffffffffffffffffffffffffffffffff", "02000000000000000000000000000000", "03000000000000000000000000000000"],
+            ["ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "900fe32bc15fa8d7bca8efe4c7e37eb1"],
+            ["ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "ffffffffffffffffffffffffffffffffff", "7cfe7ff768f81f2763f8bf565df85f86"],
+            ["ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "", "ffffffffffffffffffffffffffffffff"]] {
+        pk, e_pk := hex::decode(v[0].clone())
+        if e_pk != noerr { return e_pk }
+        pm, e_pm := hex::decode(v[1].clone())
+        if e_pm != noerr { return e_pm }
+        ptag, e_ptag := chacha20::poly1305(&pk, &pm)
+        if e_ptag != noerr { return e_ptag }
+        testing::assert_eq_str(&mut t, "poly1305 edges", hex::encode(&ptag), v[2].clone())
+    }
 
     # RFC 7748 Section 6.1 X25519
     xa_priv, e_xa := hex::decode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
