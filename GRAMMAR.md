@@ -10,7 +10,7 @@ UPPER_IDENT  = [A-Z][a-zA-Z0-9_]*
 INT          = digit+ | "0x" hexdigit+
 FLOAT        = digit+ "." digit+ (exp?) | "." digit+ (exp?)
 exp          = ("e"|"E") ("+"|"-")? digit+
-STR          = '"' char* '"'          # no escapes except \" and \\
+STR          = '"' char* '"'          # escapes: \", \\, \n, \r, \t
 BYTE         = "0x" hexdigit* hexdigit
 KEYWORD      = one of: func if else for return import type law
                proof auto struct choice const break continue in

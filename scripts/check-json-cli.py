@@ -72,7 +72,7 @@ def check_errors(pleb: Path, tmp: Path) -> None:
             'func take(s: str) {}\n\nfunc main() err {\n    x := "hi"\n    take(x)\n    take(x)\n    return noerr\n}\n'
         ),
         "E302": (
-            'func main() err {\n    s := "a\\nb"\n    return noerr\n}\n'
+            'func main() err {\n    s := "a\\qb"\n    return noerr\n}\n'
         ),
     }
     for want_code, src in cases.items():

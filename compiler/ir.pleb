@@ -35,6 +35,8 @@
 #   is_some dst src                    retag   dst tag src
 #   raw     dst text=intrinsic slots=word arguments
 
+import std/str
+
 import defaults
 import signatures
 
@@ -276,8 +278,8 @@ func hex_value(text: str) int {
     return value
 }
 
-# Decode a string literal's text, which keeps its quotes and the two escapes
-# the lexer accepts, \\ and \".
+# Decode a string literal's text, which keeps its quotes and the escapes
+# the lexer accepts: \\, \", \n, \r, and \t.
 func string_text(literal: str) str {
     inner := literal.slice(1, literal.len() - 1)
     if !inner.contains("\\") { return inner }
@@ -288,7 +290,19 @@ func string_text(literal: str) str {
             escaped = true
             continue
         }
-        escaped = false
+        if escaped {
+            escaped = false
+            if piece == "n" {
+                text = text + str::newline()
+            } else if piece == "r" {
+                text = text + str::cr()
+            } else if piece == "t" {
+                text = text + str::tab()
+            } else {
+                text = text + piece
+            }
+            continue
+        }
         text = text + piece
     }
     return text
