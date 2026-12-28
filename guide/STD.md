@@ -1,6 +1,6 @@
 # The standard library
 
-`std` is the entire standard library. It is written in Pleb, uses bootstrap host primitives for operating-system calls and scalar codecs, is checked by the same compiler, and small enough to read in an afternoon.
+`std/*` ships 56 bundled zero-dependency modules written in Pleb (`317` Lean-replayed laws), checked by the same compiler. Browse the complete 56-module API reference and Verified Law Badges at [`/pkg/`](https://pleblang.github.io/pleb/pkg/) or inspect any module locally with `pleb doc --std`. The tables below summarize the prelude and core foundational primitives.
 
 ## `std` — prelude
 
@@ -21,8 +21,8 @@ Available in every file without import.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `print` | `print(str) err` | write to stdout, newline-terminated |
-| `eprint` | `print(str) err` | write to stderr |
+| `print` | `print(s: str) err` | write to stdout, newline-terminated |
+| `eprint` | `eprint(s: str) err` | write to stderr |
 | `input` | `() (str, err)` | read one line from stdin |
 | `read_file` | `(str) (str, err)` | read a whole file |
 | `write_file` | `(str, str) err` | write a file (create or truncate) |
@@ -55,19 +55,19 @@ Available in every file without import.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `push` | `xs.push(v T)` | append; moves `v` in |
+| `push` | `xs.push(v: T)` | append; moves `v` in |
 | `pop` | `xs.pop() opt<T>` | remove and return last; `opt.none` if empty |
 | `head` | `xs.head() opt<T>` | first element, no removal |
 | `len` | `xs.len() int` | number of elements |
-| `get` | `xs.get(i int) opt<T>` | index with bounds check |
-| `contains` | `xs.contains(v T) bool` | membership (uses `==`) |
-| `slice` | `xs.slice(a int, b int) list<T>` | copy of `xs[a:b]` |
-| `map` | `xs.map(f func(T) U) list<U>` | transform each element |
-| `filter` | `xs.filter(p func(T) bool) list<T>` | keep elements where `p` is true |
-| `reduce` | `xs.reduce(z U, f func(U, T) U) U` | fold |
+| `get` | `xs.get(i: int) opt<T>` | index with bounds check |
+| `contains` | `xs.contains(v: T) bool` | membership (uses `==`) |
+| `slice` | `xs.slice(a: int, b: int) list<T>` | copy of `xs[a:b]` |
+| `map` | `xs.map(f: func(T) U) list<U>` | transform each element |
+| `filter` | `xs.filter(p: func(T) bool) list<T>` | keep elements where `p` is true |
+| `reduce` | `xs.reduce(z: U, f: func(U, T) U) U` | fold |
 | `sum` | `xs.sum() int` | sum of elements (compiler builtin; exempt from E106/E209) |
 | `reverse` | `xs.reverse()` | in-place reversal |
-| `sort` | `xs.sort(f func(T, T) int) err` | stable in-place sort with a consistent comparator |
+| `sort` | `xs.sort(f: func(T, T) int) err` | stable in-place sort with a consistent comparator |
 | `sort_ints` | `list::sort_ints(list<int>) list<int>` | stable sort using ascending integer order |
 | `clone` | `xs.clone() list<T>` | deep copy (requires `T.clone`) |
 
@@ -167,7 +167,7 @@ Channels are the only sharing primitive. See GUIDE.md §Concurrency.
 | `hash_bytes` | `(list<byte>) int` | universal hash of a byte sequence |
 
 Hashes are stable within a single process run, not across runs.
-Hashes are not cryptographic. For that, use `std/hash/sha256` (a submodule, on the roadmap).
+Hashes in `std/hash` are not cryptographic; for cryptographic hashing and AEAD/signatures, use `std/crypto/{sha256,sha512,hmac,aes,chacha20,ed25519}`.
 
 ## `std/json`
 
@@ -219,4 +219,4 @@ Other programs import it with `import mathx/fib` (module path = directory + file
 
 Dependency paths are relative to the declaring manifest and may identify a package directory or a single `.pleb` file. `import utility/math` loads `math.pleb` in that package, then `math::add(1, 2)` calls an exported function. The resolver searches the local package and `PLEB_PATH` for imports without a manifest entry. Separate paths in `PLEB_PATH` with the platform's path-list separator.
 
-The bootstrap module interface exports named functions over primitives and concrete containers. Structs and choices are local to their source module.
+Functions, structs, choices, type aliases, and constants declared at top level are exported across modules (`module::Name` / `module::fn(...)`). For transitive multi-module dependency management with Minimal Version Selection and `pleb.sum` (`h1:` + `laws:` attestations), use `pleb init <module-path>`, `pleb get`, and `pleb mod tidy`.

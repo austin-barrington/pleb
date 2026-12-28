@@ -1,10 +1,14 @@
-# R10 soundness audit: review guide
+# Soundness Audit & Verification Guide
 
-This guide is for the independent reviewer of the R10 soundness gate (step 7 of [R10_SOUNDNESS.md](../R10_SOUNDNESS.md)). It says what is claimed, what proves each claim, what is trusted, and where the proofs stop. The gaps listed in [Where the proofs stop](#where-the-proofs-stop) are the most useful places to look.
+This guide documents the formal verification perimeter of the self-hosted Pleb compiler: what is claimed, what proves each claim, what is trusted, and where the formal proofs stop. The gaps listed in [Where the proofs stop](#where-the-proofs-stop) are the primary places for independent reviewers to inspect.
 
-## The revision
+## Current `v1.0` Verification Summary (`v1.0.0-rc.3`)
 
-Review the commit tagged `r10-audit-1` on the `R10-soundness` branch. It is the commit that adds this guide. Findings should name a file and line at that commit. Fixes land on later commits, so line numbers in the guide may move after the audit starts.
+Originally written at the `r10-audit-1` milestone and updated through `R11` and `v1.0`:
+
+- **Lean `4.34.0` + Bend compiler soundness theorems:** **77/77** Lean theorems verified mechanically to depend strictly on `[propext, Classical.choice, Quot.sound]` ([check-proofs.sh](check-proofs.sh)), plus **7/7** Bend dual checks.
+- **Lean `4.34.0` law certificate replay:** **387/387** accepted laws across **81** certificates replayed from scratch by [KernelCheck.lean](proofs/KernelCheck.lean) (`50` invalid proofs rejected with zero certificate; **3/3** broken-kernel mutations caught by [test-broken-kernel.py](test-broken-kernel.py)).
+- **Anti-drift & differential gates:** **99/99** cited compiler spans SHA-256 locked ([check-citations.py](check-citations.py)), **55/55** bounded worklist loops audited ([check-s3-budgets.py](check-s3-budgets.py)), and **1,200/1,200** generated CFG programs cross-checked against [VerifyOwnershipOracle.lean](proofs/VerifyOwnershipOracle.lean) (`0` soundness bugs, `0` precision diffs).
 
 ## What is claimed
 
@@ -14,7 +18,7 @@ Review the commit tagged `r10-audit-1` on the `R10-soundness` branch. It is the 
 - **S2 (proofs).** Every law the checker accepts is valid: it holds for every closed instance, under the defined functions' meaning.
 - **S3 (decidability).** Checking terminates on every input. A check that can't finish rejects with E203 and never accepts.
 
-Scope: the self-hosted compiler in `compiler/`, building for Linux x86-64 and Linux ARM64 (`linux-aarch64`) with the per-function backend (`compiler/emit.pleb`, `compiler/emit_a64.pleb`). The macOS action backend (`compiler/lower.pleb`, `compiler/runtime_entry.pleb`) and the Rust seed (`src/`, kept only as the pinned external Stage 0 bootstrap `b3a81b32`) are out of scope.
+Scope: the self-hosted compiler in `compiler/`, building with the per-function native backend (`compiler/emit.pleb` for x86-64, `compiler/emit_a64.pleb` for AArch64; ELF64, PE32+, and Mach-O64 containers). The historical Stage 0 bootstrap seed (`b3a81b32`, retired in Phase 6) is out of scope; the compiler now bootstraps strictly self-hosted (`Stage 2 == Stage 3` byte-identical) in public CI.
 
 ## How each claim is argued
 
@@ -40,9 +44,9 @@ Bend ([ownership-flow.bend](proofs/ownership-flow.bend)) restates the core of `s
 1. [KernelRules.lean](proofs/KernelRules.lean) gives a big-step semantics of the loop-free fragment (`Ev`, `Run`) and defines validity (`ValidLaw`). Each rule of `compiler/proofs.pleb` gets a soundness theorem, and `law_valid` turns a closed proof into validity. The header lists where the model and the kernel differ.
 2. `pleb check --certificates` prints, for a module whose laws all pass, the module as the kernel read it. It prints nothing for a rejected module.
 3. [KernelCheck.lean](proofs/KernelCheck.lean) reads each certificate and checks every law again from its source and proof. `red_sound` covers reduction, `chk_sound` covers proof scripts, and `checkLaws_sound` proves that every law it accepts is a `ValidLaw` of the program.
-4. In CI, [emit-certificates.py](emit-certificates.py) emits a certificate for every law in the standard library, both bootstrap corpora, the 10 valid proof modules from `check-conformance.py`, and the valid law fixtures in `compiler/check-native.sh` (`assignment-order.pleb`): **33 laws in 23 modules**. It also checks that the 50 invalid proofs are rejected with no certificate. [replay-certificates.sh](replay-certificates.sh) replays every certificate in Lean 4.34.0 and checks that the replayed count matches.
+4. In CI, [emit-certificates.py](emit-certificates.py) emits a certificate for every accepted law across the standard library (`317` laws across `56` modules), compiler/package-manager invariants (`mvs_laws.pleb`), flagship apps, conformance proof modules, and native fixtures: **387 laws in 81 modules** (up from 33 laws in 23 modules at `r10-audit-1`). It also checks that the 50 invalid proofs are rejected with no certificate. [replay-certificates.sh](replay-certificates.sh) replays every certificate in Lean 4.34.0 and checks that both the replayed count and sorted law names match.
 
-So for a certified law, S2 rests on KernelRules' semantics and on the reading in `build`, not on `compiler/proofs.pleb`. A kernel bug that accepts a false law in a checked module fails the replay; step 6 in R10_SOUNDNESS.md shows this with a deliberately broken rule.
+So for a certified law, S2 rests on KernelRules' semantics and on the reading in `build`, not on `compiler/proofs.pleb`. A kernel bug that accepts a false law in a checked module fails the replay; [test-broken-kernel.py](test-broken-kernel.py) verifies this continuously against three injected kernel mutations (`int-lt-as-le`, `case-binder-shadows-const`, `close-check-accepts-false`).
 
 S2.1 (unique normal forms) is proved for the kernel itself: `intern_spec` and `ids_faithful` show that its terms are canonical, and `rep_unique` and `proves_unique` show that any two derivations for one expression agree in meaning.
 
@@ -52,7 +56,7 @@ Every capped loop in `ownership.pleb`, `control.pleb` and `proofs.pleb` reports 
 
 ## What is trusted
 
-- **Lean 4.34.0 and its kernel.** Every Lean file sets `warningAsError`, so a `sorry` fails the check. The main theorems are followed by `#print axioms`, which lists only a subset of `propext`, `Classical.choice` and `Quot.sound`. Both `replay-certificates.sh` and [check-proofs.sh](check-proofs.sh) mechanically assert every `#print axioms` output uses only those axioms (63 theorems verified across all models).
+- **Lean 4.34.0 and its kernel.** Every Lean file sets `warningAsError`, so a `sorry` fails the check. The main theorems are followed by `#print axioms`, which lists only a subset of `propext`, `Classical.choice` and `Quot.sound`. Both `replay-certificates.sh` and [check-proofs.sh](check-proofs.sh) mechanically assert every `#print axioms` output uses only those axioms (**77 theorems** verified across all 16 Lean proof files in `v1.0`).
 - **Bend**, pinned at `6180be5b`, for the restated checks. It runs on Bun 1.3.3 and checks its proofs with Lean.
 - **The models' fidelity to the code.** A theorem is only as good as its model's match with the Pleb source. The models cite the lines they follow, but nothing checks the match mechanically. **This is the main thing to audit.**
 - **`build` in KernelCheck.lean**, which reads a certificate into the Lean syntax. Where it is unsure, it fails rather than guessing, and a failed reading rejects the law. A wrong reading could still make Lean check a different law from the one the source states.
@@ -64,7 +68,7 @@ Every capped loop in `ownership.pleb`, `control.pleb` and `proofs.pleb` reports 
 These are known and are the priority for review.
 
 **S1**
-1. **The two halves are joined in prose, not in Lean.** `accepted_paths_safe` is about places in the operation graph. `write_sound` and the other storage theorems are about cells and objects. The claim that each place names the storage the generated code touches, and that the checker's guarantees discharge NativeStorage's assumptions, is argued in [README.md](README.md#storage-refinement). It is not a theorem.
+1. **Checker-to-storage seam (`S1Composition.lean`) vs. unmodelled lowering:** In `R11`/`v1.0`, [S1Composition.lean](proofs/S1Composition.lean) formally joins `OwnershipLowering.lowered_runs_walk`, `OwnershipWorklist.analyze_sound`, `ChannelSafety.channel_paths_safe`, and `NativeStorage` (`s1_end_to_end_sound`, plus `packed_list_no_ref` for packed `list<byte>`). However, the concrete lowering in `compiler/ir.pleb` from AST to IR and machine emission in `compiler/emit.pleb` / `compiler/emit_a64.pleb` remain audited by tests, differential oracle, and `checked_storage = 1` rather than Lean proofs.
 2. **The IR and x86 emission are not modelled.** NativeStorage models the IR operations. The lowering in `compiler/ir.pleb` from source to IR, and `compiler/emit.pleb` from IR to x86-64, are evidenced by tests and the checking build, not proofs.
 3. **The type checker is not modelled.** The ownership proofs rely on type distinctions (for example, `&T` and `&mut T` differ, E001). KernelRules leaves type checks out because they only reject, but it assumes the goal is well typed.
 4. **Channel operations are `nop`** in OwnershipLowering.
@@ -72,7 +76,7 @@ These are known and are the priority for review.
 6. **Bend restates part of the argument.** SPEC.md asks for the S1 proof in both Lean and Bend. Bend restates the core step (monotone checks, mutability at joins, selector overlap), not joins, liveness or the path induction.
 
 **S2**
-7. **Certificate coverage.** CI now certifies and replays **33 laws in 23 modules**: the standard library, both bootstrap corpora, all 10 valid proof modules from `check-conformance.py`, and `assignment-order.pleb` from `compiler/check-native.sh` (plus 50 invalid proofs rejected with no certificate). Arbitrary user laws are replayed when run with `check --certificates` and `replay-certificates.sh`.
+7. **Certificate coverage.** CI certifies and replays **387 laws in 81 modules** across `std/*`, MVS laws, flagship examples, conformance suites, and native fixtures (plus 50 invalid proofs rejected with no certificate and 3 broken-kernel mutations caught). Arbitrary user laws are replayed when run with `pleb check --certificates` and `replay-certificates.sh`.
 8. **The model's differences from the kernel**, listed in KernelRules.lean's header. Each is argued there and remains unchanged.
 
 **S3**

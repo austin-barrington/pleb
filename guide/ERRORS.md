@@ -6,7 +6,7 @@ Every diagnostic emitted by the Pleb compiler has a code, a location (`file:line
 
 | Code  | Name               | Message                                  | Suggestion                                            |
 |-------|--------------------|------------------------------------------|-------------------------------------------------------|
-| E301  | unterminated string| string literal lacks closing `"`          | close the string, or use a raw string `r"..."`        |
+| E301  | unterminated string| string literal lacks closing `"`          | add a closing `"` before the end of the line          |
 | E302  | expected token     | `expected } but found +`                  | the missing token is named; check brace balance       |
 | E303  | missing keyword    | consolidated into E302 (`expected func`, etc.) | see E302                                              |
 | E304  | duplicate field    | field `age` declared twice in `User`      | remove the duplicate                                  |
@@ -67,6 +67,18 @@ Syntax errors stop the compile. No further phases run.
 | E207  | circular proof           | law A proves law B proves law A          | break the cycle with a base case                      |
 | E208  | law over partial func    | law refers to a function that can diverge | the law's subject must be total; bound the loop or remove it |
 | E209  | law over loop function   | law refers to a function containing a `for` loop | the proof checker only supports the loop-free fragment; verify with tests instead |
+
+## W1xx — lint warnings
+
+Emitted only when running `pleb check --lint` (see [FMT.md](FMT.md)):
+
+| Code  | Name                           | Message                                                                  | Suggestion                                                      |
+|-------|--------------------------------|--------------------------------------------------------------------------|-----------------------------------------------------------------|
+| W101  | non-snake local variable       | `local variable xY should be snake_case`                                 | rename using lowercase letters and underscores                  |
+| W102  | non-CamelCase type name        | `type name my_type should be CamelCase`                                  | rename to `CamelCase` without underscores                       |
+| W103  | non-snake function name        | `function name myFunc should be snake_case`                              | rename using lowercase letters and underscores                  |
+| W104  | non-screaming-snake constant   | `const name maxRetries should be SCREAMING_SNAKE`                        | rename using uppercase letters and underscores                  |
+| W105  | all-caps acronym in identifier | `identifier HTTPServer contains an all-caps acronym longer than 2 letters` | capitalize only the first letter of the acronym (`HttpServer`) |
 
 ## Suggestion quality bar
 

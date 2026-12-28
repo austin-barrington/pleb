@@ -58,9 +58,10 @@ func empty_conn_state() ConnState {
     }
 }
 
-func json_escape_str(text: str) str {
-    s := str::replace_all(text, "\\", "\\\\")
-    return str::replace_all(s, "\"", "\\\"")
+func json_quote_str(text: str) str {
+    quoted, qe := json::stringify(json.jstr(text))
+    if qe != noerr { return "\"\"" }
+    return quoted
 }
 
 func serialize_tasks_json(tasks: &list<TaskItem>) str {
@@ -68,8 +69,8 @@ func serialize_tasks_json(tasks: &list<TaskItem>) str {
     for i := 0; i < tasks.len(); i = i + 1 {
         t := tasks[i.clone()].clone()
         d := if t.completed { "true" } else { "false" }
-        parts.push("{\"id\":" + t.id.to_str() + ",\"title\":\"" + json_escape_str(t.title) +
-                "\",\"done\":" + d + "}")
+        parts.push("{\"id\":" + t.id.to_str() + ",\"title\":" + json_quote_str(t.title) +
+                ",\"done\":" + d + "}")
     }
     return "{\"tasks\":[" + str::join(",", parts) + "],\"count\":" + tasks.len().to_str() + "}"
 }
@@ -201,8 +202,8 @@ func state_actor(
                     body = "{\"error\":\"storage write failed\"}"
                 } else {
                     status = 201
-                    body = "{\"id\":" + item.id.to_str() + ",\"title\":\"" +
-                            json_escape_str(item.title) + "\",\"done\":false}"
+                    body = "{\"id\":" + item.id.to_str() + ",\"title\":" +
+                            json_quote_str(item.title) + ",\"done\":false}"
                 }
             }
         } else if op == 3 {

@@ -81,7 +81,7 @@ pleb build -O2 main.pleb -o hello
 
 ---
 
-## 4. Handle Errors Explicitly (`S4`)
+## 4. Handle Errors Explicitly
 
 Every fallible function returns `(value, err)` or `err`. The compiler rejects unchecked errors (`E005`) and unguarded integer division (`E014`):
 
@@ -119,7 +119,6 @@ pleb doc --format json main.pleb       # extract # doc comments, signatures, and
 - **VS Code / Cursor / OpenVSX:** [`pleblang/pleb-vscode`](https://github.com/pleblang/pleb-vscode) (launches built-in `pleb lsp` with diagnostics, hover, go-to-definition, format-on-save, quick-fixes, and `pleb test` CodeLens)
 - **Tree-sitter Grammar:** [`pleblang/tree-sitter-pleb`](https://github.com/pleblang/tree-sitter-pleb) (`highlights.scm`, `locals.scm`, `folds.scm`)
 - **MCP Server & Agent Skill:** [`pleblang/pleb-mcp`](https://github.com/pleblang/pleb-mcp) (`pleb_check`, `pleb_test`, `pleb_fmt`, `pleb_doc`, `pleb_build`)
-- **Interactive Playground:** [`pleblang/pleb-playground`](https://github.com/pleblang/pleb-playground)
 
 ---
 

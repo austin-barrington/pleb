@@ -77,7 +77,7 @@ hardening/replay-certificates.sh /tmp/pleb-certs
 
 ## Documentation Style
 
-- Keep `README.md`, `guide/`, `docs/`, and `docs-site/generate.py` self-contained: describe Pleb directly without comparisons to other programming languages (reference Lean `4.34.0` and Bend only as external proof-checking tools).
+- Keep `README.md`, `guide/`, and `docs-site/generate.py` self-contained: describe Pleb directly on its own terms without prose comparisons to other programming languages (objective measured cross-language benchmark baselines in `docs/BENCHMARKS.md` and external proof-checking references to Lean `4.34.0` and Bend are expected).
 - Every ```` ```pleb ```` code fence in `guide/GUIDE.md`, `guide/LAWS.md`, and `/llm/lang-brief.md` is compiled by `scripts/check-docs.py`.
 - Keep `/llm/lang-brief.md` within the `<= 1,500` token budget and `/llm/std-index.md` within `<= 800` tokens.
 

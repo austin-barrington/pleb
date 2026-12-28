@@ -54,11 +54,11 @@ def parse_errors_md(path: Path) -> list[dict]:
                 })
     # Append W101-W105 lint warnings from FMT.md / compiler/lint.pleb
     lint_warnings = [
-        ("W101", "W1xx — lint warnings", "non-snake function name", "function name is not snake_case", "rename function to snake_case"),
-        ("W102", "W1xx — lint warnings", "non-Pascal type name", "struct or choice name is not PascalCase", "rename type to PascalCase"),
-        ("W103", "W1xx — lint warnings", "non-snake variable name", "local or parameter name is not snake_case", "rename local variable to snake_case"),
-        ("W104", "W1xx — lint warnings", "non-snake constant name", "const name is not snake_case", "rename constant to snake_case"),
-        ("W105", "W1xx — lint warnings", "unused import", "imported module is never referenced", "remove unused import"),
+        ("W101", "W1xx — lint warnings", "non-snake local variable", "local variable xY should be snake_case", "rename using lowercase letters and underscores"),
+        ("W102", "W1xx — lint warnings", "non-CamelCase type name", "type name my_type should be CamelCase", "rename to CamelCase without underscores"),
+        ("W103", "W1xx — lint warnings", "non-snake function name", "function name myFunc should be snake_case", "rename using lowercase letters and underscores"),
+        ("W104", "W1xx — lint warnings", "non-screaming-snake constant", "const name maxRetries should be SCREAMING_SNAKE", "rename using uppercase letters and underscores"),
+        ("W105", "W1xx — lint warnings", "all-caps acronym in identifier", "identifier HTTPServer contains an all-caps acronym longer than 2 letters", "capitalize only the first letter of the acronym (e.g. HttpServer)"),
     ]
     existing = {r["code"] for r in rows}
     for code, cat, name, msg, sug in lint_warnings:
@@ -240,7 +240,8 @@ def page_shell(title: str, root_rel: str, body: str, active_nav: str = "") -> st
     {nav_link("docs/errors/index.html", "Errors", "errors")}
     {nav_link("docs/benchmarks/index.html", "Benchmarks", "benchmarks")}
     <a href="{root_rel}llms.txt">llms.txt</a>
-    <a href="https://github.com/pleblang/pleb-playground">Playground</a>
+    <a href="https://github.com/pleblang/pleb-examples">Examples</a>
+    <a href="https://github.com/pleblang/pleb">GitHub</a>
   </nav>
   <span class="spacer"></span>
   <input id="quick-search" class="search" type="search" placeholder="Search (press /)..." oninput="filterItems('quick-search', '.searchable')">
@@ -524,7 +525,6 @@ func main() err {{
     <li><a href="{{rel}}docs/spec/index.html">SPEC, GRAMMAR & FMT</a> — formal guarantees S1–S7</li>
     <li><a href="{{rel}}docs/benchmarks/index.html">Benchmarks &amp; Safety-vs-Speed Ablation</a></li>
     <li><a href="https://github.com/pleblang/pleb-examples">Runnable Examples</a> — 6 progressive tracks with Lean 4.34.0 replay, ownership pairs, CLI, and HTTP server</li>
-    <li><a href="https://github.com/pleblang/pleb-playground">Interactive Playground</a> — run Pleb, verify laws, and inspect diagnostics in a sandboxed container</li>
     <li><a href="https://github.com/pleblang/tree-sitter-pleb">Tree-sitter Grammar</a> &middot; <a href="https://github.com/pleblang/pleb-vscode">VS Code / Cursor Extension</a> &middot; <a href="https://github.com/pleblang/pleb-mcp">Official MCP Server &amp; Skill</a></li>
   </ul>
 </div>"""
