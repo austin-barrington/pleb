@@ -1312,6 +1312,10 @@ func sleep(dur_tag: int, dur: int) (int, int) {
     if ms > 4294967294 {
         return tag_err, message("duration must be nonnegative and fit in the host timer")
     }
+    if task_current() != 0 {
+        if ms > 0 { task_sleep_ns(ms * 1000000) } else { task_yield_current() }
+        return tag_err, 0
+    }
     raw::ext("Sleep", ms)
     return tag_err, 0
 }
@@ -1754,4 +1758,51 @@ func float_to_int(x_tag: int, x: int) (int, int, int, int) {
         cur_v = nv
     }
     return cur_t, cur_v, tag_err, 0
+}
+
+# ---------------------------------------------------------------------------
+# Windows OS hooks for std/task M:N scheduler
+
+func os_num_cpus() int { return 4 }
+
+func os_thread_id() int {
+    return win_u32(raw::ext("GetCurrentThreadId"))
+}
+
+func os_task_stack_link_off() int { return 0 }
+
+func os_alloc_task_stack() (int, int) {
+    base := raw::alloc(65536)
+    if base <= 0 { return 0, 0 }
+    return base.clone(), base + 65536
+}
+
+func os_free_task_stack(base: int) {
+    raw::free(base, 65536)
+}
+
+func os_monotonic_ns_fast() int {
+    return win_unix_100ns() * 100
+}
+
+func os_worker_init(w: int) bool { return true }
+
+func os_worker_wake(w: int) {
+    futex_wake_one(w + 104)
+}
+
+func os_epoll_del_fd(w: int, fd: int) {
+}
+
+func os_worker_wait(w: int, timeout_ms: int) {
+    if timeout_ms == 0 { return }
+    cmp_buf := raw::alloc(8)
+    raw::store(cmp_buf.clone(), 0, 1)
+    to := if timeout_ms < 0 { 4294967295 } else { timeout_ms }
+    raw::ext("WaitOnAddress", w + 104, cmp_buf.clone(), 8, to)
+    raw::free(cmp_buf, 8)
+}
+
+func os_task_wait_fd(w: int, t: int, fd: int, events: int, timeout_ms: int) (int, bool) {
+    return 0, false
 }

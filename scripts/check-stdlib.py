@@ -1663,6 +1663,391 @@ def build_and_run(
     return r.stdout
 
 
+TASK_PLEB = r'''
+import std/bytes
+import std/net
+import std/sync
+import std/task
+import std/testing
+import std/time
+
+func t_void(ch: channel<int>, v: int) {
+    task::yield_now()
+    e := ch.send(v)
+    if e != noerr { return }
+}
+
+func t_fallible(fail_it: bool) err {
+    task::yield_now()
+    if fail_it { return error("boom") }
+    return noerr
+}
+
+func t_val(a: int, b: int) int {
+    task::yield_now()
+    return a + b
+}
+
+func t_pair(tag: str, ok: bool) (str, err) {
+    task::yield_now()
+    if !ok { return "", error("pair-err") }
+    return "ok:" + tag, noerr
+}
+
+func t_sleeper(ms: int, ch: channel<int>) {
+    e := time::sleep(time::ms(ms.clone()))
+    if e != noerr { return }
+    se := ch.send(ms)
+    if se != noerr { return }
+}
+
+func t_unbuf_sender(ch: channel<int>, n: int) err {
+    for i := 0; i < n; i = i + 1 {
+        e := ch.send(i.clone())
+        if e != noerr { return e }
+    }
+    return ch.close()
+}
+
+func t_close_waiter(ch: channel<int>, out_ch: channel<int>) {
+    ign, e := ch.recv()
+    code := if e != noerr { 1 } else { ign * 0 }
+    se := out_ch.send(code)
+    if se != noerr { return }
+}
+
+func t_thread_helper(x: int) int {
+    return x * 3
+}
+
+func t_task_join_thread(x: int) (int, err) {
+    th := sync::spawn(t_thread_helper, x)
+    return th.join()
+}
+
+func t_thread_join_task(x: int) (int, err) {
+    tk := task::spawn(t_val, x, 7)
+    return tk.join()
+}
+
+func t_mutex_worker(mu: sync::Mutex, out: channel<int>) {
+    le := sync::mutex_lock(&mu)
+    if le != noerr { return }
+    task::yield_now()
+    e  := out.send(1)
+    ue := sync::mutex_unlock(&mu)
+    if e != noerr {
+        if ue != noerr { return }
+        return
+    }
+    if ue != noerr { return }
+}
+
+func t_wg_worker(wg: sync::WaitGroup, out: channel<int>, v: int) {
+    task::yield_now()
+    e  := out.send(v)
+    de := sync::wg_done(&wg)
+    if e != noerr {
+        if de != noerr { return }
+        return
+    }
+    if de != noerr { return }
+}
+
+func t_tcp_conn_handler(conn: net::TcpConn, errs: channel<str>) {
+    data, re := net::tcp_read(&conn, 128)
+    if re != noerr {
+        c1 := net::tcp_close(&mut conn)
+        se := errs.send("read:" + re.to_str())
+        if c1 != noerr {
+            if se != noerr { return }
+            return
+        }
+        if se != noerr { return }
+        return
+    }
+    s, se1 := bytes::to_str(data)
+    if se1 != noerr {
+        c1 := net::tcp_close(&mut conn)
+        se := errs.send("utf8:" + se1.to_str())
+        if c1 != noerr {
+            if se != noerr { return }
+            return
+        }
+        if se != noerr { return }
+        return
+    }
+    reply := ("resp-" + s).bytes()
+    we := net::tcp_write_all(&conn, &reply)
+    c1 := net::tcp_close(&mut conn)
+    if we != noerr {
+        se := errs.send("write:" + we.to_str())
+        if c1 != noerr {
+            if se != noerr { return }
+            return
+        }
+        if se != noerr { return }
+        return
+    }
+    if c1 != noerr {
+        se := errs.send("close:" + c1.to_str())
+        if se != noerr { return }
+        return
+    }
+    se := errs.send("")
+    if se != noerr { return }
+}
+
+func t_tcp_server(listener: net::TcpListener, n_conns: int, errs: channel<str>) err {
+    for i := 0; i < n_conns; i = i + 1 {
+        conn, ae := net::accept(&listener)
+        if ae != noerr {
+            c1 := net::close_listener(&mut listener)
+            if c1 != noerr { return ae }
+            return ae
+        }
+        h_conn := task::spawn(t_tcp_conn_handler, conn, errs.clone())
+        if false {
+            je := h_conn.join()
+            if je != noerr { return je }
+        }
+    }
+    return net::close_listener(&mut listener)
+}
+
+func t_tcp_client(port: int, idx: int) err {
+    conn, ce := net::dial_tcp_within("127.0.0.1", port, 5000)
+    if ce != noerr { return ce }
+    msg := ("req-" + idx.clone().to_str()).bytes()
+    we  := net::tcp_write_all(&conn, &msg)
+    if we != noerr {
+        c1 := net::tcp_close(&mut conn)
+        if c1 != noerr { return we }
+        return we
+    }
+    want := ("resp-req-" + idx.to_str()).bytes()
+    got, re := net::tcp_read_exact(&conn, want.len())
+    c1 := net::tcp_close(&mut conn)
+    if re != noerr {
+        if c1 != noerr { return re }
+        return re
+    }
+    if c1 != noerr { return c1 }
+    if !bytes::equal(&got, &want) { return error("tcp payload mismatch") }
+    return noerr
+}
+
+func main() err {
+    t := testing::new("std-task")
+
+    # 1. Worker pool initializes lazily
+    testing::assert_eq_int(&mut t, "workers before spawn", task::workers(), 0)
+    h_val := task::spawn(t_val, 19, 23)
+    testing::assert_true(&mut t, "workers after spawn", task::workers() >= 1)
+    v1, e1 := h_val.join()
+    testing::assert_noerr(&mut t, "join val", e1)
+    testing::assert_eq_int(&mut t, "val result", v1, 42)
+    ign_dup, e1_dup := h_val.join()
+    testing::assert_err(&mut t, "double join fails", e1_dup)
+    testing::assert_eq_int(&mut t, "double join default", ign_dup, 0)
+
+    # 2. Fallible & fallible-pair modes
+    hf_ok  := task::spawn(t_fallible, false)
+    hf_err := task::spawn(t_fallible, true)
+    testing::assert_noerr(&mut t, "fallible ok", hf_ok.join())
+    testing::assert_err(&mut t, "fallible err", hf_err.join())
+
+    hp_ok  := task::spawn(t_pair, "hi", true)
+    hp_err := task::spawn(t_pair, "hi", false)
+    ps1, pe1 := hp_ok.join()
+    testing::assert_noerr(&mut t, "pair ok err", pe1)
+    testing::assert_eq_str(&mut t, "pair ok val", ps1, "ok:hi")
+    ign_p2, pe2 := hp_err.join()
+    testing::assert_err(&mut t, "pair err", pe2)
+    testing::assert_eq_str(&mut t, "pair err default", ign_p2, "")
+
+    # 3. 512 concurrent tasks + 500 dropped-without-join tasks (stack pool reuse + refcount safety)
+    ch512 := sync::channel<int>(512)
+    hs512 := [task::spawn(t_void, ch512.clone(), 0)]
+    for i := 1; i < 512; i = i + 1 {
+        hs512.push(task::spawn(t_void, ch512.clone(), i.clone()))
+    }
+    sum512 := 0
+    for i := 0; i < 512; i = i + 1 {
+        x, re := ch512.recv()
+        testing::assert_noerr(&mut t, "ch512 recv", re)
+        sum512 = sum512 + x
+    }
+    for h in hs512 {
+        testing::assert_noerr(&mut t, "hs512 join", h.join())
+    }
+    testing::assert_eq_int(&mut t, "sum512", sum512, 130816)
+
+    ch_drop := sync::channel<int>(512)
+    for i := 0; i < 500; i = i + 1 {
+        dropped := task::spawn(t_void, ch_drop.clone(), 1)
+        if false {
+            je := dropped.join()
+            if je != noerr { return je }
+        }
+    }
+    drop_sum := 0
+    for i := 0; i < 500; i = i + 1 {
+        x, re := ch_drop.recv()
+        testing::assert_noerr(&mut t, "ch_drop recv", re)
+        drop_sum = drop_sum + x
+    }
+    testing::assert_eq_int(&mut t, "drop_sum", drop_sum, 500)
+
+    # 4. Cooperative time::sleep multiplexing (64 tasks x 25ms << 1600ms)
+    t_start, te0 := time::monotonic_ns()
+    testing::assert_noerr(&mut t, "mono start", te0)
+    ch_sl := sync::channel<int>(64)
+    hs_sl := [task::spawn(t_sleeper, 25, ch_sl.clone())]
+    for i := 1; i < 64; i = i + 1 {
+        hs_sl.push(task::spawn(t_sleeper, 25, ch_sl.clone()))
+    }
+    sl_total := 0
+    for i := 0; i < 64; i = i + 1 {
+        x, re := ch_sl.recv()
+        testing::assert_noerr(&mut t, "sleep recv", re)
+        sl_total = sl_total + x
+    }
+    for h in hs_sl { testing::assert_noerr(&mut t, "sleep join", h.join()) }
+    t_end, te1 := time::monotonic_ns()
+    testing::assert_noerr(&mut t, "mono end", te1)
+    elapsed_ms := (t_end - t_start) / 1000000
+    testing::assert_eq_int(&mut t, "sleep sum", sl_total, 1600)
+    testing::assert_true(&mut t, "sleep multiplexed", elapsed_ms < 800)
+
+    # 5. Unbuffered rendezvous channel + channel close waking parked tasks
+    unbuf := sync::channel<int>(0)
+    hsnd  := task::spawn(t_unbuf_sender, unbuf.clone(), 100)
+    usum  := 0
+    for {
+        x, re := unbuf.recv()
+        if re != noerr { break }
+        usum = usum + x
+    }
+    testing::assert_noerr(&mut t, "unbuf sender join", hsnd.join())
+    testing::assert_eq_int(&mut t, "unbuf sum", usum, 4950)
+
+    ch_cl   := sync::channel<int>(0)
+    ch_cl_d := sync::channel<int>(8)
+    hcl := [task::spawn(t_close_waiter, ch_cl.clone(), ch_cl_d.clone())]
+    for i := 1; i < 8; i = i + 1 {
+        hcl.push(task::spawn(t_close_waiter, ch_cl.clone(), ch_cl_d.clone()))
+    }
+    esleep := time::sleep(time::ms(10))
+    testing::assert_noerr(&mut t, "pre-close sleep", esleep)
+    testing::assert_noerr(&mut t, "close parked ch", ch_cl.close())
+    cl_woke := 0
+    for i := 0; i < 8; i = i + 1 {
+        x, re := ch_cl_d.recv()
+        testing::assert_noerr(&mut t, "cl_d recv", re)
+        cl_woke = cl_woke + x
+    }
+    for h in hcl { testing::assert_noerr(&mut t, "hcl join", h.join()) }
+    testing::assert_eq_int(&mut t, "all parked woken on close", cl_woke, 8)
+
+    # 6. Task <-> OS thread interoperability + Mutex + WaitGroup
+    h_tjt := task::spawn(t_task_join_thread, 14)
+    v_tjt, e_tjt := h_tjt.join()
+    testing::assert_noerr(&mut t, "task join thread err", e_tjt)
+    testing::assert_eq_int(&mut t, "task join thread val", v_tjt, 42)
+
+    h_thjt := sync::spawn(t_thread_join_task, 35)
+    v_thjt, e_thjt := h_thjt.join()
+    testing::assert_noerr(&mut t, "thread join task err", e_thjt)
+    testing::assert_eq_int(&mut t, "thread join task val", v_thjt, 42)
+
+    mu, me := sync::mutex_new()
+    testing::assert_noerr(&mut t, "mutex_new", me)
+    mu_out := sync::channel<int>(32)
+    hmu    := [task::spawn(t_mutex_worker, mu.clone(), mu_out.clone())]
+    for i := 1; i < 32; i = i + 1 {
+        hmu.push(task::spawn(t_mutex_worker, mu.clone(), mu_out.clone()))
+    }
+    mu_sum := 0
+    for i := 0; i < 32; i = i + 1 {
+        x, re := mu_out.recv()
+        testing::assert_noerr(&mut t, "mu recv", re)
+        mu_sum = mu_sum + x
+    }
+    for h in hmu { testing::assert_noerr(&mut t, "mu join", h.join()) }
+    testing::assert_eq_int(&mut t, "mu sum", mu_sum, 32)
+
+    wg, wge := sync::wg_new(32)
+    testing::assert_noerr(&mut t, "wg_new", wge)
+    wg_out := sync::channel<int>(32)
+    for i := 0; i < 32; i = i + 1 {
+        hw := task::spawn(t_wg_worker, wg.clone(), wg_out.clone(), i.clone())
+        if false {
+            je := hw.join()
+            if je != noerr { return je }
+        }
+    }
+    testing::assert_noerr(&mut t, "wg wait", sync::wg_wait(&mut wg))
+    wg_sum := 0
+    for i := 0; i < 32; i = i + 1 {
+        x, re := wg_out.recv()
+        testing::assert_noerr(&mut t, "wg recv", re)
+        wg_sum = wg_sum + x
+    }
+    testing::assert_eq_int(&mut t, "wg sum", wg_sum, 496)
+
+    # 7. Concurrent std/net TCP I/O multiplexed in tasks (48 server + 48 client tasks)
+    listener, lerr := net::listen_tcp("127.0.0.1", 0)
+    testing::assert_noerr(&mut t, "task tcp listen", lerr)
+    port     := listener.port.clone()
+    srv_errs := sync::channel<str>(64)
+    hsrv     := task::spawn(t_tcp_server, listener, 48, srv_errs.clone())
+    hcli     := [task::spawn(t_tcp_client, port.clone(), 0)]
+    for i := 1; i < 48; i = i + 1 {
+        hcli.push(task::spawn(t_tcp_client, port.clone(), i.clone()))
+    }
+    for h in hcli {
+        testing::assert_noerr(&mut t, "tcp client task", h.join())
+    }
+    testing::assert_noerr(&mut t, "tcp server task", hsrv.join())
+    for i := 0; i < 48; i = i + 1 {
+        se_msg, re := srv_errs.recv()
+        testing::assert_noerr(&mut t, "srv_errs recv", re)
+        testing::assert_eq_str(&mut t, "srv handler ok", se_msg, "")
+    }
+
+    return testing::finish(&t)
+}
+'''
+
+
+TASK_BORROW_REJECT_PLEB = r'''
+import std/task
+
+func bad(p: &int) {
+    if p.to_str() == "" { return }
+}
+
+func main() err {
+    v := 1
+    h := task::spawn(bad, &v)
+    return h.join()
+}
+'''
+
+
+def check_task(compiler: Path, tmp: Path) -> str:
+    out = build_and_run(compiler, TASK_PLEB, "std_task", tmp, [])
+    bad_src = tmp / "task_borrow_reject.pleb"
+    bad_src.write_text(TASK_BORROW_REJECT_PLEB, encoding="utf-8")
+    r = subprocess.run([str(compiler), "check", str(bad_src)], capture_output=True, text=True, timeout=30)
+    if r.returncode == 0 or "E033" not in (r.stdout + r.stderr):
+        raise RuntimeError(
+            f"expected E033 rejecting borrow across task::spawn, got rc={r.returncode}:\n{r.stdout}{r.stderr}"
+        )
+    return out.strip() + " + E033 borrow reject"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
@@ -1741,9 +2126,13 @@ def main() -> int:
         check_net_limits(build(compiler, NET_LIMITS_PLEB, "net_limits", tmp))
         print("  [ok] net limits")
 
+        # 7. Cooperative M:N tasks (std/task)
+        out7 = check_task(compiler, tmp)
+        print(f"  [ok] std/task ({out7})")
+
         elapsed = time.monotonic() - t0
         print(
-            f"Stdlib verification OK: all 3 tiers + RFC/NIST vectors + Python interop + loopback HTTP/TLS + X11 passed ({elapsed:.1f}s)"
+            f"Stdlib verification OK: all 3 tiers + RFC/NIST vectors + Python interop + loopback HTTP/TLS + std/task + X11 passed ({elapsed:.1f}s)"
         )
     return 0
 

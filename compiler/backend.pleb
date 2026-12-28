@@ -19,10 +19,11 @@ import optimize
 import parser
 import pe
 import relocate
-import runtime/raw
 import runtime_source
 import signatures
 import standard_source
+
+import runtime/raw
 
 type Node = (str, str, int, int, list<int>)
 type Block = (str, list<byte>, list<(str, int, str)>)
@@ -284,9 +285,9 @@ func try_build_file_incremental(
             &mut mstrs, "rtmod.", false, &std_modules, &imp_structs, &imp_choices, &imp_types,
             &all_prefixes, &all_locals)
     if lower_err != noerr { return true, lower_err }
-    opt_fns  := optimize::optimize_module(lowered, "rtmod.", false, false, opts)
-    eblocks  := emit::module_blocks_for_os(opt_fns, "rtmod.", "linux")
-    strings  := prefix_strings.clone()
+    opt_fns := optimize::optimize_module(lowered, "rtmod.", false, false, opts)
+    eblocks := emit::module_blocks_for_os(opt_fns, "rtmod.", "linux")
+    strings := prefix_strings.clone()
     str_map: map<str, int>
     for s, idx in strings.clone() { str_map.put(s, idx) }
     seed_seen: map<str, int>
@@ -344,7 +345,8 @@ func try_build_file_incremental(
             if !dest.is_some { dest = prefix_labels.get(fixup.2.clone()) }
             if dest.is_some {
                 place := origin.clone() + fixup.1
-                w, enc_err := relocate::encode(fixup.0, place.clone(), dest.value, 0, 0x400000 + 176)
+                w, enc_err := relocate::encode(fixup.0, place.clone(), dest.value, 0, 0x400000 +
+                        176)
                 if enc_err != noerr { return true, enc_err }
                 patch_offs.push(place)
                 patch_words.push(w)
@@ -509,17 +511,22 @@ func prune_module_roots(module: Module, seeds: &list<str>) Module {
             work.push(seed)
         }
     }
+    if visited.get("task_spawn").is_some && func_roots.get("task_entry").is_some &&
+            !visited.get("task_entry").is_some {
+        visited.put("task_entry", 1)
+        work.push("task_entry")
+    }
     for work.len() > 0 {
         popped := work.pop()
         if !popped.is_some { break }
-        fname := if popped.is_some { popped.value } else { "" }
+        fname    := if popped.is_some { popped.value } else { "" }
         root_opt := func_roots.get(fname)
         if root_opt.is_some {
             node_stack: list<int> = [root_opt.value]
             for node_stack.len() > 0 {
                 top := node_stack.pop()
                 if !top.is_some { break }
-                nid := if top.is_some { top.value } else { 0 }
+                nid  := if top.is_some { top.value } else { 0 }
                 node := module.1[nid].clone()
                 if (node.0 == "name" || node.0 == "projection") && node.1 != "" {
                     cand := node.1.clone()
@@ -591,13 +598,13 @@ func intern_global(strings: &mut list<str>, str_map: &mut map<str, int>, text: s
 }
 
 func remap_blocks(
-    blocks:     list<Block>,
-    mod_strs:   list<str>,
-    strings:    &mut list<str>,
-    str_map:    &mut map<str, int>,
-    runtime:    str,
-    seed_seen:  &mut map<str, int>,
-    seed_list:  &mut list<str>
+    blocks:    list<Block>,
+    mod_strs:  list<str>,
+    strings:   &mut list<str>,
+    str_map:   &mut map<str, int>,
+    runtime:   str,
+    seed_seen: &mut map<str, int>,
+    seed_list: &mut list<str>
 ) list<Block> {
     smap: list<int>
     for s in mod_strs {
@@ -650,17 +657,17 @@ func sort_strings(items: list<str>) list<str> {
 }
 
 func module_cache_key(
-    id:        int,
-    canon:     str,
-    opts:      OptConfig,
-    mod_src:   str,
-    std_name:  str,
-    mod:       &Module,
-    infos:     &list<map<str, FunctionInfo>>,
-    ext_s:     &map<str, list<Field>>,
-    ext_c:     &map<str, list<Variant>>,
-    tmap:      &map<str, str>,
-    std_mods:  &map<str, int>
+    id:       int,
+    canon:    str,
+    opts:     OptConfig,
+    mod_src:  str,
+    std_name: str,
+    mod:      &Module,
+    infos:    &list<map<str, FunctionInfo>>,
+    ext_s:    &map<str, list<Field>>,
+    ext_c:    &map<str, list<Variant>>,
+    tmap:     &map<str, str>,
+    std_mods: &map<str, int>
 ) str {
     parts: list<str> = ["mod", id.to_str(), canon, cache::opt_key(opts), std_name, mod_src]
     for imp in mod.4.clone() { parts.push("imp:" + imp) }
@@ -708,7 +715,11 @@ func program_blocks_for_target(graph: Graph, target: str) (list<Block>, err) {
     return program_blocks_for_target_with_opts(graph, target, (2, true, true, true, false))
 }
 
-func program_blocks_for_target_with_opts(graph: Graph, target: str, opts: OptConfig) (list<Block>, err) {
+func program_blocks_for_target_with_opts(
+    graph:  Graph,
+    target: str,
+    opts:   OptConfig
+) (list<Block>, err) {
     prefix_blocks, entry_blocks, meta, rt_idx, dep_std_seeds, sorted_seeds, prefix_strings, split_err := program_split_for_target_with_opts(
             graph, target, opts)
     if split_err != noerr { return [], split_err }
@@ -790,7 +801,8 @@ func program_split_for_target_with_opts(
         std_raw_nodes.push(snodes)
         std_raw_roots.push(sroots)
         for simp in simps {
-            if (simp == "std" || simp.starts_with("std/")) && !std_needed.get(simp.clone()).is_some {
+            if (simp == "std" || simp.starts_with("std/")) &&
+                    !std_needed.get(simp.clone()).is_some {
                 std_needed.put(simp.clone(), 1)
                 std_queue.push(simp)
             }
@@ -923,7 +935,7 @@ func program_split_for_target_with_opts(
             if path != "" {
                 dep := graph.2.get(path)
                 if dep.is_some {
-                    d := dep.value
+                    d  := dep.value
                     ds := all_exported_structs[d.clone()].clone()
                     for sname in ds.keys() {
                         found := ds.get(sname.clone())
@@ -998,7 +1010,8 @@ func program_split_for_target_with_opts(
                         ann := module.6.get(field.4[0].clone())
                         if ann.is_some { ty = ann.value }
                     }
-                    fields.push((field.1, signatures::qualify_type(ty, prefix.clone(), &local_types)))
+                    fields.push((field.1, signatures::qualify_type(ty, prefix.clone(),
+                            &local_types)))
                 }
                 exp_structs.put(prefix.clone() + item.1, fields)
             } else if item.0 == "choice" {
@@ -1007,7 +1020,7 @@ func program_split_for_target_with_opts(
                     variant := module.1[member_id].clone()
                     payload: list<str>
                     for type_node in variant.4.clone() {
-                        ann := module.6.get(type_node)
+                        ann    := module.6.get(type_node)
                         raw_ty := if ann.is_some { ann.value } else { "" }
                         payload.push(signatures::qualify_type(raw_ty, prefix.clone(), &local_types))
                     }
@@ -1017,7 +1030,8 @@ func program_split_for_target_with_opts(
             } else if item.0 == "alias" {
                 ann := module.6.get(item.4[0].clone())
                 if ann.is_some {
-                    exp_aliases.put(item.1, signatures::qualify_type(ann.value, prefix.clone(), &local_types))
+                    exp_aliases.put(item.1, signatures::qualify_type(ann.value, prefix.clone(),
+                            &local_types))
                 }
             }
         }
@@ -1048,7 +1062,7 @@ func program_split_for_target_with_opts(
         mod_sources.push(std_name)
     }
     runtime_index := modules.len()
-    runtime := ir::label_name(runtime_index.clone(), "")
+    runtime       := ir::label_name(runtime_index.clone(), "")
     seed_seen: map<str, int>
     seed_list: list<str>
     base_seeds := ["drop_sync", "concat_lists", "big_add", "big_sub", "big_mul", "big_div",
@@ -1058,7 +1072,7 @@ func program_split_for_target_with_opts(
         seed_seen.put(bname.clone(), 1)
         seed_list.push(bname)
     }
-    entry := ir::label_name(entry_id.clone(), "main")
+    entry         := ir::label_name(entry_id.clone(), "main")
     prefix_blocks := if arch == 1 {
         emit_a64::startup_blocks_for_os(entry, runtime.clone(), os.clone())
     } else {
@@ -1094,7 +1108,8 @@ func program_split_for_target_with_opts(
                 problems = problems + problem.to_str()
                 continue
             }
-            opt_fns := optimize::optimize_module(lowered, "rtmod.", false, is_checked.clone(), opts.clone())
+            opt_fns := optimize::optimize_module(lowered, "rtmod.", false, is_checked.clone(),
+                    opts.clone())
             mblocks = if arch == 1 {
                 emit_a64::module_blocks_for_os(opt_fns, "rtmod.", os.clone())
             } else {
@@ -1142,12 +1157,13 @@ func program_split_for_target_with_opts(
     }
     if problems != "" { return eb.clone(), eb, em, 0, esl.clone(), esl.clone(), esl, error("%s", problems) }
     sorted_seeds := sort_strings(seed_list.clone())
-    rt_key := ""
+    rt_key       := ""
     rt_blocks: list<Block>
     rt_strs: list<str>
     rt_hit := false
     if use_cache {
-        rt_parts: list<str> = ["rt", runtime_index.to_str(), canon.clone(), cache::opt_key(opts.clone())]
+        rt_parts: list<str> = ["rt", runtime_index.to_str(), canon.clone(),
+                cache::opt_key(opts.clone())]
         for s in sorted_seeds.clone() { rt_parts.push(s) }
         rt_key = cache::digest_key(&rt_parts)
         cb, cs, ok := cache::load_blocks(cache::runtime_path(rt_key.clone()))

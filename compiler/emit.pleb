@@ -19,31 +19,26 @@
 
 import x86
 
-type Block = (str, list<byte>, list<(str, int, str)>)
-type Instr = (str, int, int, int, str, list<int>)
-type Function = (str, int, int, int, list<Instr>, list<str>)
-type Asm = (list<Block>, str, list<byte>, list<(str, int, str)>)
-
 # The checking build (hardening/check-storage.sh) sets this to 1: retain and
 # release then fault on an object whose count is already zero, and freed
 # blocks are never reused, so a stale reference keeps seeing count zero.
 const checked_storage = 0
 
-const tag_int  = 1
-const tag_byte = 2
-const tag_bool = 3
-const tag_float = 4
-const tag_str  = 5
-const tag_err  = 6
-const tag_tuple = 7
-const tag_list = 8
-const tag_map  = 9
-const tag_struct = 10
-const tag_choice = 11
-const tag_opt  = 12
-const tag_ref  = 13
-const tag_big  = 14
-const tag_fn   = 15
+const tag_int     = 1
+const tag_byte    = 2
+const tag_bool    = 3
+const tag_float   = 4
+const tag_str     = 5
+const tag_err     = 6
+const tag_tuple   = 7
+const tag_list    = 8
+const tag_map     = 9
+const tag_struct  = 10
+const tag_choice  = 11
+const tag_opt     = 12
+const tag_ref     = 13
+const tag_big     = 14
+const tag_fn      = 15
 const tag_channel = 16
 const tag_thread  = 17
 
@@ -72,6 +67,11 @@ const r9  = 9
 const r10 = 10
 const r11 = 11
 const r15 = 15
+
+type Block = (str, list<byte>, list<(str, int, str)>)
+type Instr = (str, int, int, int, str, list<int>)
+type Function = (str, int, int, int, list<Instr>, list<str>)
+type Asm = (list<Block>, str, list<byte>, list<(str, int, str)>)
 
 func tag_offset(slot: int) int { return -16 * (slot + 1) }
 func payload_offset(slot: int) int { return -16 * (slot + 1) + 8 }
@@ -172,7 +172,12 @@ func fcache_evict(cache: &mut list<int>, slot: int) {
     }
 }
 
-func compute_fixed_tags(code: &list<Instr>, types: &list<str>, arguments: int, frame: int) (list<int>, list<bool>) {
+func compute_fixed_tags(
+    code:      &list<Instr>,
+    types:     &list<str>,
+    arguments: int,
+    frame:     int
+) (list<int>, list<bool>) {
     addrs: list<bool>
     moved_src: list<bool>
     tags: list<int>
@@ -206,7 +211,7 @@ func compute_fixed_tags(code: &list<Instr>, types: &list<str>, arguments: int, f
 func function_blocks(function: Function, asm: &mut Asm, runtime: str, os: str) {
     name, arguments, results, frame, code, types := function
     fixed_tags, fn_addrs := compute_fixed_tags(&code, &types, arguments.clone(), frame.clone())
-    fcache     := fcache_empty()
+    fcache := fcache_empty()
     x86::label(asm, name.clone())
     x86::push(asm, rbp)
     x86::move(asm, rbp, rsp)
@@ -328,11 +333,11 @@ func function_blocks(function: Function, asm: &mut Asm, runtime: str, os: str) {
             x86::movq_to_xmm(asm, da.clone(), rax)
             fcache[da - 2] = a
         } else if op == "fbranch-cmp" {
-            parts := text.split(" ")
+            parts  := text.split(" ")
             cmp_op := parts[0].clone()
-            yes := parts[1].clone()
-            no  := parts[2].clone()
-            lr := fcache_find(&fcache, b.clone())
+            yes    := parts[1].clone()
+            no     := parts[2].clone()
+            lr     := fcache_find(&fcache, b.clone())
             if lr < 0 {
                 x86::load_sd(asm, 0, rbp, payload_offset(b))
                 lr = 0
@@ -392,9 +397,9 @@ func function_blocks(function: Function, asm: &mut Asm, runtime: str, os: str) {
             }
             x86::store(asm, rbp, payload_offset(a), rax)
         } else if op == "ubranch-cmp" {
-            parts := text.split(" ")
+            parts  := text.split(" ")
             cmp_op := parts[0].clone()
-            cond := cc_ge
+            cond   := cc_ge
             if cmp_op == "<" { cond = cc_l }
             else if cmp_op == "<=" { cond = cc_le }
             else if cmp_op == ">" { cond = cc_g }
@@ -406,8 +411,8 @@ func function_blocks(function: Function, asm: &mut Asm, runtime: str, os: str) {
             x86::branch(asm, cond, parts[1].clone())
             x86::jump(asm, parts[2].clone())
         } else if op == "ibin" {
-            mask := operands[0].clone()
-            wrap := mask >= 4
+            mask     := operands[0].clone()
+            wrap     := mask >= 4
             both_i64 := (mask % 4) == 3
             if !both_i64 {
                 load_value(asm, rdi, rsi, b.clone())
@@ -439,7 +444,7 @@ func function_blocks(function: Function, asm: &mut Asm, runtime: str, os: str) {
                 x86::label(asm, uid + ".done")
             }
         } else if op == "idivrem" {
-            mask := operands[0].clone()
+            mask     := operands[0].clone()
             safe_div := operands[1].clone()
             both_i64 := (mask % 4) == 3
             if !both_i64 {
@@ -479,11 +484,11 @@ func function_blocks(function: Function, asm: &mut Asm, runtime: str, os: str) {
                 x86::label(asm, uid + ".done")
             }
         } else if op == "ibranch-cmp" {
-            parts := text.split(" ")
+            parts  := text.split(" ")
             cmp_op := parts[0].clone()
-            yes := parts[1].clone()
-            no  := parts[2].clone()
-            cond := cc_ge
+            yes    := parts[1].clone()
+            no     := parts[2].clone()
+            cond   := cc_ge
             if cmp_op == "<" { cond = cc_l }
             else if cmp_op == "<=" { cond = cc_le }
             else if cmp_op == ">" { cond = cc_g }
@@ -959,7 +964,15 @@ func header_size(tag: int) int {
 # retained. Lists and maps get a capacity equal to their length; a map's
 # operands alternate keys and values. Structs and choices point at a static
 # descriptor string, and choices record their variant index.
-func record(asm: &mut Asm, types: &list<str>, dst: int, tag: int, variant: int, descriptor: str, operands: list<int>) {
+func record(
+    asm:        &mut Asm,
+    types:      &list<str>,
+    dst:        int,
+    tag:        int,
+    variant:    int,
+    descriptor: str,
+    operands:   list<int>
+) {
     if tag == tag_list && variant == 1 {
         x86::set(asm, rdi, 32 + operands.len())
         x86::call(asm, "rt.alloc")
@@ -1025,7 +1038,7 @@ func int_result(asm: &mut Asm, dst: int, reg: int) {
 func intrinsic(asm: &mut Asm, dst: int, name: str, operands: list<int>, runtime: str, os: str) {
     uid := asm.0.len().to_str() + "_" + asm.2.len().to_str()
     if name.starts_with("ext:") {
-        sym := name.slice(4, name.len())
+        sym   := name.slice(4, name.len())
         count := operands.len()
         if os == "windows" {
             stack_slots := if count > 4 { count - 4 } else { 0 }
@@ -1213,6 +1226,50 @@ func intrinsic(asm: &mut Asm, dst: int, name: str, operands: list<int>, runtime:
     } else if name == "thread_entry_addr" {
         x86::lea_label(asm, rdx, runtime + "thread_entry")
         int_result(asm, dst, rdx)
+    } else if name == "task_entry_addr" {
+        x86::lea_label(asm, rdx, runtime + "task_entry")
+        int_result(asm, dst, rdx)
+    } else if name == "task_init_stack" {
+        # operands: stack_top, entry_fn, arg_ptr -> returns initial sp (16-byte aligned)
+        word(asm, rax, &operands, 0)
+        word(asm, rcx, &operands, 1)
+        word(asm, rdx, &operands, 2)
+        x86::store(asm, rax, -8, rdx)
+        x86::store(asm, rax, -16, rcx)
+        x86::lea_label(asm, rcx, "rt.task.trampoline")
+        x86::store(asm, rax, -24, rcx)
+        x86::set(asm, rcx, 0)
+        x86::store(asm, rax, -32, rcx)
+        x86::store(asm, rax, -40, rcx)
+        x86::store(asm, rax, -48, rcx)
+        x86::store(asm, rax, -56, rcx)
+        x86::store(asm, rax, -64, rcx)
+        x86::sub_imm(asm, rax, 64)
+        int_result(asm, dst, rax)
+    } else if name == "task_switch" {
+        # operands: save_sp_ptr, load_sp
+        word(asm, rdi, &operands, 0)
+        word(asm, rsi, &operands, 1)
+        x86::call(asm, "rt.task.switch")
+    } else if name == "task_tls_get" {
+        if os == "linux" {
+            word(asm, rcx, &operands, 0)
+            x86::shift_left_imm(asm, rcx, 3)
+            x86::add(asm, rcx, r15)
+            x86::load(asm, rdx, rcx, 512)
+            int_result(asm, dst, rdx)
+        } else {
+            x86::set(asm, rdx, 0)
+            int_result(asm, dst, rdx)
+        }
+    } else if name == "task_tls_set" {
+        if os == "linux" {
+            word(asm, rcx, &operands, 0)
+            word(asm, rdx, &operands, 1)
+            x86::shift_left_imm(asm, rcx, 3)
+            x86::add(asm, rcx, r15)
+            x86::store(asm, rcx, 512, rdx)
+        }
     } else if name == "spawn_thread" {
         if os == "windows" {
             # operands: stack_top (unused on Win64), entry_fn (unused), state_ptr
@@ -2464,7 +2521,7 @@ func integer_operands(asm: &mut Asm, routine: str) {
 # equality also covers bools, the unit value, strings and errors.
 func comparison_routines(asm: &mut Asm, runtime: str) {
     for name in ["lt", "le", "gt", "ge"] {
-        routine := "rt." + name
+        routine   := "rt." + name
         condition := cc_ge
         if name == "lt" { condition = cc_l }
         if name == "le" { condition = cc_le }
@@ -2760,29 +2817,29 @@ func string_routines(asm: &mut Asm, runtime: str) {
 
 func runtime_messages() list<(str, str)> {
     return [
-        ("rt.m.divide", "integer division by zero"),
-        ("rt.m.storage-freed", "storage check: a value refers to a freed object"),
-        ("rt.m.byte-divide", "byte division by zero"),
-        ("rt.m.operands-add", "unsupported operands for +"),
-        ("rt.m.operands-sub", "unsupported operands for -"),
-        ("rt.m.operands-mul", "unsupported operands for *"),
-        ("rt.m.operands-div", "unsupported operands for /"),
-        ("rt.m.operands-rem", "unsupported operands for %"),
-        ("rt.m.operands-lt", "unsupported operands for <"),
-        ("rt.m.operands-le", "unsupported operands for <="),
-        ("rt.m.operands-gt", "unsupported operands for >"),
-        ("rt.m.operands-ge", "unsupported operands for >="),
-        ("rt.m.unary", "unsupported unary operator -"),
-        ("rt.m.equality", "equality is not supported for this value yet"),
-        ("rt.m.to_str", "to_str is not supported for this value yet"),
-        ("rt.m.memory", "out of memory"),
-        ("rt.m.write", "could not write output"),
-        ("rt.m.field-value", "cannot read field value"),
-        ("rt.m.callable", "value is not callable"),
-        ("rt.m.index-oob", "index or key is out of range"),
-        ("rt.m.index-neg", "index is negative or out of range"),
-        ("rt.s.true", "true"),
-        ("rt.s.false", "false"),
+            ("rt.m.divide", "integer division by zero"),
+            ("rt.m.storage-freed", "storage check: a value refers to a freed object"),
+            ("rt.m.byte-divide", "byte division by zero"),
+            ("rt.m.operands-add", "unsupported operands for +"),
+            ("rt.m.operands-sub", "unsupported operands for -"),
+            ("rt.m.operands-mul", "unsupported operands for *"),
+            ("rt.m.operands-div", "unsupported operands for /"),
+            ("rt.m.operands-rem", "unsupported operands for %"),
+            ("rt.m.operands-lt", "unsupported operands for <"),
+            ("rt.m.operands-le", "unsupported operands for <="),
+            ("rt.m.operands-gt", "unsupported operands for >"),
+            ("rt.m.operands-ge", "unsupported operands for >="),
+            ("rt.m.unary", "unsupported unary operator -"),
+            ("rt.m.equality", "equality is not supported for this value yet"),
+            ("rt.m.to_str", "to_str is not supported for this value yet"),
+            ("rt.m.memory", "out of memory"),
+            ("rt.m.write", "could not write output"),
+            ("rt.m.field-value", "cannot read field value"),
+            ("rt.m.callable", "value is not callable"),
+            ("rt.m.index-oob", "index or key is out of range"),
+            ("rt.m.index-neg", "index is negative or out of range"),
+            ("rt.s.true", "true"),
+            ("rt.s.false", "false"),
     ]
 }
 
@@ -2852,9 +2909,40 @@ func hash_buf256_routine(asm: &mut Asm) {
     x86::ret(asm)
 }
 
+func task_routines(asm: &mut Asm) {
+    # Cooperative stack switch: rdi = &save_sp, rsi = load_sp.
+    # Keeps r15 (the OS worker's thread-local heap/globals page) untouched.
+    x86::label(asm, "rt.task.switch")
+    x86::push(asm, rbp)
+    x86::push(asm, 3)
+    x86::push(asm, 12)
+    x86::push(asm, 13)
+    x86::push(asm, 14)
+    x86::store(asm, rdi, 0, rsp)
+    x86::move(asm, rsp, rsi)
+    x86::pop(asm, 14)
+    x86::pop(asm, 13)
+    x86::pop(asm, 12)
+    x86::pop(asm, 3)
+    x86::pop(asm, rbp)
+    x86::ret(asm)
+
+    x86::label(asm, "rt.task.trampoline")
+    x86::pop(asm, r11)
+    x86::pop(asm, r10)
+    x86::set(asm, rbp, 0)
+    x86::sub_imm(asm, rsp, 16)
+    x86::push(asm, r10)
+    x86::set(asm, rax, tag_int)
+    x86::push(asm, rax)
+    x86::call_reg(asm, r11)
+    x86::jump(asm, "rt.start-failed")
+}
+
 func runtime_tail_blocks_for_os(runtime: str, os: str) list<Block> {
     asm := x86::start("")
     hash_buf256_routine(&mut asm)
+    task_routines(&mut asm)
     write_routine(&mut asm, os.clone())
     print_routines(&mut asm, os.clone())
     alloc_routine(&mut asm, os)
@@ -2863,13 +2951,19 @@ func runtime_tail_blocks_for_os(runtime: str, os: str) list<Block> {
     comparison_routines(&mut asm, runtime.clone())
     string_routines(&mut asm, runtime)
     blocks := x86::finish(&mut asm)
-    out := blocks.slice(1, blocks.len())
+    out    := blocks.slice(1, blocks.len())
     out.push(("rt.newline", [0x0a], []))
     for message in runtime_messages() { out.push(string_block(message.0, message.1)) }
     return out
 }
 
-func program_for_os(functions: list<Function>, strings: list<str>, entry: str, runtime: str, os: str) list<Block> {
+func program_for_os(
+    functions: list<Function>,
+    strings:   list<str>,
+    entry:     str,
+    runtime:   str,
+    os:        str
+) list<Block> {
     blocks := startup_blocks_for_os(entry, runtime.clone(), os.clone())
     for b in module_blocks_for_os(functions, runtime.clone(), os.clone()) { blocks.push(b) }
     for b in runtime_tail_blocks_for_os(runtime, os) { blocks.push(b) }

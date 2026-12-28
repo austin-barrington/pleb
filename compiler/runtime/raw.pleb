@@ -45,6 +45,17 @@ func atomic_store(address: int, value: int) {
 func atomic_load(address: int) int { return address }
 # Address of the runtime module's thread_entry function.
 func thread_entry_addr() int { return 0 }
+# Address of the runtime module's task_entry function.
+func task_entry_addr() int { return 0 }
+# Prepare a fresh stack frame at stack_top (16-byte aligned) to call entry_fn(arg_ptr).
+func task_init_stack(stack_top: int, entry_fn: int, arg_ptr: int) int { return stack_top }
+# Cooperatively switch stack: save current SP into *save_sp_ptr and load load_sp.
+func task_switch(save_sp_ptr: int, load_sp: int) {
+}
+# Fast thread-local slots for task scheduler (slot 0 = worker_ptr, slot 1 = task_ptr).
+func task_tls_get(slot: int) int { return 0 }
+func task_tls_set(slot: int, value: int) {
+}
 # Clone a Linux thread with CLONE_THREAD on stack_top (16-byte aligned).
 # Parent receives tid (or negative errno); child calls entry_fn(state_ptr) and exits via SYS_exit.
 func spawn_thread(stack_top: int, entry_fn: int, state_ptr: int) int { return 0 }

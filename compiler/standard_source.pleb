@@ -295,6 +295,82 @@ func std_mod_sync() list<str> {
     ]
 }
 
+func std_mod_task() list<str> {
+    return [
+        "# Cooperative M:N tasks scheduled across worker OS threads (zero syntax changes, same E033 ownership as sync::spawn).",
+        "#",
+        "# Use `task::spawn(fn, args...)` to launch a lightweight stackful task that shares worker threads",
+        "# with other tasks and yields automatically on channels, sync primitives, handle.join(),",
+        "# time::sleep(), and std/net socket/poll calls.",
+        "",
+        "import host/task",
+        "",
+        "# Pure helper: clamps detected CPU worker count into [1, 64].",
+        "func clamp_workers(n: int) int {",
+        "    if n < 1 { return 1 }",
+        "    if n > 64 { return 64 }",
+        "    return n",
+        "}",
+        "",
+        "# Pure helper: validates a task stack size (at least 16 KiB, at most 2 MiB).",
+        "func valid_stack_size(size: int) bool {",
+        "    return size >= 16384 && size <= 2097152",
+        "}",
+        "",
+        "# Cooperatively yields the current task to the next ready task on its worker.",
+        "# No-op when called from a plain OS thread outside a task.",
+        "func yield_now() {",
+        "    task::yield_now()",
+        "}",
+        "",
+        "# Returns the number of active task worker threads (0 before the first task::spawn).",
+        "func workers() int {",
+        "    return task::workers()",
+        "}",
+        "",
+        "law task_clamp_workers_bounds {",
+        "    for n: int: clamp_workers(n) >= 1 && clamp_workers(n) <= 64",
+        "}",
+        "proof {",
+        "    case n < 1 {",
+        "        done",
+        "    }",
+        "    case n >= 1 {",
+        "        case n > 64 {",
+        "            done",
+        "        }",
+        "        case n <= 64 {",
+        "            done",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "law task_clamp_workers_idempotent {",
+        "    for n: int: clamp_workers(clamp_workers(n)) == clamp_workers(n)",
+        "}",
+        "proof {",
+        "    case n < 1 {",
+        "        done",
+        "    }",
+        "    case n >= 1 {",
+        "        case n > 64 {",
+        "            done",
+        "        }",
+        "        case n <= 64 {",
+        "            done",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "law task_default_stack_valid {",
+        "    valid_stack_size(65536) && !valid_stack_size(4096) && !valid_stack_size(4194304)",
+        "}",
+        "proof {",
+        "    done",
+        "}",
+    ]
+}
+
 func std_mod_hash() list<str> {
     return [
         "import host/hash",
@@ -17226,6 +17302,7 @@ func module_names() list<str> {
         "std/list",
         "std/map",
         "std/sync",
+        "std/task",
         "std/hash",
         "std/math/bits",
         "std/unicode",
@@ -17288,6 +17365,7 @@ func module_lines(name: str) (list<str>, bool) {
     if name == "std/list" { return std_mod_list(), true }
     if name == "std/map" { return std_mod_map(), true }
     if name == "std/sync" { return std_mod_sync(), true }
+    if name == "std/task" { return std_mod_task(), true }
     if name == "std/hash" { return std_mod_hash(), true }
     if name == "std/math/bits" { return std_mod_math_bits(), true }
     if name == "std/unicode" { return std_mod_unicode(), true }
@@ -17352,6 +17430,7 @@ func modules() list<(str, list<str>)> {
         ("std/list", std_mod_list()),
         ("std/map", std_mod_map()),
         ("std/sync", std_mod_sync()),
+        ("std/task", std_mod_task()),
         ("std/hash", std_mod_hash()),
         ("std/math/bits", std_mod_math_bits()),
         ("std/unicode", std_mod_unicode()),
@@ -17433,6 +17512,20 @@ func std_exp_sync() (list<(str, str)>, list<(str, list<(str, str)>)>, list<(str,
     choices: list<(str, list<(str, list<str>)>)>
     aliases: list<(str, str)>
     locals: list<str> = ["Semaphore", "Mutex", "WaitGroup", "Once"]
+    return funcs, structs, choices, aliases, locals, true
+}
+
+func std_exp_task() (list<(str, str)>, list<(str, list<(str, str)>)>, list<(str, list<(str, list<str>)>)>, list<(str, str)>, list<str>, bool) {
+    funcs: list<(str, str)> = [
+        ("clamp_workers", "func(int) int"),
+        ("valid_stack_size", "func(int) bool"),
+        ("yield_now", "func()"),
+        ("workers", "func() int"),
+    ]
+    structs: list<(str, list<(str, str)>)>
+    choices: list<(str, list<(str, list<str>)>)>
+    aliases: list<(str, str)>
+    locals: list<str>
     return funcs, structs, choices, aliases, locals, true
 }
 
@@ -19116,6 +19209,7 @@ func std_exp_window() (list<(str, str)>, list<(str, list<(str, str)>)>, list<(st
 
 func std_exports(name: str) (list<(str, str)>, list<(str, list<(str, str)>)>, list<(str, list<(str, list<str>)>)>, list<(str, str)>, list<str>, bool) {
     if name == "std/sync" { return std_exp_sync() }
+    if name == "std/task" { return std_exp_task() }
     if name == "std/math/bits" { return std_exp_math_bits() }
     if name == "std/unicode" { return std_exp_unicode() }
     if name == "std/utf8" { return std_exp_utf8() }

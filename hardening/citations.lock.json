@@ -50,10 +50,10 @@
   {
     "proof": "hardening/proofs/NativeStorage.lean",
     "source": "compiler/emit.pleb",
-    "start": 32,
-    "end": 48,
+    "start": 27,
+    "end": 43,
     "func": "<top>",
-    "hash": "f984ef0aff5cc48a"
+    "hash": "a80aa8f7333ac252"
   },
   {
     "proof": "hardening/proofs/NativeStorage.lean",
@@ -74,50 +74,82 @@
   {
     "proof": "hardening/proofs/NativeStorage.lean",
     "source": "compiler/runtime/core_common.pleb",
-    "start": 3482,
-    "end": 3508,
+    "start": 71,
+    "end": 76,
+    "func": "<top>",
+    "hash": "a8f0608f5b8f466a"
+  },
+  {
+    "proof": "hardening/proofs/NativeStorage.lean",
+    "source": "compiler/runtime/core_common.pleb",
+    "start": 3489,
+    "end": 3515,
     "func": "contains_reference",
     "hash": "ab60d8aa806604d1"
   },
   {
     "proof": "hardening/proofs/NativeStorage.lean",
     "source": "compiler/runtime/core_common.pleb",
-    "start": 3484,
-    "end": 3484,
+    "start": 3491,
+    "end": 3491,
     "func": "contains_reference",
     "hash": "2b7cc02763354708"
   },
   {
     "proof": "hardening/proofs/NativeStorage.lean",
     "source": "compiler/runtime/core_common.pleb",
-    "start": 3545,
-    "end": 3578,
+    "start": 3568,
+    "end": 3615,
     "func": "channel_send",
-    "hash": "593dd44c25a2c823"
+    "hash": "390066a484ca0fc5"
   },
   {
     "proof": "hardening/proofs/NativeStorage.lean",
     "source": "compiler/runtime/core_common.pleb",
-    "start": 3580,
-    "end": 3622,
+    "start": 3617,
+    "end": 3682,
     "func": "channel_pop",
-    "hash": "e9e4cf371f89bf3c"
+    "hash": "d6eea825a7afa747"
   },
   {
     "proof": "hardening/proofs/NativeStorage.lean",
     "source": "compiler/runtime/core_common.pleb",
-    "start": 3686,
-    "end": 3746,
+    "start": 3766,
+    "end": 3828,
     "func": "thread_spawn",
-    "hash": "554e079d7b621428"
+    "hash": "4e449c31cef150f4"
   },
   {
     "proof": "hardening/proofs/NativeStorage.lean",
     "source": "compiler/runtime/core_common.pleb",
-    "start": 3813,
-    "end": 3850,
+    "start": 3912,
+    "end": 3949,
     "func": "drop_sync",
-    "hash": "8d9b836249a71433"
+    "hash": "3c9c0885215a41dc"
+  },
+  {
+    "proof": "hardening/proofs/NativeStorage.lean",
+    "source": "compiler/runtime/core_common.pleb",
+    "start": 4073,
+    "end": 4080,
+    "func": "task_wake",
+    "hash": "1f5ea9901dc30af3"
+  },
+  {
+    "proof": "hardening/proofs/NativeStorage.lean",
+    "source": "compiler/runtime/core_common.pleb",
+    "start": 4246,
+    "end": 4267,
+    "func": "worker_step_task",
+    "hash": "f9f9e8f3e9d0380d"
+  },
+  {
+    "proof": "hardening/proofs/NativeStorage.lean",
+    "source": "compiler/runtime/core_common.pleb",
+    "start": 4356,
+    "end": 4427,
+    "func": "task_spawn",
+    "hash": "2346311211a4df51"
   },
   {
     "proof": "hardening/proofs/OwnershipFlow.lean",

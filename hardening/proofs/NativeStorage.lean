@@ -1736,7 +1736,7 @@ end NativeStorage
 
 namespace NativeStorage
 
-/-- Tag words matching `compiler/runtime/core_common.pleb:26-43` and `compiler/emit.pleb:32-48`. -/
+/-- Tag words matching `compiler/runtime/core_common.pleb:26-43` and `compiler/emit.pleb:27-43`. -/
 inductive Tag where
   | unit | int | byte | bool | float
   | str | err | tuple | list | map | struct | choice | opt
@@ -1760,7 +1760,7 @@ def Tag.isSync : Tag → Bool
   | .channel | .thread => true
   | _ => false
 
-/-- Matches `tag < tag_tuple || tag > tag_opt` in `compiler/runtime/core_common.pleb:3484`. -/
+/-- Matches `tag < tag_tuple || tag > tag_opt` in `compiler/runtime/core_common.pleb:3491`. -/
 def Tag.isContainer : Tag → Bool
   | .tuple | .list | .map | .struct | .choice | .opt => true
   | _ => false
@@ -1795,7 +1795,7 @@ def eraseObj (o : TObj) : Obj :=
 def eraseHeap (H : THeap) : Heap :=
   { next := H.next, get := fun a => (H.get a).map eraseObj }
 
-/-! Fuel-bounded model of `contains_reference` (`compiler/runtime/core_common.pleb:3482-3508`).
+/-! Fuel-bounded model of `contains_reference` (`compiler/runtime/core_common.pleb:3489-3515`).
 Fail-closed: running out of fuel returns `true`, rejecting boundary transfer.
 Packed byte lists (`flags == 1`) store only unboxed byte immediates, so they contain no `tag_ref`. -/
 mutual
@@ -1864,7 +1864,7 @@ theorem packed_list_no_ref {H : THeap} {n a : Nat} {o : TObj}
     simp [containsRef, Tag.isContainer, hg, hlist, hpack]
   exact ⟨hc, no_ref_across_boundary (n + 1) ⟨.list, .obj a⟩ hc⟩
 
-/-- `channel_send` (`core_common.pleb:3545-3578`): rejects values with `tag_ref`, then retains `v`
+/-- `channel_send` (`core_common.pleb:3568-3615`): rejects values with `tag_ref`, then retains `v`
 and appends it into the channel object's queue, preserving `Inv`. -/
 theorem channel_send_sound {H : Heap} {R : List CV} {ch : Nat} {och : Obj} {v : CV}
     {th : THeap} {fuel : Nat} {tv : TVal}
@@ -1936,7 +1936,7 @@ theorem channel_send_sound {H : Heap} {R : List CV} {ch : Nat} {och : Obj} {v : 
     · simp [hac] at ha
       exact hI1.stat a o ha hs
 
-/-- `channel_recv` (`core_common.pleb:3580-3622`): transferring the head element `v` from channel
+/-- `channel_recv` (`core_common.pleb:3617-3682`): transferring the head element `v` from channel
 `ch`'s buffer into a consumer cell leaves total reference counts unchanged, preserving `Inv`. -/
 theorem channel_recv_sound {H : Heap} {R : List CV} {ch : Nat} {och : Obj} {v : CV} {rest : List CV}
     (hI : Inv H R []) (hch : H.get ch = some och) (hkids : och.kids = v :: rest) :
@@ -1978,7 +1978,7 @@ theorem channel_recv_sound {H : Heap} {R : List CV} {ch : Nat} {och : Obj} {v : 
     · subst hac; simp at ha; cases ha; exact absurd (hI.stat a och hch hs) (by simp [hkids])
     · simp [hac] at ha; exact hI.stat a o ha hs
 
-/-- `thread_spawn` (`core_common.pleb:3686-3746`): retains non-`ref` arguments into `args_buf`
+/-- `thread_spawn` (`core_common.pleb:3766-3828`): retains non-`ref` arguments into `args_buf`
 and allocates the thread object with `rc = 2` (parent handle + worker thread), keeping `Inv`. -/
 theorem thread_spawn_sound {H : Heap} {R : List CV} {args : List CV} {defv : CV}
     (hI : Inv H R [])
@@ -2062,13 +2062,73 @@ theorem thread_spawn_sound {H : Heap} {R : List CV} {args : List CV} {defv : CV}
     · simp only [ha, ite_false] at hg
       exact hI1.stat a oa hg hs
 
-/-- `drop_sync` (`core_common.pleb:3813-3850`): when a channel or thread handle hits refcount 0
+/-- `drop_sync` (`core_common.pleb:3912-3949`): when a channel or thread/task handle hits refcount 0
 (modeled as releasing the final reference via `Drain`), freeing it and recursively releasing
 its owned fields preserves `Inv` and leaves every live cell's denotation intact. -/
 theorem drop_sync_sound {H H' : Heap} {R pend : List CV} {A : List AV}
     (hI : Inv H R pend) (hA : DenL H R A) (hd : Drain H pend H') :
     Inv H' R [] ∧ DenL H' R A :=
   drain_sound hd hI hA
+
+/-! ## Cooperative M:N Task Scheduler (`std/task`) -/
+
+/-- `task_spawn` (`core_common.pleb:4356-4427`): rejects any argument with a reachable `tag_ref`,
+retains `defv :: args` into `args_buf`, and allocates the shared `tag_thread` handle with
+`rc = 2` (caller handle + running task), preserving `Inv`. -/
+theorem task_spawn_sound {H : Heap} {R : List CV} {args : List CV} {defv : CV}
+    {th : THeap} {fuel : Nat} {tvs : List TVal}
+    (hI : Inv H R [])
+    (hargs : ∀ x, cnt x args > 0 → ∃ o, H.get x = some o)
+    (hdef : ∀ x, cnt x [defv] > 0 → ∃ o, H.get x = some o)
+    (hbound : containsRefL th fuel tvs = false) :
+    NoRefWithinL th fuel tvs ∧
+    Inv (alloc (retainAll H (defv :: args))
+          { stat := false, rc := 2, kind := Tag.thread.toNat, kids := defv :: args })
+        (CV.obj H.next :: R) [CV.obj H.next] :=
+  ⟨no_ref_across_boundaryL fuel tvs hbound, thread_spawn_sound hI hargs hdef⟩
+
+/-- Atomic lifecycle state of a cooperative task (`core_common.pleb:71-76`). -/
+inductive TaskState where
+  | running | parking | parked | queued | done | yielding
+  deriving DecidableEq, Repr
+
+/-- State of one cooperative park/wake handoff between the worker scheduler and a waker. -/
+structure ParkHandoff where
+  state : TaskState
+  enqueued : Nat
+  deriving DecidableEq, Repr
+
+/-- Atomic waker transition (`task_wake`, `core_common.pleb:4073-4080`):
+`prev := atomic_swap(t, task_queued)`; enqueue `t` on its worker inbox iff `prev == task_parked`. -/
+def wakerStep (p : ParkHandoff) : ParkHandoff :=
+  { state := .queued
+    enqueued := if p.state = .parked then p.enqueued + 1 else p.enqueued }
+
+/-- Atomic scheduler transition after `task_switch` returns (`worker_step_task`,
+`core_common.pleb:4246-4267`): `prev := atomic_swap(t, task_parked)`; if `prev == task_queued`,
+restore `task_queued` and enqueue `t` on the worker's local run queue. -/
+def schedStep (p : ParkHandoff) : ParkHandoff :=
+  if p.state = .queued then
+    { state := .queued, enqueued := p.enqueued + 1 }
+  else
+    { state := .parked, enqueued := p.enqueued }
+
+/-- Zero-lost-wakeup and at-most-once-enqueue theorem: starting from `state = .parking, enqueued = 0`,
+under BOTH interleavings of `schedStep` and `wakerStep`, the task finishes in `.queued` with
+`enqueued = 1`. -/
+theorem task_park_wake_exact :
+    let init : ParkHandoff := { state := .parking, enqueued := 0 }
+    wakerStep (schedStep init) = { state := .queued, enqueued := 1 } ∧
+    schedStep (wakerStep init) = { state := .queued, enqueued := 1 } := by
+  exact ⟨rfl, rfl⟩
+
+/-- Parking without a concurrent waker settles cleanly in `.parked` with `enqueued = 0`,
+and any subsequent `wakerStep` enqueues the task exactly once. -/
+theorem task_park_then_later_wake :
+    let init : ParkHandoff := { state := .parking, enqueued := 0 }
+    schedStep init = { state := .parked, enqueued := 0 } ∧
+    wakerStep (schedStep init) = { state := .queued, enqueued := 1 } := by
+  exact ⟨rfl, rfl⟩
 
 end NativeStorage
 
@@ -2080,6 +2140,9 @@ end NativeStorage
 #print axioms NativeStorage.channel_recv_sound
 #print axioms NativeStorage.thread_spawn_sound
 #print axioms NativeStorage.drop_sync_sound
+#print axioms NativeStorage.task_spawn_sound
+#print axioms NativeStorage.task_park_wake_exact
+#print axioms NativeStorage.task_park_then_later_wake
 
 #print axioms NativeStorage.inv_retain
 #print axioms NativeStorage.drain_sound

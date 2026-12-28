@@ -7,7 +7,7 @@ Checks:
   1. Runs `docs-site/generate.py --pleb COMPILER --out <tmp>` cleanly.
   2. Verifies all required human pages (/index.html, /docs/*, /pkg/*) and LLM endpoints
      (/llms.txt, /llm/lang-brief.md, /llm/std-index.md, /llm/errors.json, /llm/full-brief.md,
-     58 /llm/pkg/*.md) exist and /llm/errors.json has all 46 codes (41 E-codes + 5 W-codes).
+     59 /llm/pkg/*.md) exist and /llm/errors.json has all 46 codes (41 E-codes + 5 W-codes).
   3. Enforces strict LLM token budgets:
      - /llm/lang-brief.md <= 1,500 tokens (both conservative chars/3.5 and subword estimator)
      - /llm/std-index.md  <= 800 tokens (both conservative chars/3.5 and subword estimator)
@@ -97,8 +97,8 @@ def main() -> int:
 
         pkg_mds = list((dist / "llm" / "pkg").glob("*.md"))
         pkg_htmls = list((dist / "pkg").glob("*/index.html"))
-        assert len(pkg_mds) >= 58, f"expected >= 58 /llm/pkg/*.md files, got {len(pkg_mds)}"
-        assert len(pkg_htmls) >= 58, f"expected >= 58 /pkg/*/index.html pages, got {len(pkg_htmls)}"
+        assert len(pkg_mds) >= 59, f"expected >= 59 /llm/pkg/*.md files, got {len(pkg_mds)}"
+        assert len(pkg_htmls) >= 59, f"expected >= 59 /pkg/*/index.html pages, got {len(pkg_htmls)}"
 
         err_json = json.loads((dist / "llm" / "errors.json").read_text(encoding="utf-8"))
         assert len(err_json["errors"]) >= 45, f"expected >= 45 error/warning entries, got {len(err_json['errors'])}"

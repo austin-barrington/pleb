@@ -873,6 +873,11 @@ func sleep(dur_tag: int, dur: int) (int, int) {
         sec_val = qv
         rem_val = rv
     }
+    if task_current() != 0 {
+        total_ns := sec_val * 1000000000 + rem_val
+        task_sleep_ns(total_ns)
+        return tag_err, 0
+    }
     req := raw::alloc(16)
     rem := raw::alloc(16)
     raw::store(req.clone(), 0, sec_val)
@@ -1341,4 +1346,65 @@ func float_to_int(x_tag: int, x: int) (int, int, int, int) {
         cur_v = nv
     }
     return cur_t, cur_v, tag_err, 0
+}
+
+# ---------------------------------------------------------------------------
+# macOS OS hooks for std/task M:N scheduler
+
+func os_num_cpus() int { return 4 }
+
+func os_thread_id() int {
+    return raw::ext("_pthread_self")
+}
+
+func os_task_stack_link_off() int { return 0 }
+
+func os_alloc_task_stack() (int, int) {
+    base := raw::alloc(65536)
+    if base <= 0 { return 0, 0 }
+    return base.clone(), base + 65536
+}
+
+func os_free_task_stack(base: int) {
+    raw::free(base, 65536)
+}
+
+func os_monotonic_ns_fast() int {
+    ts  := raw::alloc(16)
+    res := raw::ext("_clock_gettime", 6, ts.clone())
+    if res != 0 {
+        raw::free(ts, 16)
+        return 0
+    }
+    secs  := raw::load(ts.clone(), 0)
+    nsecs := raw::load(ts.clone(), 8)
+    raw::free(ts, 16)
+    return secs * 1000000000 + nsecs
+}
+
+func os_worker_init(w: int) bool { return true }
+
+func os_worker_wake(w: int) {
+    futex_wake_one(w + 104)
+}
+
+func os_epoll_del_fd(w: int, fd: int) {
+}
+
+func os_worker_wait(w: int, timeout_ms: int) {
+    if timeout_ms == 0 { return }
+    if timeout_ms < 0 {
+        futex_wait(w + 104, 1)
+        return
+    }
+    ms  := if timeout_ms > 5 { 5 } else { timeout_ms }
+    req := raw::alloc(16)
+    raw::store(req.clone(), 0, 0)
+    raw::store(req.clone(), 8, ms * 1000000)
+    raw::ext("_nanosleep", req.clone(), 0)
+    raw::free(req, 16)
+}
+
+func os_task_wait_fd(w: int, t: int, fd: int, events: int, timeout_ms: int) (int, bool) {
+    return 0, false
 }

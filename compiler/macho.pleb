@@ -74,6 +74,7 @@ func macos_imports(target: str) list<(str, str)> {
             ("_arc4random_buf", "_arc4random_buf"),
             ("_pthread_create", "_pthread_create"),
             ("_pthread_detach", "_pthread_detach"),
+            ("_pthread_self", "_pthread_self"),
             ("___ulock_wait", "___ulock_wait"),
             ("___ulock_wake", "___ulock_wake"),
     ]

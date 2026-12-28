@@ -76,6 +76,7 @@ modules = [
     "list",
     "map",
     "sync",
+    "task",
     "hash",
     "math/bits",
     "unicode",

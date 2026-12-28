@@ -127,5 +127,5 @@ pleb doc --format json main.pleb       # extract # doc comments, signatures, and
 - **Runnable Examples & Lean Replay:** [`pleblang/pleb-examples`](https://github.com/pleblang/pleb-examples) — 6 progressive tracks including `pleb check --certificates` replayed in **Lean `4.34.0`**, ownership before/after pairs, CLI JSON tool, worker pool, and a `FROM scratch` HTTP server.
 - **Language Guide:** [guide/GUIDE.md](GUIDE.md)
 - **Laws & Proofs Guide:** [guide/LAWS.md](LAWS.md)
-- **Standard Library Portal:** `/pkg/` (58 bundled modules, 323 Lean-replayed laws)
+- **Standard Library Portal:** `/pkg/` (59 bundled modules, 326 Lean-replayed laws)
 - **LLM Brief (`<= 1,500` tokens):** `/llm/lang-brief.md`

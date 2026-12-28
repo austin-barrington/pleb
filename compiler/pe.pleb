@@ -44,6 +44,7 @@ func win_imports() list<(str, list<str>)> {
             "WaitForSingleObject",
             "GetExitCodeProcess",
             "CreateThread",
+            "GetCurrentThreadId",
             "GetSystemTimePreciseAsFileTime",
             "Sleep",
             ]),

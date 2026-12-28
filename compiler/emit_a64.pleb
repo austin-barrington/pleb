@@ -21,29 +21,24 @@
 
 import a64
 
-type Block = (str, list<byte>, list<(str, int, str)>)
-type Instr = (str, int, int, int, str, list<int>)
-type Function = (str, int, int, int, list<Instr>, list<str>)
-type Asm = (list<Block>, str, list<byte>, list<(str, int, str)>)
-
 # The checking build (hardening/check-storage.sh) sets this to 1: retain and
 # release then fault on an object whose count is already zero, and freed
 # blocks are never reused, so a stale reference keeps seeing count zero.
 const checked_storage = 0
 
-const tag_int    = 1
-const tag_byte   = 2
-const tag_bool   = 3
-const tag_float  = 4
-const tag_str    = 5
-const tag_err    = 6
-const tag_tuple  = 7
-const tag_list   = 8
-const tag_map    = 9
-const tag_struct = 10
-const tag_choice = 11
-const tag_opt    = 12
-const tag_ref    = 13
+const tag_int     = 1
+const tag_byte    = 2
+const tag_bool    = 3
+const tag_float   = 4
+const tag_str     = 5
+const tag_err     = 6
+const tag_tuple   = 7
+const tag_list    = 8
+const tag_map     = 9
+const tag_struct  = 10
+const tag_choice  = 11
+const tag_opt     = 12
+const tag_ref     = 13
 const tag_big     = 14
 const tag_fn      = 15
 const tag_channel = 16
@@ -82,6 +77,11 @@ const x29 = 29
 const x30 = 30
 const sp  = 31
 const xzr = 31
+
+type Block = (str, list<byte>, list<(str, int, str)>)
+type Instr = (str, int, int, int, str, list<int>)
+type Function = (str, int, int, int, list<Instr>, list<str>)
+type Asm = (list<Block>, str, list<byte>, list<(str, int, str)>)
 
 func tag_offset(slot: int) int { return -16 * (slot + 1) }
 func payload_offset(slot: int) int { return -16 * (slot + 1) + 8 }
@@ -156,7 +156,12 @@ func fcache_evict(cache: &mut list<int>, slot: int) {
     if cache[idx.clone()] == slot { cache[idx] = -1 }
 }
 
-func compute_fixed_tags(code: &list<Instr>, types: &list<str>, arguments: int, frame: int) (list<int>, list<bool>) {
+func compute_fixed_tags(
+    code:      &list<Instr>,
+    types:     &list<str>,
+    arguments: int,
+    frame:     int
+) (list<int>, list<bool>) {
     addrs: list<bool>
     moved_src: list<bool>
     tags: list<int>
@@ -166,10 +171,12 @@ func compute_fixed_tags(code: &list<Instr>, types: &list<str>, arguments: int, f
         tags.push(0)
     }
     for idx := 0; idx < code.len(); idx = idx + 1 {
-        if code[idx.clone()].0 == "addr" && code[idx.clone()].2 >= 0 && code[idx.clone()].2 < frame {
+        if code[idx.clone()].0 == "addr" && code[idx.clone()].2 >= 0 && code[idx.clone()].2 <
+                frame {
             addrs[code[idx.clone()].2.clone()] = true
         }
-        if code[idx.clone()].0 == "move" && code[idx.clone()].2 >= 0 && code[idx.clone()].2 < frame {
+        if code[idx.clone()].0 == "move" && code[idx.clone()].2 >= 0 && code[idx.clone()].2 <
+                frame {
             moved_src[code[idx.clone()].2.clone()] = true
         }
     }
@@ -186,7 +193,7 @@ func compute_fixed_tags(code: &list<Instr>, types: &list<str>, arguments: int, f
 func function_blocks(function: Function, asm: &mut Asm, runtime: str, os: str) {
     name, arguments, results, frame, code, types := function
     fixed_tags, fn_addrs := compute_fixed_tags(&code, &types, arguments.clone(), frame.clone())
-    fcache     := fcache_empty()
+    fcache := fcache_empty()
     a64::label(asm, name.clone())
     a64::push_pair(asm, x29, x30)
     a64::move(asm, x29, sp)
@@ -241,7 +248,8 @@ func function_blocks(function: Function, asm: &mut Asm, runtime: str, os: str) {
             assign(asm, &types, a.clone(), true)
             fcache_evict(&mut fcache, a)
         } else if op == "copy" {
-            if types[a.clone()] == "float" && (types[b.clone()] == "float" || types[b.clone()] == "~float") {
+            if types[a.clone()] == "float" && (types[b.clone()] == "float" || types[b.clone()] ==
+                    "~float") {
                 sr := fcache_find(&fcache, b.clone())
                 if sr >= 0 {
                     a64::fmov_d(asm, 0, sr)
@@ -308,11 +316,11 @@ func function_blocks(function: Function, asm: &mut Asm, runtime: str, os: str) {
             a64::fmov_to_d(asm, da.clone(), x9)
             fcache[da - 2] = a
         } else if op == "fbranch-cmp" {
-            parts := text.split(" ")
+            parts  := text.split(" ")
             cmp_op := parts[0].clone()
-            yes := parts[1].clone()
-            no  := parts[2].clone()
-            lr := fcache_find(&fcache, b.clone())
+            yes    := parts[1].clone()
+            no     := parts[2].clone()
+            lr     := fcache_find(&fcache, b.clone())
             if lr < 0 {
                 a64::load(asm, x9, x29, payload_offset(b))
                 a64::fmov_to_d(asm, 0, x9)
@@ -356,9 +364,9 @@ func function_blocks(function: Function, asm: &mut Asm, runtime: str, os: str) {
             }
             a64::store(asm, x29, payload_offset(a), x9)
         } else if op == "ubranch-cmp" {
-            parts := text.split(" ")
+            parts  := text.split(" ")
             cmp_op := parts[0].clone()
-            cond := cond_ge
+            cond   := cond_ge
             if cmp_op == "<" { cond = cond_lt }
             else if cmp_op == "<=" { cond = cond_le }
             else if cmp_op == ">" { cond = cond_gt }
@@ -370,8 +378,8 @@ func function_blocks(function: Function, asm: &mut Asm, runtime: str, os: str) {
             a64::branch(asm, cond, parts[1].clone())
             a64::jump(asm, parts[2].clone())
         } else if op == "ibin" {
-            mask := operands[0].clone()
-            wrap := mask >= 4
+            mask     := operands[0].clone()
+            wrap     := mask >= 4
             both_i64 := (mask % 4) == 3
             if !both_i64 {
                 load_value(asm, x0, x1, b.clone())
@@ -417,7 +425,7 @@ func function_blocks(function: Function, asm: &mut Asm, runtime: str, os: str) {
                 a64::label(asm, uid + ".done")
             }
         } else if op == "idivrem" {
-            mask := operands[0].clone()
+            mask     := operands[0].clone()
             safe_div := operands[1].clone()
             both_i64 := (mask % 4) == 3
             if !both_i64 {
@@ -455,11 +463,11 @@ func function_blocks(function: Function, asm: &mut Asm, runtime: str, os: str) {
                 a64::label(asm, uid + ".done")
             }
         } else if op == "ibranch-cmp" {
-            parts := text.split(" ")
+            parts  := text.split(" ")
             cmp_op := parts[0].clone()
-            yes := parts[1].clone()
-            no  := parts[2].clone()
-            cond := cond_ge
+            yes    := parts[1].clone()
+            no     := parts[2].clone()
+            cond   := cond_ge
             if cmp_op == "<" { cond = cond_lt }
             else if cmp_op == "<=" { cond = cond_le }
             else if cmp_op == ">" { cond = cond_gt }
@@ -929,7 +937,15 @@ func header_size(tag: int) int {
 # Allocate an object and fill it with the values in `operands`, each retained.
 # rt.alloc returns the pointer in x0, moved immediately into x12 so rt.retain
 # calls on x0:x1 preserve it.
-func record(asm: &mut Asm, types: &list<str>, dst: int, tag: int, variant: int, descriptor: str, operands: list<int>) {
+func record(
+    asm:        &mut Asm,
+    types:      &list<str>,
+    dst:        int,
+    tag:        int,
+    variant:    int,
+    descriptor: str,
+    operands:   list<int>
+) {
     if tag == tag_list && variant == 1 {
         a64::set(asm, x0, 32 + operands.len())
         a64::call(asm, "rt.alloc")
@@ -997,10 +1013,10 @@ func int_result(asm: &mut Asm, dst: int, reg: int) {
 func intrinsic(asm: &mut Asm, dst: int, name: str, operands: list<int>, runtime: str, os: str) {
     uid := asm.0.len().to_str() + "_" + asm.2.len().to_str()
     if name.starts_with("ext:") {
-        sym := name.slice(4, name.len())
+        sym   := name.slice(4, name.len())
         count := operands.len()
         if os == "macos" {
-            is_open := sym == "_open" && count == 3
+            is_open     := sym == "_open" && count == 3
             stack_slots := if count > 8 { count - 8 } else { 0 }
             if is_open && stack_slots < 1 { stack_slots = 1 }
             if stack_slots % 2 == 1 { stack_slots = stack_slots + 1 }
@@ -1176,6 +1192,40 @@ func intrinsic(asm: &mut Asm, dst: int, name: str, operands: list<int>, runtime:
     } else if name == "thread_entry_addr" {
         a64::adr_label(asm, x1, runtime + "thread_entry")
         int_result(asm, dst, x1)
+    } else if name == "task_entry_addr" {
+        a64::adr_label(asm, x1, runtime + "task_entry")
+        int_result(asm, dst, x1)
+    } else if name == "task_init_stack" {
+        # operands: stack_top, entry_fn, arg_ptr -> returns initial sp (16-byte aligned)
+        word(asm, x9, &operands, 0)
+        word(asm, x10, &operands, 1)
+        word(asm, x11, &operands, 2)
+        a64::sub_imm(asm, x9, 96)
+        a64::set(asm, x12, 0)
+        a64::store(asm, x9, 0, x12)
+        a64::store(asm, x9, 8, x12)
+        a64::store(asm, x9, 16, x12)
+        a64::store(asm, x9, 24, x12)
+        a64::store(asm, x9, 32, x12)
+        a64::store(asm, x9, 40, x12)
+        a64::store(asm, x9, 48, x12)
+        a64::store(asm, x9, 56, x12)
+        a64::store(asm, x9, 64, x12)
+        a64::adr_label(asm, x12, "rt.task.trampoline")
+        a64::store(asm, x9, 72, x12)
+        a64::store(asm, x9, 80, x10)
+        a64::store(asm, x9, 88, x11)
+        int_result(asm, dst, x9)
+    } else if name == "task_switch" {
+        # operands: save_sp_ptr, load_sp
+        word(asm, x0, &operands, 0)
+        word(asm, x1, &operands, 1)
+        a64::call(asm, "rt.task.switch")
+    } else if name == "task_tls_get" {
+        a64::set(asm, x1, 0)
+        int_result(asm, dst, x1)
+    } else if name == "task_tls_set" {
+        # ARM64 uses the runtime tid-keyed TLS table.
     } else if name == "spawn_thread" {
         if os == "macos" {
             word(asm, x3, &operands, 2)
@@ -2065,7 +2115,7 @@ func integer_operands(asm: &mut Asm, routine: str) {
 
 func comparison_routines(asm: &mut Asm, runtime: str) {
     for name in ["lt", "le", "gt", "ge"] {
-        routine := "rt." + name
+        routine   := "rt." + name
         condition := cond_ge
         if name == "lt" { condition = cond_lt }
         if name == "le" { condition = cond_le }
@@ -2358,29 +2408,29 @@ func string_routines(asm: &mut Asm, runtime: str) {
 
 func runtime_messages() list<(str, str)> {
     return [
-        ("rt.m.divide", "integer division by zero"),
-        ("rt.m.storage-freed", "storage check: a value refers to a freed object"),
-        ("rt.m.byte-divide", "byte division by zero"),
-        ("rt.m.operands-add", "unsupported operands for +"),
-        ("rt.m.operands-sub", "unsupported operands for -"),
-        ("rt.m.operands-mul", "unsupported operands for *"),
-        ("rt.m.operands-div", "unsupported operands for /"),
-        ("rt.m.operands-rem", "unsupported operands for %"),
-        ("rt.m.operands-lt", "unsupported operands for <"),
-        ("rt.m.operands-le", "unsupported operands for <="),
-        ("rt.m.operands-gt", "unsupported operands for >"),
-        ("rt.m.operands-ge", "unsupported operands for >="),
-        ("rt.m.unary", "unsupported unary operator -"),
-        ("rt.m.equality", "equality is not supported for this value yet"),
-        ("rt.m.to_str", "to_str is not supported for this value yet"),
-        ("rt.m.memory", "out of memory"),
-        ("rt.m.write", "could not write output"),
-        ("rt.m.field-value", "cannot read field value"),
-        ("rt.m.callable", "value is not callable"),
-        ("rt.m.index-oob", "index or key is out of range"),
-        ("rt.m.index-neg", "index is negative or out of range"),
-        ("rt.s.true", "true"),
-        ("rt.s.false", "false"),
+            ("rt.m.divide", "integer division by zero"),
+            ("rt.m.storage-freed", "storage check: a value refers to a freed object"),
+            ("rt.m.byte-divide", "byte division by zero"),
+            ("rt.m.operands-add", "unsupported operands for +"),
+            ("rt.m.operands-sub", "unsupported operands for -"),
+            ("rt.m.operands-mul", "unsupported operands for *"),
+            ("rt.m.operands-div", "unsupported operands for /"),
+            ("rt.m.operands-rem", "unsupported operands for %"),
+            ("rt.m.operands-lt", "unsupported operands for <"),
+            ("rt.m.operands-le", "unsupported operands for <="),
+            ("rt.m.operands-gt", "unsupported operands for >"),
+            ("rt.m.operands-ge", "unsupported operands for >="),
+            ("rt.m.unary", "unsupported unary operator -"),
+            ("rt.m.equality", "equality is not supported for this value yet"),
+            ("rt.m.to_str", "to_str is not supported for this value yet"),
+            ("rt.m.memory", "out of memory"),
+            ("rt.m.write", "could not write output"),
+            ("rt.m.field-value", "cannot read field value"),
+            ("rt.m.callable", "value is not callable"),
+            ("rt.m.index-oob", "index or key is out of range"),
+            ("rt.m.index-neg", "index is negative or out of range"),
+            ("rt.s.true", "true"),
+            ("rt.s.false", "false"),
     ]
 }
 
@@ -2404,9 +2454,38 @@ func startup_blocks_for_os(entry: str, runtime: str, os: str) list<Block> {
     return a64::finish(&mut asm)
 }
 
+func task_routines(asm: &mut Asm) {
+    # Cooperative stack switch: x0 = &save_sp, x1 = load_sp (preserves x28 globals).
+    a64::label(asm, "rt.task.switch")
+    a64::push_pair(asm, x29, x30)
+    a64::push_pair(asm, x19, 20)
+    a64::push_pair(asm, 21, 22)
+    a64::push_pair(asm, 23, 24)
+    a64::push_pair(asm, 25, 26)
+    a64::move(asm, x9, sp)
+    a64::store(asm, x0, 0, x9)
+    a64::move(asm, sp, x1)
+    a64::pop_pair(asm, 25, 26)
+    a64::pop_pair(asm, 23, 24)
+    a64::pop_pair(asm, 21, 22)
+    a64::pop_pair(asm, x19, 20)
+    a64::pop_pair(asm, x29, x30)
+    a64::ret(asm)
+
+    a64::label(asm, "rt.task.trampoline")
+    a64::pop_pair(asm, x9, x10)
+    a64::set(asm, x29, 0)
+    a64::sub_imm(asm, sp, 16)
+    a64::set(asm, x11, tag_int)
+    a64::push_pair(asm, x11, x10)
+    a64::blr(asm, x9)
+    a64::jump(asm, "rt.start-failed")
+}
+
 func runtime_tail_blocks_for_os(runtime: str, os: str, prefix_len: int) list<Block> {
     asm := a64::start("")
     helper_routines(&mut asm)
+    task_routines(&mut asm)
     write_routine(&mut asm, os.clone())
     print_routines(&mut asm, os.clone())
     alloc_routine(&mut asm, os)
@@ -2415,8 +2494,8 @@ func runtime_tail_blocks_for_os(runtime: str, os: str, prefix_len: int) list<Blo
     comparison_routines(&mut asm, runtime.clone())
     string_routines(&mut asm, runtime)
     blocks := a64::finish(&mut asm)
-    out := blocks.slice(1, blocks.len())
-    total := prefix_len
+    out    := blocks.slice(1, blocks.len())
+    total  := prefix_len
     for block in out.clone() { total = total + block.1.len() }
     if total % 8 != 0 {
         out.push(("rt.align", [0x00, 0x00, 0x00, 0x00], []))
@@ -2426,7 +2505,13 @@ func runtime_tail_blocks_for_os(runtime: str, os: str, prefix_len: int) list<Blo
     return out
 }
 
-func program_for_os(functions: list<Function>, strings: list<str>, entry: str, runtime: str, os: str) list<Block> {
+func program_for_os(
+    functions: list<Function>,
+    strings:   list<str>,
+    entry:     str,
+    runtime:   str,
+    os:        str
+) list<Block> {
     blocks := startup_blocks_for_os(entry, runtime.clone(), os.clone())
     for b in module_blocks_for_os(functions, runtime.clone(), os.clone()) { blocks.push(b) }
     prefix_len := 0

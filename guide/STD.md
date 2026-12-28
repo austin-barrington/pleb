@@ -1,6 +1,6 @@
 # The standard library
 
-`std/*` ships 58 bundled zero-dependency modules written in Pleb (`323` Lean-replayed laws), checked by the same compiler. Browse the complete 58-module API reference and Verified Law Badges at [`/pkg/`](https://pleblang.org/pkg/) or inspect any module locally with `pleb doc --std`. The tables below summarize the prelude and core foundational primitives.
+`std/*` ships 59 bundled zero-dependency modules written in Pleb (`326` Lean-replayed laws), checked by the same compiler. Browse the complete 59-module API reference and Verified Law Badges at [`/pkg/`](https://pleblang.org/pkg/) or inspect any module locally with `pleb doc --std`. The tables below summarize the prelude and core foundational primitives.
 
 ## `std` — prelude
 
@@ -157,6 +157,16 @@ Conversion to `str` is total: every primitive and container has a `to_str()` in 
 | `h.join` | `() (value, err)` | block until thread ends |
 
 Channels are the only sharing primitive. See GUIDE.md §Concurrency.
+
+## `std/task`
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `spawn` | `(func(...), args...) sync.handle` | start a cooperative M:N task on the worker pool |
+| `yield_now` | `()` | yield the current task to other runnable tasks |
+| `workers` | `() int` | active OS worker count (`0` before first `task::spawn`) |
+
+Tasks reuse `sync.handle`, `E033` borrow exclusion, and `std/sync` channels; channels, `join()`, `time::sleep()`, and Linux sockets park tasks cooperatively.
 
 ## `std/hash`
 

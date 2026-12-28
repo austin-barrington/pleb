@@ -68,6 +68,13 @@ const f64_qnan_bits  = 9221120237041090560
 
 const thread_stack_size = 2097152
 
+const task_running = 0
+const task_parking = 1
+const task_parked  = 2
+const task_queued  = 3
+const task_done    = 4
+const task_yield   = 5
+
 # Strings.
 
 func new_str(length: int) int {
@@ -3507,14 +3514,15 @@ func contains_reference(tag: int, payload: int) bool {
     return found
 }
 
-# Channel object layout (104 bytes):
+# Channel object layout (120 bytes):
 #   +0 refcount, +8 lock, +16 recv_seq (futex word for receivers), +24 capacity, +32 closed,
 #   +40 waiting, +48 def_tag, +56 def_pay, +64 items_ptr, +72 items_cap,
-#   +80 head, +88 count, +96 send_seq (futex word for senders).
+#   +80 head, +88 count, +96 send_seq (futex word for senders),
+#   +104 recv_task_head (parked receiver tasks), +112 send_task_head (parked sender tasks).
 func channel_new(cap_tag: int, cap: int, def_tag: int, def_pay: int) (int, int) {
     capacity  := check_index(cap_tag, cap)
     items_cap := if capacity > 0 { capacity.clone() } else { 1 }
-    obj       := raw::alloc(104)
+    obj       := raw::alloc(120)
     items     := raw::alloc(16 * items_cap.clone())
     raw::retain(def_tag.clone(), def_pay.clone())
     raw::store(obj.clone(), 0, 1)
@@ -3530,7 +3538,22 @@ func channel_new(cap_tag: int, cap: int, def_tag: int, def_pay: int) (int, int) 
     raw::store(obj.clone(), 80, 0)
     raw::store(obj.clone(), 88, 0)
     raw::store(obj.clone(), 96, 0)
+    raw::store(obj.clone(), 104, 0)
+    raw::store(obj.clone(), 112, 0)
     return tag_channel, obj
+}
+
+func ch_push_waiter(ch: int, off: int, t: int) {
+    raw::store(t.clone(), 48, raw::load(ch.clone(), off.clone()))
+    raw::store(ch, off, t)
+}
+
+func ch_pop_waiter(ch: int, off: int) int {
+    t := raw::load(ch.clone(), off.clone())
+    if t == 0 { return 0 }
+    raw::store(ch, off, raw::load(t.clone(), 48))
+    raw::store(t.clone(), 48, 0)
+    return t
 }
 
 func channel_notify(ch: int) {
@@ -3562,16 +3585,30 @@ func channel_send(ch_tag: int, ch: int, val_tag: int, val_pay: int) (int, int) {
             raw::store(items.clone(), 16 * pos.clone(), val_tag)
             raw::store(items, 16 * pos + 8, val_pay)
             raw::store(ch.clone(), 88, count + 1)
-            next := (raw::load(ch.clone(), 16) + 1) % 2147483647
+            wake_r := ch_pop_waiter(ch.clone(), 104)
+            next   := (raw::load(ch.clone(), 16) + 1) % 2147483647
             raw::atomic_store(ch.clone() + 16, next)
             spin_unlock(ch.clone() + 8)
-            futex_wake_one(ch + 16)
+            if wake_r != 0 {
+                task_wake(wake_r)
+            } else {
+                futex_wake_one(ch + 16)
+            }
             return tag_err, 0
         }
-        seq := raw::load(ch.clone(), 96)
-        spin_unlock(ch.clone() + 8)
-        futex_wait(ch.clone() + 96, seq)
-        spin_lock(ch.clone() + 8)
+        cur_t := task_current()
+        if cur_t != 0 {
+            ch_push_waiter(ch.clone(), 112, cur_t.clone())
+            raw::atomic_store(cur_t.clone(), task_parking)
+            spin_unlock(ch.clone() + 8)
+            task_park_current(cur_t)
+            spin_lock(ch.clone() + 8)
+        } else {
+            seq := raw::load(ch.clone(), 96)
+            spin_unlock(ch.clone() + 8)
+            futex_wait(ch.clone() + 96, seq)
+            spin_lock(ch.clone() + 8)
+        }
     }
     spin_unlock(ch + 8)
     return tag_err, message("send on closed channel")
@@ -3580,16 +3617,34 @@ func channel_send(ch_tag: int, ch: int, val_tag: int, val_pay: int) (int, int) {
 func channel_pop(ch: int) (bool, int, int) {
     spin_lock(ch.clone() + 8)
     raw::store(ch.clone(), 40, raw::load(ch.clone(), 40) + 1)
-    if raw::load(ch.clone(), 24) == 0 {
-        next := (raw::load(ch.clone(), 96) + 1) % 2147483647
-        raw::atomic_store(ch.clone() + 96, next)
-        futex_wake_one(ch.clone() + 96)
-    }
     for raw::load(ch.clone(), 88) == 0 && raw::load(ch.clone(), 32) == 0 {
-        seq := raw::load(ch.clone(), 16)
-        spin_unlock(ch.clone() + 8)
-        futex_wait(ch.clone() + 16, seq)
-        spin_lock(ch.clone() + 8)
+        wake_s       := 0
+        wake_s_futex := false
+        if raw::load(ch.clone(), 24) == 0 {
+            wake_s = ch_pop_waiter(ch.clone(), 112)
+            if wake_s == 0 {
+                next := (raw::load(ch.clone(), 96) + 1) % 2147483647
+                raw::atomic_store(ch.clone() + 96, next)
+                wake_s_futex = true
+            }
+        }
+        cur_t := task_current()
+        if cur_t != 0 {
+            ch_push_waiter(ch.clone(), 104, cur_t.clone())
+            raw::atomic_store(cur_t.clone(), task_parking)
+            spin_unlock(ch.clone() + 8)
+            if wake_s != 0 { task_wake(wake_s) }
+            if wake_s_futex { futex_wake_one(ch.clone() + 96) }
+            task_park_current(cur_t)
+            spin_lock(ch.clone() + 8)
+        } else {
+            seq := raw::load(ch.clone(), 16)
+            spin_unlock(ch.clone() + 8)
+            if wake_s != 0 { task_wake(wake_s) }
+            if wake_s_futex { futex_wake_one(ch.clone() + 96) }
+            futex_wait(ch.clone() + 16, seq)
+            spin_lock(ch.clone() + 8)
+        }
     }
     raw::store(ch.clone(), 40, raw::load(ch.clone(), 40) - 1)
     count := raw::load(ch.clone(), 88)
@@ -3601,10 +3656,15 @@ func channel_pop(ch: int) (bool, int, int) {
         vp        := raw::load(items, 16 * head.clone() + 8)
         raw::store(ch.clone(), 80, (head + 1) % items_cap)
         raw::store(ch.clone(), 88, count - 1)
-        next2 := (raw::load(ch.clone(), 96) + 1) % 2147483647
+        wake_s := ch_pop_waiter(ch.clone(), 112)
+        next2  := (raw::load(ch.clone(), 96) + 1) % 2147483647
         raw::atomic_store(ch.clone() + 96, next2)
         spin_unlock(ch.clone() + 8)
-        futex_wake_one(ch + 96)
+        if wake_s != 0 {
+            task_wake(wake_s)
+        } else {
+            futex_wake_one(ch + 96)
+        }
         return true, vt, vp
     }
     spin_unlock(ch + 8)
@@ -3636,11 +3696,17 @@ func channel_close(ch_tag: int, ch: int) (int, int) {
         return tag_err, message("channel is already closed")
     }
     raw::store(ch.clone(), 32, 1)
+    r_waiters := raw::load(ch.clone(), 104)
+    s_waiters := raw::load(ch.clone(), 112)
+    raw::store(ch.clone(), 104, 0)
+    raw::store(ch.clone(), 112, 0)
     next_r := (raw::load(ch.clone(), 16) + 1) % 2147483647
     raw::atomic_store(ch.clone() + 16, next_r)
     next_s := (raw::load(ch.clone(), 96) + 1) % 2147483647
     raw::atomic_store(ch.clone() + 96, next_s)
     spin_unlock(ch.clone() + 8)
+    task_wake_list(r_waiters)
+    task_wake_list(s_waiters)
     futex_wake_all(ch.clone() + 16)
     futex_wake_all(ch + 96)
     return tag_err, 0
@@ -3662,23 +3728,37 @@ func channel_len(ch_tag: int, ch: int) (int, int) {
     return tag_int, count
 }
 
-# Thread object layout (96 bytes):
-#   +0 refcount, +8 joined_flag, +16 done_futex, +24 fn_addr, +32 args_buf,
-#   +40 arg_count, +48 mode (0=Void,1=Fallible,2=Value,3=FalliblePair),
-#   +56 def_tag, +64 def_pay, +72 res_buf (32 bytes), +80 stack_base, +88 spawn_errno.
+# Thread / task handle layout (112 bytes):
+#   +0 refcount, +8 joined_flag, +16 done_futex, +24 fn_addr (or Worker* when mode==4),
+#   +32 args_buf, +40 arg_count, +48 mode (0=Void,1=Fallible,2=Value,3=FalliblePair,4=TaskWorker),
+#   +56 def_tag, +64 def_pay, +72 res_buf (32 bytes), +80 stack_base, +88 spawn_errno,
+#   +96 join_lock, +104 join_waiters.
+func handle_notify_done(state_ptr: int) {
+    spin_lock(state_ptr.clone() + 96)
+    raw::atomic_store(state_ptr.clone() + 16, 1)
+    waiters := raw::load(state_ptr.clone(), 104)
+    raw::store(state_ptr.clone(), 104, 0)
+    spin_unlock(state_ptr.clone() + 96)
+    task_wake_list(waiters)
+    futex_wake_all(state_ptr + 16)
+}
+
 func thread_entry(state_ptr: int) int {
+    mode := raw::load(state_ptr.clone(), 48)
+    if mode == 4 {
+        task_worker_run(raw::load(state_ptr.clone(), 24))
+        return raw::load(state_ptr, 80)
+    }
     fn_addr    := raw::load(state_ptr.clone(), 24)
     args_buf   := raw::load(state_ptr.clone(), 32)
     arg_count  := raw::load(state_ptr.clone(), 40)
-    mode       := raw::load(state_ptr.clone(), 48)
     res_buf    := raw::load(state_ptr.clone(), 72)
     stack_base := raw::load(state_ptr.clone(), 80)
     res_count  := 0
     if mode == 1 || mode == 2 { res_count = 1 }
     if mode == 3 { res_count = 2 }
     raw::call_thread_fn(fn_addr, args_buf, arg_count, res_buf, res_count)
-    raw::atomic_store(state_ptr.clone() + 16, 1)
-    futex_wake_all(state_ptr.clone() + 16)
+    handle_notify_done(state_ptr.clone())
     raw::release(tag_thread, state_ptr)
     return stack_base
 }
@@ -3715,7 +3795,7 @@ func thread_spawn(
     raw::store(res_buf.clone(), 16, 0)
     raw::store(res_buf.clone(), 24, 0)
     stack_base := os_alloc_stack(thread_stack_size)
-    obj        := raw::alloc(96)
+    obj        := raw::alloc(112)
     raw::retain(def_tag.clone(), def_pay.clone())
     raw::store(obj.clone(), 0, 2)
     raw::store(obj.clone(), 8, 0)
@@ -3729,13 +3809,15 @@ func thread_spawn(
     raw::store(obj.clone(), 72, res_buf)
     raw::store(obj.clone(), 80, if stack_base < 0 { 0 } else { stack_base.clone() })
     raw::store(obj.clone(), 88, 0)
+    raw::store(obj.clone(), 96, 0)
+    raw::store(obj.clone(), 104, 0)
     if stack_base < 0 {
         raw::store(obj.clone(), 0, 1)
         raw::store(obj.clone(), 88, stack_base)
         return tag_thread, obj
     }
-    tid := raw::spawn_thread(stack_base.clone() + thread_stack_size, raw::thread_entry_addr(),
-            obj.clone())
+    stack_top := if stack_base > 0 { stack_base.clone() + thread_stack_size } else { 0 }
+    tid       := raw::spawn_thread(stack_top, raw::thread_entry_addr(), obj.clone())
     if tid < 0 {
         if stack_base > 0 { os_free_stack(stack_base, thread_stack_size) }
         raw::store(obj.clone(), 0, 1)
@@ -3748,6 +3830,23 @@ func thread_spawn(
 func thread_wait(th: int) int {
     spawn_err := raw::load(th.clone(), 88)
     if spawn_err < 0 { return os_error(spawn_err) }
+    if raw::atomic_load(th.clone() + 16) != 0 { return 0 }
+    cur_t := task_current()
+    if cur_t != 0 {
+        for raw::atomic_load(th.clone() + 16) == 0 {
+            spin_lock(th.clone() + 96)
+            if raw::atomic_load(th.clone() + 16) != 0 {
+                spin_unlock(th.clone() + 96)
+                break
+            }
+            raw::store(cur_t.clone(), 48, raw::load(th.clone(), 104))
+            raw::store(th.clone(), 104, cur_t.clone())
+            raw::atomic_store(cur_t.clone(), task_parking)
+            spin_unlock(th.clone() + 96)
+            task_park_current(cur_t.clone())
+        }
+        return 0
+    }
     for raw::atomic_load(th.clone() + 16) == 0 {
         futex_wait(th.clone() + 16, 0)
     }
@@ -3823,7 +3922,7 @@ func drop_sync(tag_word: int, obj: int) int {
                     pos + 8))
         }
         raw::free(items, 16 * items_cap)
-        raw::free(obj, 104)
+        raw::free(obj, 120)
         return 0
     }
     if tag_word == tag_thread {
@@ -3844,9 +3943,498 @@ func drop_sync(tag_word: int, obj: int) int {
             raw::release(raw::load(res_buf.clone(), 16), raw::load(res_buf.clone(), 24))
         }
         raw::free(res_buf, 32)
-        raw::free(obj, 96)
+        raw::free(obj, 112)
     }
     return 0
+}
+
+# ---------------------------------------------------------------------------
+# Cooperative M:N task scheduler (std/task).
+#
+# Scheduler layout (4096 bytes, pointer at [globals + 2056], init lock at [globals + 2048]):
+#   +0    num_workers (1..64)
+#   +8    next_rr (round-robin counter)
+#   +16   fast_tls (1 if raw::task_tls_get/set works natively, else 0)
+#   +24   rr_lock
+#   +32   workers[64] (8 bytes each: +32..+543)
+#   +560  pool_lock
+#   +568  stack_pool (recycled task stacks, linked at base + os_task_stack_link_off())
+#   +576  stack_pool_len (capped at 256)
+#   +1024 tls_table[64] (24 bytes each: +0 tid, +8 worker_ptr, +16 task_ptr)
+#
+# Worker layout (128 bytes):
+#   +0   sched_sp      +8   epfd          +16  wfd
+#   +24  local_head    +32  local_tail
+#   +40  inbox_lock    +48  inbox_head    +56  inbox_tail
+#   +64  timer_head    +72  reserved      +80  reserved
+#   +88  worker_id     +96  wake_seq      +104 sleeping
+#   +112 sched_ptr     +120 reserved
+#
+# Task layout (96 bytes):
+#   +0   state (0=RUN,1=PARKING,2=PARKED,3=QUEUED,4=DONE,5=YIELD)
+#   +8   saved_sp      +16  stack_base    +24  handle_ptr
+#   +32  home_worker   +40  next_run      +48  wait_next
+#   +56  wait_fd       +64  wait_events   +72  deadline_ns
+#   +80  timer_next    +88  on_timer
+
+func task_tls_read(slot: int) int {
+    sched := raw::atomic_load(raw::globals() + 2056)
+    if sched == 0 { return 0 }
+    if raw::load(sched.clone(), 16) != 0 {
+        return raw::task_tls_get(slot)
+    }
+    tid   := os_thread_id()
+    n     := raw::load(sched.clone(), 0)
+    table := sched + 1024
+    for i := 0; i < n; i = i + 1 {
+        if raw::atomic_load(table.clone() + i.clone() * 24) == tid {
+            return raw::load(table, i * 24 + 8 + slot * 8)
+        }
+    }
+    return 0
+}
+
+func task_worker_current() int {
+    return task_tls_read(0)
+}
+
+func task_current() int {
+    return task_tls_read(1)
+}
+
+func worker_set_current_task(w: int, t: int) {
+    sched := raw::load(w.clone(), 112)
+    if raw::load(sched.clone(), 16) != 0 {
+        raw::task_tls_set(1, t)
+        return
+    }
+    wid := raw::load(w, 88)
+    raw::store(sched + 1024 + wid * 24, 16, t)
+}
+
+func worker_push_local(w: int, t: int) {
+    raw::store(t.clone(), 40, 0)
+    tail := raw::load(w.clone(), 32)
+    if tail == 0 {
+        raw::store(w.clone(), 24, t.clone())
+        raw::store(w, 32, t)
+    } else {
+        raw::store(tail, 40, t.clone())
+        raw::store(w, 32, t)
+    }
+}
+
+func worker_pop_local(w: int) int {
+    head := raw::load(w.clone(), 24)
+    if head == 0 { return 0 }
+    next := raw::load(head.clone(), 40)
+    raw::store(head.clone(), 40, 0)
+    raw::store(w.clone(), 24, next.clone())
+    if next == 0 { raw::store(w, 32, 0) }
+    return head
+}
+
+func worker_enqueue(w: int, t: int) {
+    spin_lock(w.clone() + 40)
+    raw::store(t.clone(), 40, 0)
+    tail := raw::load(w.clone(), 56)
+    if tail == 0 {
+        raw::store(w.clone(), 48, t.clone())
+        raw::store(w.clone(), 56, t)
+    } else {
+        raw::store(tail, 40, t.clone())
+        raw::store(w.clone(), 56, t)
+    }
+    spin_unlock(w.clone() + 40)
+    if raw::atomic_swap(w.clone() + 104, 0) != 0 {
+        os_worker_wake(w)
+    }
+}
+
+func worker_drain_inbox(w: int) bool {
+    spin_lock(w.clone() + 40)
+    head := raw::load(w.clone(), 48)
+    tail := raw::load(w.clone(), 56)
+    raw::store(w.clone(), 48, 0)
+    raw::store(w.clone(), 56, 0)
+    spin_unlock(w.clone() + 40)
+    if head == 0 { return false }
+    ltail := raw::load(w.clone(), 32)
+    if ltail == 0 {
+        raw::store(w.clone(), 24, head)
+        raw::store(w, 32, tail)
+    } else {
+        raw::store(ltail, 40, head)
+        raw::store(w, 32, tail)
+    }
+    return true
+}
+
+func task_wake(t: int) {
+    if t == 0 { return }
+    prev := raw::atomic_swap(t.clone(), task_queued)
+    if prev == task_parked {
+        w := raw::load(t.clone(), 32)
+        worker_enqueue(w, t)
+    }
+}
+
+func task_wake_list(head: int) {
+    cur := head
+    for cur != 0 {
+        next := raw::load(cur.clone(), 48)
+        raw::store(cur.clone(), 48, 0)
+        task_wake(cur)
+        cur = next
+    }
+}
+
+func worker_add_timer(w: int, t: int, deadline_ns: int) {
+    raw::store(t.clone(), 72, deadline_ns.clone())
+    raw::store(t.clone(), 88, 1)
+    head := raw::load(w.clone(), 64)
+    if head == 0 || deadline_ns < raw::load(head.clone(), 72) {
+        raw::store(t.clone(), 80, head)
+        raw::store(w, 64, t)
+        return
+    }
+    prev := head
+    cur  := raw::load(prev.clone(), 80)
+    for cur != 0 && raw::load(cur.clone(), 72) <= deadline_ns {
+        prev = cur
+        cur = raw::load(prev.clone(), 80)
+    }
+    raw::store(t.clone(), 80, cur)
+    raw::store(prev, 80, t)
+}
+
+func worker_remove_timer(w: int, t: int) {
+    if raw::load(t.clone(), 88) == 0 { return }
+    raw::store(t.clone(), 88, 0)
+    head := raw::load(w.clone(), 64)
+    if head == t {
+        raw::store(w, 64, raw::load(t.clone(), 80))
+        raw::store(t, 80, 0)
+        return
+    }
+    prev := head
+    for prev != 0 {
+        cur := raw::load(prev.clone(), 80)
+        if cur == t {
+            raw::store(prev, 80, raw::load(t.clone(), 80))
+            raw::store(t, 80, 0)
+            return
+        }
+        prev = cur
+    }
+}
+
+func worker_fire_timers(w: int) bool {
+    head := raw::load(w.clone(), 64)
+    if head == 0 { return false }
+    now   := os_monotonic_ns_fast()
+    fired := false
+    for head != 0 && raw::load(head.clone(), 72) <= now {
+        next := raw::load(head.clone(), 80)
+        raw::store(w.clone(), 64, next.clone())
+        raw::store(head.clone(), 80, 0)
+        raw::store(head.clone(), 88, 0)
+        wfd := raw::load(head.clone(), 56)
+        if wfd >= 0 {
+            os_epoll_del_fd(w.clone(), wfd)
+            raw::store(head.clone(), 56, -1)
+        }
+        raw::store(head.clone(), 64, 0)
+        raw::atomic_store(head.clone(), task_queued)
+        worker_push_local(w.clone(), head)
+        fired = true
+        head = next
+    }
+    return fired
+}
+
+func worker_next_timeout_ms(w: int) int {
+    head := raw::load(w, 64)
+    if head == 0 { return -1 }
+    now := os_monotonic_ns_fast()
+    dl  := raw::load(head, 72)
+    if dl <= now { return 0 }
+    ms := (dl - now + 999999) / 1000000
+    if ms < 1 { return 1 }
+    if ms > 60000 { return 60000 }
+    return ms
+}
+
+func task_park_current(t: int) {
+    w := task_worker_current()
+    raw::task_switch(t + 8, raw::load(w, 0))
+}
+
+func task_yield_current() {
+    t := task_current()
+    if t == 0 { return }
+    w := task_worker_current()
+    raw::atomic_store(t.clone(), task_yield)
+    raw::task_switch(t + 8, raw::load(w, 0))
+}
+
+func task_sleep_ns(ns: int) {
+    t := task_current()
+    if t == 0 { return }
+    w := task_worker_current()
+    worker_add_timer(w.clone(), t.clone(), os_monotonic_ns_fast() + ns)
+    raw::atomic_store(t.clone(), task_parked)
+    raw::task_switch(t + 8, raw::load(w, 0))
+}
+
+func task_wait_fd(fd: int, events: int, timeout_ms: int) (int, bool) {
+    t := task_current()
+    if t == 0 { return 0, false }
+    w := task_worker_current()
+    return os_task_wait_fd(w, t, fd, events, timeout_ms)
+}
+
+func task_entry(task_ptr: int) int {
+    handle    := raw::load(task_ptr.clone(), 24)
+    fn_addr   := raw::load(handle.clone(), 24)
+    args_buf  := raw::load(handle.clone(), 32)
+    arg_count := raw::load(handle.clone(), 40)
+    mode      := raw::load(handle.clone(), 48)
+    res_buf   := raw::load(handle.clone(), 72)
+    res_count := 0
+    if mode == 1 || mode == 2 { res_count = 1 }
+    if mode == 3 { res_count = 2 }
+    raw::call_thread_fn(fn_addr, args_buf, arg_count, res_buf, res_count)
+    handle_notify_done(handle.clone())
+    raw::release(tag_thread, handle)
+    w := task_worker_current()
+    raw::atomic_store(task_ptr.clone(), task_done)
+    raw::task_switch(task_ptr + 8, raw::load(w, 0))
+    return 0
+}
+
+func sched_alloc_stack(sched: int) (int, int) {
+    spin_lock(sched.clone() + 560)
+    base := raw::load(sched.clone(), 568)
+    if base != 0 {
+        link_off := os_task_stack_link_off()
+        raw::store(sched.clone(), 568, raw::load(base.clone(), link_off.clone()))
+        raw::store(sched.clone(), 576, raw::load(sched.clone(), 576) - 1)
+        spin_unlock(sched + 560)
+        return base.clone(), base + link_off + 65536
+    }
+    spin_unlock(sched + 560)
+    return os_alloc_task_stack()
+}
+
+func sched_free_stack(sched: int, base: int) {
+    if base == 0 { return }
+    spin_lock(sched.clone() + 560)
+    cnt := raw::load(sched.clone(), 576)
+    if cnt < 256 {
+        link_off := os_task_stack_link_off()
+        raw::store(base.clone(), link_off, raw::load(sched.clone(), 568))
+        raw::store(sched.clone(), 568, base)
+        raw::store(sched.clone(), 576, cnt + 1)
+        spin_unlock(sched + 560)
+        return
+    }
+    spin_unlock(sched + 560)
+    os_free_task_stack(base)
+}
+
+func worker_step_task(w: int, t: int) {
+    raw::store(t.clone(), 32, w.clone())
+    raw::atomic_store(t.clone(), task_running)
+    worker_set_current_task(w.clone(), t.clone())
+    raw::task_switch(w.clone(), raw::load(t.clone(), 8))
+    worker_set_current_task(w.clone(), 0)
+    st := raw::atomic_load(t.clone())
+    if st == task_done {
+        sched := raw::load(w, 112)
+        sched_free_stack(sched, raw::load(t.clone(), 16))
+        raw::free(t, 96)
+    } else if st == task_yield {
+        raw::atomic_store(t.clone(), task_queued)
+        worker_push_local(w, t)
+    } else if st == task_parking || st == task_queued {
+        prev := raw::atomic_swap(t.clone(), task_parked)
+        if prev == task_queued {
+            raw::atomic_store(t.clone(), task_queued)
+            worker_push_local(w, t)
+        }
+    }
+}
+
+func task_worker_run(w: int) {
+    sched := raw::load(w.clone(), 112)
+    wid   := raw::load(w.clone(), 88)
+    if raw::load(sched.clone(), 16) != 0 {
+        raw::task_tls_set(0, w.clone())
+        raw::task_tls_set(1, 0)
+    } else {
+        entry := sched + 1024 + wid * 24
+        raw::store(entry.clone(), 8, w.clone())
+        raw::store(entry.clone(), 16, 0)
+        raw::atomic_store(entry, os_thread_id())
+    }
+    for {
+        worker_drain_inbox(w.clone())
+        worker_fire_timers(w.clone())
+        ran := 0
+        for ran < 64 {
+            t := worker_pop_local(w.clone())
+            if t == 0 { break }
+            worker_step_task(w.clone(), t)
+            ran = ran + 1
+        }
+        if raw::load(w.clone(), 24) != 0 {
+            # Still have local work; poll non-blocking once so ready I/O isn't starved.
+            os_worker_wait(w.clone(), 0)
+            continue
+        }
+        if worker_drain_inbox(w.clone()) || worker_fire_timers(w.clone()) { continue }
+        raw::atomic_store(w.clone() + 104, 1)
+        if worker_drain_inbox(w.clone()) {
+            raw::atomic_store(w.clone() + 104, 0)
+            continue
+        }
+        timeout_ms := worker_next_timeout_ms(w.clone())
+        if timeout_ms == 0 {
+            raw::atomic_store(w.clone() + 104, 0)
+            continue
+        }
+        os_worker_wait(w.clone(), timeout_ms)
+        raw::atomic_store(w.clone() + 104, 0)
+    }
+}
+
+func sched_ensure() int {
+    g := raw::globals()
+    s := raw::atomic_load(g.clone() + 2056)
+    if s != 0 { return s }
+    spin_lock(g.clone() + 2048)
+    s = raw::atomic_load(g.clone() + 2056)
+    if s != 0 {
+        spin_unlock(g + 2048)
+        return s
+    }
+    sched := raw::alloc(4096)
+    for i := 0; i < 4096; i = i + 8 { raw::store(sched.clone(), i, 0) }
+    n := os_num_cpus()
+    if n < 1 { n = 1 }
+    if n > 64 { n = 64 }
+    raw::store(sched.clone(), 0, n.clone())
+    raw::task_tls_set(2, 1)
+    fast_tls := raw::task_tls_get(2)
+    raw::task_tls_set(2, 0)
+    raw::store(sched.clone(), 16, fast_tls)
+    for i := 0; i < n; i = i + 1 {
+        w := raw::alloc(128)
+        for k := 0; k < 128; k = k + 8 { raw::store(w.clone(), k, 0) }
+        raw::store(w.clone(), 8, -1)
+        raw::store(w.clone(), 16, -1)
+        raw::store(w.clone(), 88, i.clone())
+        raw::store(w.clone(), 112, sched.clone())
+        os_worker_init(w.clone())
+        raw::store(sched.clone(), 32 + 8 * i.clone(), w.clone())
+        stack_base := os_alloc_stack(thread_stack_size)
+        obj        := raw::alloc(112)
+        for k := 0; k < 112; k = k + 8 { raw::store(obj.clone(), k, 0) }
+        raw::store(obj.clone(), 0, 1)
+        raw::store(obj.clone(), 24, w)
+        raw::store(obj.clone(), 48, 4)
+        raw::store(obj.clone(), 80, if stack_base < 0 { 0 } else { stack_base.clone() })
+        stack_top := if stack_base > 0 { stack_base + thread_stack_size } else { 0 }
+        raw::spawn_thread(stack_top, raw::thread_entry_addr(), obj)
+    }
+    raw::atomic_store(g.clone() + 2056, sched.clone())
+    spin_unlock(g + 2048)
+    return sched
+}
+
+func task_spawn(
+    fn_tag:    int,
+    fn_addr:   int,
+    args_tag:  int,
+    args_list: int,
+    mode_tag:  int,
+    mode:      int,
+    def_tag:   int,
+    def_pay:   int
+) (int, int) {
+    if fn_tag != tag_fn { raw::fault("spawn requires a callable function") }
+    arg_count := raw::load(args_list.clone(), 8)
+    for i := 0; i < arg_count; i = i + 1 {
+        if contains_reference(value_tag(args_list.clone(), 32 + 16 * i),
+                value_payload(args_list.clone(), 32 + 16 * i)) {
+            raw::fault("a borrow cannot cross a task boundary")
+        }
+    }
+    args_buf := raw::alloc(16 * (arg_count.clone() + 1))
+    for i := 0; i < arg_count; i = i + 1 {
+        at := value_tag(args_list.clone(), 32 + 16 * i)
+        ap := value_payload(args_list.clone(), 32 + 16 * i)
+        raw::retain(at.clone(), ap.clone())
+        raw::store(args_buf.clone(), 16 * i, at)
+        raw::store(args_buf.clone(), 16 * i + 8, ap)
+    }
+    res_buf := raw::alloc(32)
+    raw::store(res_buf.clone(), 0, 0)
+    raw::store(res_buf.clone(), 8, 0)
+    raw::store(res_buf.clone(), 16, 0)
+    raw::store(res_buf.clone(), 24, 0)
+    obj := raw::alloc(112)
+    raw::retain(def_tag.clone(), def_pay.clone())
+    raw::store(obj.clone(), 0, 2)
+    raw::store(obj.clone(), 8, 0)
+    raw::store(obj.clone(), 16, 0)
+    raw::store(obj.clone(), 24, fn_addr)
+    raw::store(obj.clone(), 32, args_buf)
+    raw::store(obj.clone(), 40, arg_count)
+    raw::store(obj.clone(), 48, mode)
+    raw::store(obj.clone(), 56, def_tag)
+    raw::store(obj.clone(), 64, def_pay)
+    raw::store(obj.clone(), 72, res_buf)
+    raw::store(obj.clone(), 80, 0)
+    raw::store(obj.clone(), 88, 0)
+    raw::store(obj.clone(), 96, 0)
+    raw::store(obj.clone(), 104, 0)
+    sched := sched_ensure()
+    sbase, stop := sched_alloc_stack(sched.clone())
+    if sbase == 0 {
+        raw::store(obj.clone(), 0, 1)
+        raw::store(obj.clone(), 88, -12)
+        return tag_thread, obj
+    }
+    t := raw::alloc(96)
+    for k := 0; k < 96; k = k + 8 { raw::store(t.clone(), k, 0) }
+    sp := raw::task_init_stack(stop, raw::task_entry_addr(), t.clone())
+    raw::store(t.clone(), 0, task_queued)
+    raw::store(t.clone(), 8, sp)
+    raw::store(t.clone(), 16, sbase)
+    raw::store(t.clone(), 24, obj.clone())
+    raw::store(t.clone(), 56, -1)
+    n := raw::load(sched.clone(), 0)
+    spin_lock(sched.clone() + 24)
+    idx := raw::load(sched.clone(), 8)
+    raw::store(sched.clone(), 8, (idx.clone() + 1) % n)
+    spin_unlock(sched.clone() + 24)
+    w := raw::load(sched, 32 + 8 * idx)
+    raw::store(t.clone(), 32, w.clone())
+    worker_enqueue(w, t)
+    return tag_thread, obj
+}
+
+func yield_now() (int, int) {
+    task_yield_current()
+    return tag_unit, 0
+}
+
+func workers() (int, int) {
+    sched := raw::atomic_load(raw::globals() + 2056)
+    if sched == 0 { return tag_int, 0 }
+    return tag_int, raw::load(sched, 0)
 }
 
 func hash_str256(tag: int, payload: int) (int, int) {
