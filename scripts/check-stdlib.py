@@ -27,6 +27,8 @@ import gzip
 import math
 from pathlib import Path
 import shutil
+import socket
+import ssl
 import struct
 import subprocess
 import tarfile
@@ -1240,6 +1242,187 @@ def verify_pleb_png(path: Path) -> None:
     assert list(row[off : off + 4]) == [255, 64, 32, 255], f"PNG pixel mismatch: {list(row[off:off+4])}"
 
 
+# A certificate for localhost. Its key is the published example key of RFC 6979 A.2.5, so it protects nothing.
+TLS13_CERT = """\
+-----BEGIN CERTIFICATE-----
+MIIBkzCCATmgAwIBAgICG0MwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxo
+b3N0MCAXDTI1MDEwMTAwMDAwMFoYDzIxMjUwMTAxMDAwMDAwWjAUMRIwEAYDVQQD
+DAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARg/tS6JVqdMclh
+63TGNW1owEm4kjth+mzmaWIuYPKftnkD/hAIuLyZpBrp6VYovGTy8bIMLX6fUXej
+wpTURiKZo3kwdzAUBgNVHREEDTALgglsb2NhbGhvc3QwDwYDVR0TAQH/BAUwAwEB
+/zAOBgNVHQ8BAf8EBAMCAoQwHQYDVR0OBBYEFBqVaVebzjKalC0HacnAtWQxVjcQ
+MB8GA1UdIwQYMBaAFBqVaVebzjKalC0HacnAtWQxVjcQMAoGCCqGSM49BAMCA0gA
+MEUCIQDqPXlO8YDWH6ZGL17cT9dvcLrdirPiTfh9KWQGlnjYgwIgMV6/7eSsSo2r
+FuN8xWxn1mZb3xme5mlLP8tXsY9PPpg=
+-----END CERTIFICATE-----
+"""
+TLS13_KEY = """\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgya+p2EW6dRZrXCFX
+Z7HWk05Qw9s26JsSe4piKxIPZyGhRANCAARg/tS6JVqdMclh63TGNW1owEm4kjth
++mzmaWIuYPKftnkD/hAIuLyZpBrp6VYovGTy8bIMLX6fUXejwpTURiKZ
+-----END PRIVATE KEY-----
+"""
+
+TLS13_PLEB = r'''
+import std/crypto/keys
+import std/crypto/p256
+import std/crypto/sha256
+import std/crypto/tls13
+import std/encoding/hex
+import std/io
+import std/net
+import std/os
+import std/str
+import std/testing
+
+func unhex(text: str) list<byte> {
+    data, problem := hex::decode(text)
+    return if problem == noerr { data } else { [] }
+}
+
+func alerts(t: &mut testing::T, label: str, data: &list<byte>, alert: str) {
+    s := tls13::new([])
+    out, plain, problem := tls13::feed(&mut s, data)
+    testing::assert_true(t, label.clone() + " fails", problem != noerr && plain.len() == 0)
+    testing::assert_eq_str(t, label.clone(), hex::encode(&out), "150303000202" + alert)
+    out2, plain2, problem2 := tls13::feed(&mut s, data)
+    testing::assert_true(t, label + " stays failed", problem2 != noerr && out2.len() == 0 &&
+            plain2.len() == 0)
+}
+
+# Sends back what the client sends, until it closes.
+func echo(conn: net::TcpConn, certs: list<keys::KeyPair>) err {
+    s := tls13::new(certs)
+    for {
+        data, e1 := net::tcp_read(&conn, 65536)
+        if e1 != noerr || data.len() == 0 { break }
+        out, plain, failed := tls13::feed(&mut s, &data)
+        last := failed != noerr
+        if plain.len() > 0 {
+            more, e2 := tls13::write(&mut s, &plain)
+            if e2 != noerr { break }
+            out = out + more
+        }
+        if tls13::peer_closed(&s) {
+            bye, e3 := tls13::close_notify(&mut s)
+            if e3 != noerr { break }
+            out = out + bye
+        }
+        e4 := net::tcp_write_all(&conn, &out)
+        if e4 != noerr || last || tls13::peer_closed(&s) { break }
+    }
+    return net::tcp_close(&mut conn)
+}
+
+func main() err {
+    t := testing::new("tls13")
+
+    # RFC 6979 A.2.5: ECDSA P-256 with SHA-256
+    table := p256::base_table()
+    key   := unhex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
+    public, e1 := p256::public_key(&table, &key)
+    testing::assert_true(&mut t, "p256 public key", e1 == noerr)
+    testing::assert_eq_str(&mut t, "p256 public key", hex::encode(&public),
+            "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299")
+    for item in [("sample",
+            "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"),
+            ("test",
+            "3045022100f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d383670220019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083")] {
+        digest := sha256::sum_str(item.0.clone())
+        got, problem := p256::sign(&table, &key, &digest)
+        testing::assert_true(&mut t, "p256 sign", problem == noerr)
+        testing::assert_eq_str(&mut t, "p256 signature", hex::encode(&got), item.1.clone())
+    }
+    # Zero, the group order, and a short key are no keys; the order less one is the largest.
+    for bad in ["0000000000000000000000000000000000000000000000000000000000000000",
+            "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", "0102"] {
+        k := unhex(bad)
+        p, problem := p256::public_key(&table, &k)
+        testing::assert_true(&mut t, "p256 bad key", problem != noerr && p.len() == 0)
+    }
+    for item in [("0000000000000000000000000000000000000000000000000000000000000001",
+            "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"),
+            ("0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+            "048ffb7a2eaeaaf7931c1fb21192b737b39290fec6f055df4a35fd5e55c87a94ce656ced1ba84ae54ea9a3fb92122f3863c2448bd0719824d8d527615ce2a46d99"),
+            ("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550",
+            "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296b01cbd1c01e58065711814b583f061e9d431cca994cea1313449bf97c840ae0a")] {
+        k := unhex(item.0.clone())
+        p, problem := p256::public_key(&table, &k)
+        testing::assert_true(&mut t, "p256 edge key", problem == noerr)
+        testing::assert_eq_str(&mut t, "p256 edge key", hex::encode(&p), item.1.clone())
+    }
+
+    # RFC 8448 section 3: the key schedule
+    server := unhex("b1580eeadf6dd589b8ef4f2d5652578cc810e9980191ec8d058308cea216a21e")
+    client := unhex("99381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c")
+    hello  := unhex("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")
+    flight := unhex("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13")
+    hs, e2 := tls13::handshake_secret(&server, &client)
+    if e2 != noerr { return e2 }
+    testing::assert_eq_str(&mut t, "handshake secret", hex::encode(&hs),
+            "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac")
+    c_hs, e3 := tls13::expand(&hs, "c hs traffic", &hello, 32)
+    if e3 != noerr { return e3 }
+    testing::assert_eq_str(&mut t, "c hs traffic", hex::encode(&c_hs),
+            "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21")
+    fin, e4 := tls13::finished(&c_hs, &flight)
+    if e4 != noerr { return e4 }
+    testing::assert_eq_str(&mut t, "finished", hex::encode(&fin),
+            "a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61")
+    ms, e5 := tls13::master_secret(&hs)
+    if e5 != noerr { return e5 }
+    s_ap, e6 := tls13::expand(&ms, "s ap traffic", &flight, 32)
+    if e6 != noerr { return e6 }
+    testing::assert_eq_str(&mut t, "s ap traffic", hex::encode(&s_ap),
+            "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643")
+
+    # Bad input gets the alert that RFC 8446 asks for
+    http := ("GET / HTTP/1.1" + str::cr() + str::newline()).bytes()
+    alerts(&mut t, "plain http", &http, "0a")
+    for item in [("record over 16384", "1603014001", "16"),
+            ("data before the handshake", "1703030001aa", "0a"),
+            ("hello of 16 MB", "160301000401ffffff", "32"),
+            ("hello that ends early", "160301000801000004030300ff", "32"),
+            ("empty handshake record", "1603010000", "0a")] {
+        data := unhex(item.1.clone())
+        alerts(&mut t, item.0.clone(), &data, item.2.clone())
+    }
+
+    # Keys and certificates from PEM
+    argv, e7 := os::args()
+    if e7 != noerr { return e7 }
+    cert_pem, e8 := os::read_file(argv[0].clone())
+    if e8 != noerr { return e8 }
+    key_pem, e9 := os::read_file(argv[1].clone())
+    if e9 != noerr { return e9 }
+    pair, e10 := keys::load(cert_pem.clone(), key_pem.clone(), ["localhost"])
+    if e10 != noerr { return e10 }
+    testing::assert_eq_bytes(&mut t, "keys pkcs8", &pair.key, &key)
+    for item in [("", key_pem.clone()), (cert_pem.clone(), ""), (cert_pem.clone(), cert_pem.clone()),
+            (cert_pem.slice(0, 200), key_pem.clone()), (cert_pem, key_pem.slice(0, 60))] {
+        none, problem := keys::load(item.0.clone(), item.1.clone(), ["localhost"])
+        testing::assert_true(&mut t, "keys bad input", problem != noerr && none.key.len() == 0)
+    }
+    e11 := testing::finish(&t)
+    if e11 != noerr { return e11 }
+
+    # Serve as many real clients as asked for, one after the other
+    listener, e12 := net::listen_tcp("127.0.0.1", 0)
+    if e12 != noerr { return e12 }
+    e13 := io::print("PORT " + listener.port.to_str())
+    if e13 != noerr { return e13 }
+    for i := 0; i < argv[2].len(); i = i + 1 {
+        conn, e14 := net::accept(&listener)
+        if e14 != noerr { return e14 }
+        e15 := echo(conn, [pair.clone()])
+        if e15 != noerr { return e15 }
+    }
+    return net::close_listener(&mut listener)
+}
+'''
+
+
 def build_and_run(
     compiler: Path, src: str, name: str, tmp: Path, args: list[str], prefix: list[str] | None = None
 ) -> str:
@@ -1259,6 +1442,86 @@ def build_and_run(
     if r.returncode != 0:
         raise RuntimeError(f"run failed for {name} (rc={r.returncode}):\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
     return r.stdout
+
+
+def check_tls13(compiler: Path, tmp: Path) -> str:
+    """Runs the unit checks of TLS13_PLEB, then has OpenSSL clients talk to its server."""
+    cert, key = tmp / "tls13-cert.pem", tmp / "tls13-key.pem"
+    cert.write_text(TLS13_CERT)
+    key.write_text(TLS13_KEY)
+    (tmp / "tls13.pleb").write_text(TLS13_PLEB, encoding="utf-8")
+    b = subprocess.run(
+        [str(compiler), "build", "-O1", "--no-cache", "-o", str(tmp / "tls13"), str(tmp / "tls13.pleb")],
+        capture_output=True, text=True, timeout=120,
+    )
+    if b.returncode != 0:
+        raise RuntimeError(f"build failed for tls13:\n{b.stdout}\n{b.stderr}")
+
+    def context() -> ssl.SSLContext:
+        ctx = ssl.create_default_context(cafile=str(cert))
+        ctx.set_alpn_protocols(["http/1.1"])
+        return ctx
+
+    def talk(port: int, ctx: ssl.SSLContext, data: bytes) -> tuple[str, str, str | None]:
+        with socket.create_connection(("127.0.0.1", port), 20) as raw:
+            with ctx.wrap_socket(raw, server_hostname="localhost") as c:
+                c.sendall(data)
+                got = b""
+                while len(got) < len(data):
+                    part = c.recv(65536)
+                    assert part, "tls13 echo ended early"
+                    got += part
+                assert got == data, "tls13 echo mismatch"
+                return c.version(), c.cipher()[0], c.selected_alpn_protocol()
+
+    openssl = shutil.which("openssl")
+    clients = "echo tls12 p256only distrust".split() + (["retry"] if openssl else [])
+    # One letter per client tells the server how many to expect.
+    server = subprocess.Popen(
+        [str(tmp / "tls13"), str(cert), str(key), "x" * len(clients)], stdout=subprocess.PIPE, text=True
+    )
+    try:
+        port = 0
+        for line in server.stdout:
+            if line.startswith("PORT "):
+                port = int(line.split()[1])
+                break
+        assert port, "tls13 unit checks failed"
+        # More than two full records each way, with the certificate and host name verified
+        assert talk(port, context(), bytes(range(256)) * 160) == (
+            "TLSv1.3", "TLS_CHACHA20_POLY1305_SHA256", "http/1.1")
+        # Clients that must be turned away, each with the right alert
+        ctx = context()
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+        for bad, want in ((ctx, "PROTOCOL_VERSION"), (context(), "HANDSHAKE_FAILURE")):
+            if want == "HANDSHAKE_FAILURE":
+                bad.set_ecdh_curve("prime256v1")
+            try:
+                talk(port, bad, b"x")
+                raise AssertionError(f"tls13 accepted a client that wants {want}")
+            except ssl.SSLError as e:
+                assert want in str(e).upper().replace(" ", "_"), f"wanted {want}, got {e}"
+        # A client that does not trust the certificate gives up; the server must live on
+        try:
+            talk(port, ssl.create_default_context(), b"x")
+            raise AssertionError("client trusted an unknown certificate")
+        except ssl.SSLCertVerificationError:
+            pass
+        # A key share for P-256 only, but X25519 on offer: the server must ask for another hello
+        if openssl:
+            r = subprocess.run(
+                [openssl, "s_client", "-connect", f"127.0.0.1:{port}", "-servername", "localhost", "-tls1_3",
+                 "-groups", "P-256:X25519", "-CAfile", str(cert), "-verify_return_error", "-msg"],
+                input="", capture_output=True, text=True, timeout=20,
+            )
+            assert r.returncode == 0 and "Verify return code: 0 (ok)" in r.stdout, r.stdout[-2000:] + r.stderr
+            assert r.stdout.count("ClientHello") == 2, "tls13 did not ask for a second hello"
+        assert server.wait(timeout=20) == 0, "tls13 server failed"
+    finally:
+        server.kill()
+        server.wait()
+        server.stdout.close()
+    return f"P-256 + key schedule vectors, {len(clients)} OpenSSL clients"
 
 
 def main() -> int:
@@ -1317,6 +1580,10 @@ def main() -> int:
         # 3. Tier 2 Networking, HTTP/1.1, TLS 1.3
         out3 = build_and_run(compiler, TIER2_NET_PLEB, "tier2_net", tmp, [])
         print(f"  [ok] tier2-net-http-tls ({out3.strip()})")
+
+        # TLS 1.3 server with a certificate, against real clients
+        out3b = check_tls13(compiler, tmp)
+        print(f"  [ok] tls13 ({out3b})")
 
         # 4. Tier 3 Regexp, HTML, Template, Sync, Image/PNG, Window (headless + Xvfb X11)
         xvfb = shutil.which("xvfb-run")

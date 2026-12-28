@@ -16,7 +16,7 @@ Generates:
   Machine / LLM endpoints (strict token budgets):
     /llms.txt                         - Root LLM index
     /llm/lang-brief.md                - <= 1,500 tokens complete language + pitfall brief
-    /llm/std-index.md                 - <= 800 tokens 56-module index
+    /llm/std-index.md                 - <= 800 tokens 59-module index
     /llm/pkg/<slug>.md                - Per-module compact markdown API + laws
     /llm/errors.json                  - Machine-readable JSON error & warning catalog
     /llm/full-brief.md                - Single-file combined brief for large-context sessions
@@ -356,6 +356,9 @@ def build_std_index_md(modules: list[dict]) -> str:
         "std/net": "TCP/UDP/Unix/poll/epoll",
         "std/net/url": "RFC3986 URL",
         "std/crypto/tls": "TLS 1.3 handshake",
+        "std/crypto/p256": "ECDSA P-256 signing",
+        "std/crypto/keys": "PEM certificates/keys",
+        "std/crypto/tls13": "TLS 1.3 server",
         "std/net/http": "HTTP/1.1 client/server/SSE",
         "std/regexp": "Thompson NFA regex",
         "std/html": "HTML escape/strip",
@@ -365,7 +368,7 @@ def build_std_index_md(modules: list[dict]) -> str:
         "std/image/png": "PNG codec",
         "std/window": "X11/headless framebuffer",
     }
-    lines = ["# Pleb Stdlib Index (56 modules; [N]=Lean laws)", ""]
+    lines = ["# Pleb Stdlib Index (59 modules; [N]=Lean laws)", ""]
     for m in modules:
         name = m["module"]
         ln = len(m["laws"])
@@ -415,7 +418,7 @@ def render_pkg_sidebar(modules: list[dict], active_mod: str, root_rel: str) -> s
             f'<a class="{cls}" data-search="{html.escape(name)}" href="{root_rel}pkg/{slug}/index.html">'
             f'<span>{html.escape(name)}</span>{badge}</a>'
         )
-    return '<aside class="sidebar-left"><h3 style="margin-top:0">Packages (56)</h3>' + "\n".join(items) + "</aside>"
+    return '<aside class="sidebar-left"><h3 style="margin-top:0">Packages (59)</h3>' + "\n".join(items) + "</aside>"
 
 
 def render_pkg_page(mod: dict, modules: list[dict]) -> str:
@@ -503,7 +506,7 @@ def main() -> int:
   <p>Self-hosted compiled language with ownership and borrowing, total S4 error handling,
   canonical formatting (S7), and <strong>Lean 4.34.0-verified laws</strong>.</p>
   <div class="card-grid">
-    <div class="card"><h3>56 Stdlib Modules</h3><p>{total_funcs} documented functions across networking, HTTP/1.1, TLS 1.3, crypto, compression, regex, PNG, and X11 windowing.</p><a href="{{rel}}pkg/index.html">Browse Packages →</a></div>
+    <div class="card"><h3>59 Stdlib Modules</h3><p>{total_funcs} documented functions across networking, HTTP/1.1, TLS 1.3, crypto, compression, regex, PNG, and X11 windowing.</p><a href="{{rel}}pkg/index.html">Browse Packages →</a></div>
     <div class="card"><h3>{total_laws} Stdlib Laws</h3><p>Verified by Pleb's kernel and independently replayed in Lean <code>4.34.0</code> using only standard axioms, alongside 77 compiler soundness theorems.</p><a href="{{rel}}docs/spec/index.html">Formal Spec →</a></div>
     <div class="card"><h3>26 ms Incremental Builds</h3><p>SHA-256 content-addressed base snapshots + <code>-O1</code>/<code>-O2</code> packed <code>list&lt;byte&gt;</code> codegen with S1 RC elision and BCE.</p><a href="{{rel}}docs/benchmarks/index.html">Benchmarks & Ablation →</a></div>
     <div class="card"><h3>LLM-First Briefs</h3><p>Token-budgeted <code>/llms.txt</code>, <code>/llm/lang-brief.md</code> (&le;1,500 tok), <code>/llm/std-index.md</code> (&le;800 tok), and per-module specs.</p><a href="{{rel}}llms.txt">Open /llms.txt →</a></div>
@@ -624,7 +627,7 @@ func main() err {{
         "",
         "## Core Briefs",
         "- [Language Brief (/llm/lang-brief.md)](llm/lang-brief.md): complete syntax, ownership, S4 err, proof rules (<= 1,500 tokens)",
-        "- [Standard Library Index (/llm/std-index.md)](llm/std-index.md): all 56 bundled modules with law counts (<= 800 tokens)",
+        "- [Standard Library Index (/llm/std-index.md)](llm/std-index.md): all 59 bundled modules with law counts (<= 800 tokens)",
         "- [Error Catalog (/llm/errors.json)](llm/errors.json): all 41 compiler error codes + W101-W105 lint warnings",
         "- [Full Combined Brief (/llm/full-brief.md)](llm/full-brief.md): single-file language + stdlib bundle",
         "",
