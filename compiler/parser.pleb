@@ -514,12 +514,6 @@ func expression(p: &mut Parser, tokens: &list<Token>) (int, err) {
                 if else_error != noerr {
                     return 0, error("E105 %d..%d if expression requires an else branch ⇒ add else with a value for the false case", otherwise.2, otherwise.3)
                 }
-                trivia(p, tokens)
-                if current(p, tokens).1 == "if" {
-                    tasks.push(parse_task("if-else-if-end", task_token(task.clone()), task.4))
-                    tasks.push(parse_task("primary", empty_token(), 0))
-                    continue
-                }
             }
             open, block_error := expect(p, tokens, "{")
             if block_error != noerr { return 0, block_error }
@@ -527,15 +521,6 @@ func expression(p: &mut Parser, tokens: &list<Token>) (int, err) {
             next := if action == "if-yes" { "if-no" } else { "if-end" }
             tasks.push(parse_task(next, task_token(task.clone()), task.4))
             tasks.push(parse_task("expression", empty_token(), 1))
-        } else if action == "if-else-if-end" {
-            root := task_token(task.clone())
-            children := values.slice(task.4.clone(), values.len())
-            if children.len() > 0 {
-                last_node := p.nodes[children[children.len() - 1].clone()].clone()
-                root.3 = last_node.3
-            }
-            values = values.slice(0, task.4)
-            values.push(node(p, "if-expression", root, children))
         } else if action == "if-end" || action == "anonymous-end" {
             trivia(p, tokens)
             finish, problem := expect(p, tokens, "}")

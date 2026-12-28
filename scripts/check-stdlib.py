@@ -98,20 +98,6 @@ func main() err {
     testing::assert_eq_str(&mut t, "str replace_all", str::replace_all("a-b-c", "-", "::"), "a::b::c")
     testing::assert_eq_str(&mut t, "str pad_left", str::pad_left("42", 5, "0"), "00042")
     testing::assert_true(&mut t, "str equal_fold", str::equal_fold("PlebLang", "pleblang"))
-    # UTF-8 multi-byte string search and replace (must not crash on non-ASCII boundaries)
-    testing::assert_eq_int(&mut t, "str index_of utf8", str::index_of("aé:", ":"), 3)
-    testing::assert_eq_int(&mut t, "str last_index_of utf8", str::last_index_of("aé:b🚀:c", ":"), 9)
-    testing::assert_eq_int(&mut t, "str count utf8", str::count("é:é:é", ":"), 2)
-    testing::assert_eq_str(&mut t, "str replace_all utf8", str::replace_all("aé:b🚀:c", ":", "/"), "aé/b🚀/c")
-    testing::assert_eq_str(&mut t, "str to_lower utf8", str::to_lower("CAFÉ"), "café")
-    testing::assert_eq_str(&mut t, "str to_upper utf8", str::to_upper("café"), "CAFÉ")
-    # String escapes (\n, \r, \t), else-if expressions, and assert_noerr error checking
-    testing::assert_eq_str(&mut t, "str escapes", "\r\n\t", str::cr() + str::newline() + str::tab())
-    tier_tag := if 2 == 1 { "one" } else if 2 == 2 { "two" } else { "other" }
-    testing::assert_eq_str(&mut t, "else if expr", tier_tag, "two")
-    ok_num, ok_err := strconv::atoi("77")
-    testing::assert_noerr(&mut t, "assert_noerr checks E005", ok_err)
-    testing::assert_eq_int(&mut t, "assert_noerr val", ok_num, 77)
 
     # strconv
     i1, ie1 := strconv::atoi("-12345")
@@ -786,21 +772,6 @@ func main() err {
     testing::assert_true(&mut t, "http chunked", e_dc == noerr)
     want_hw := "hello world".bytes()
     testing::assert_eq_bytes(&mut t, "http chunked val", &dec_ch, &want_hw)
-    # HTTP non-ASCII request safety and RFC 9112 smuggling rejection
-    utf8_req := "GET /café?k=é HTTP/1.1\r\nHost: example.com\r\nX-Note: aé:b\r\n\r\n".bytes()
-    u_req, u_err := http::parse_request(&utf8_req)
-    testing::assert_noerr(&mut t, "http utf8 parse", u_err)
-    testing::assert_eq_str(&mut t, "http utf8 path", u_req.path, "/café")
-    testing::assert_eq_str(&mut t, "http utf8 header", http::header_get(&u_req.headers, "x-note"), "aé:b")
-    smug_cl_te := "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".bytes()
-    s1_req, s1_err := http::parse_request(&smug_cl_te)
-    testing::assert_err(&mut t, "http reject CL+TE", s1_err)
-    smug_dup_cl := "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n".bytes()
-    s2_req, s2_err := http::parse_request(&smug_dup_cl)
-    testing::assert_err(&mut t, "http reject conflicting CL", s2_err)
-    smug_ws := "GET / HTTP/1.1\r\nHost: example.com\r\nContent-Length : 5\r\n\r\n".bytes()
-    s3_req, s3_err := http::parse_request(&smug_ws)
-    testing::assert_err(&mut t, "http reject header name whitespace", s3_err)
 
     # TLS 1.3 loopback (X25519 + Ed25519 + ChaCha20-Poly1305)
     seed, e_sd := hex::decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")

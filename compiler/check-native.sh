@@ -4532,9 +4532,9 @@ reject_lexeme() {
     test "$(cat "$scratch/error")" = "$expected"
 }
 printf '%s' '"bad\q"' > "$scratch/quote-input"
-reject_lexeme 'E302 4..5 unsupported string escape ⇒ use \", \\, \n, \r, or \t'
+reject_lexeme 'E302 4..5 unsupported string escape ⇒ escape only double quotes and backslashes'
 printf '%s' '"bad\' > "$scratch/quote-input"
-reject_lexeme 'E302 4..5 unsupported string escape ⇒ use \", \\, \n, \r, or \t'
+reject_lexeme 'E302 4..5 unsupported string escape ⇒ escape only double quotes and backslashes'
 printf '"line\nclosing quote"' > "$scratch/quote-input"
 reject_lexeme 'E301 0..5 string literal lacks closing quote ⇒ close the string with a double quote'
 printf '%s' '"unclosed' > "$scratch/quote-input"

@@ -74,7 +74,7 @@ func quoted_stop(bytes: &list<byte>, first: int) int {
         if value == 0x22 || value == 0x0a || value == 0x0d { break }
         if value == 0x5c {
             next := at(bytes, end + 1)
-            if next != 0x5c && next != 0x22 && next != 0x6e && next != 0x72 && next != 0x74 { break }
+            if next != 0x5c && next != 0x22 { break }
             end = end + 2
         } else {
             end = end + 1
@@ -88,7 +88,7 @@ func string_end(bytes: &list<byte>, start: int) (int, err) {
     value := at(bytes, end.clone())
     if value == 0x22 { return end + 1, noerr }
     if value == 0x5c {
-        return end.clone(), error("E302 %d..%d unsupported string escape ⇒ use \\\", \\\\, \\n, \\r, or \\t", end.clone(), end + 1)
+        return end.clone(), error("E302 %d..%d unsupported string escape ⇒ escape only double quotes and backslashes", end.clone(), end + 1)
     }
     return end.clone(), error("E301 %d..%d string literal lacks closing quote ⇒ close the string with a double quote", start, end)
 }

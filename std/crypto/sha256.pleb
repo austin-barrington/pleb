@@ -61,19 +61,13 @@ func sum(data: &list<byte>) list<byte> {
         }
         for i := 16; i < 64; i = i + 1 {
             w15 := w[i.clone() - 15].clone()
-            r7  := bits::bit_or(bits::shr(w15.clone(), 7), bits::bit_and(bits::shl(w15.clone(), 25),
-                    4294967295))
-            r18 := bits::bit_or(bits::shr(w15.clone(), 18), bits::bit_and(bits::shl(w15.clone(),
-                    14), 4294967295))
-            s0  := bits::bit_xor(bits::bit_xor(r7, r18), bits::shr(w15, 3))
-            w2  := w[i.clone() - 2].clone()
-            r17 := bits::bit_or(bits::shr(w2.clone(), 17), bits::bit_and(bits::shl(w2.clone(), 15),
-                    4294967295))
-            r19 := bits::bit_or(bits::shr(w2.clone(), 19), bits::bit_and(bits::shl(w2.clone(), 13),
-                    4294967295))
-            s1 := bits::bit_xor(bits::bit_xor(r17, r19), bits::shr(w2, 10))
-            w[i.clone()] = bits::bit_and(w[i.clone() - 16].clone() + s0 +
-                    w[i.clone() - 7].clone() + s1, 4294967295)
+            s0  := bits::bit_xor(bits::bit_xor(bits::rotr32(w15.clone(), 7),
+                    bits::rotr32(w15.clone(), 18)), bits::shr(w15, 3))
+            w2 := w[i.clone() - 2].clone()
+            s1 := bits::bit_xor(bits::bit_xor(bits::rotr32(w2.clone(), 17),
+                    bits::rotr32(w2.clone(), 19)), bits::shr(w2, 10))
+            w[i.clone()] = bits::mask32(w[i.clone() - 16].clone() + s0 +
+                    w[i.clone() - 7].clone() + s1)
         }
         a := h0.clone()
         b := h1.clone()
@@ -84,44 +78,33 @@ func sum(data: &list<byte>) list<byte> {
         g := h6.clone()
         h := h7.clone()
         for i := 0; i < 64; i = i + 1 {
-            e6 := bits::bit_or(bits::shr(e.clone(), 6), bits::bit_and(bits::shl(e.clone(), 26),
-                    4294967295))
-            e11 := bits::bit_or(bits::shr(e.clone(), 11), bits::bit_and(bits::shl(e.clone(), 21),
-                    4294967295))
-            e25 := bits::bit_or(bits::shr(e.clone(), 25), bits::bit_and(bits::shl(e.clone(), 7),
-                    4294967295))
-            S1 := bits::bit_xor(bits::bit_xor(e6, e11), e25)
+            S1 := bits::bit_xor(bits::bit_xor(bits::rotr32(e.clone(), 6),
+                    bits::rotr32(e.clone(), 11)), bits::rotr32(e.clone(), 25))
             ch := bits::bit_xor(bits::bit_and(e.clone(), f.clone()),
-                    bits::bit_and(bits::bit_xor(e.clone(), 4294967295), g.clone()))
-            temp1 := bits::bit_and(h + S1 + ch + k[i.clone()].clone() + w[i.clone()].clone(),
-                    4294967295)
-            a2 := bits::bit_or(bits::shr(a.clone(), 2), bits::bit_and(bits::shl(a.clone(), 30),
-                    4294967295))
-            a13 := bits::bit_or(bits::shr(a.clone(), 13), bits::bit_and(bits::shl(a.clone(), 19),
-                    4294967295))
-            a22 := bits::bit_or(bits::shr(a.clone(), 22), bits::bit_and(bits::shl(a.clone(), 10),
-                    4294967295))
-            S0  := bits::bit_xor(bits::bit_xor(a2, a13), a22)
+                    bits::bit_and(bits::not32(e.clone()), g.clone()))
+            temp1 := bits::mask32(h + S1 + ch + k[i.clone()].clone() + w[i.clone()].clone())
+            S0    := bits::bit_xor(bits::bit_xor(bits::rotr32(a.clone(), 2),
+                    bits::rotr32(a.clone(), 13)), bits::rotr32(a.clone(), 22))
             maj := bits::bit_xor(bits::bit_xor(bits::bit_and(a.clone(), b.clone()),
                     bits::bit_and(a.clone(), c.clone())), bits::bit_and(b.clone(), c.clone()))
-            temp2 := bits::bit_and(S0 + maj, 4294967295)
+            temp2 := bits::mask32(S0 + maj)
             h = g
             g = f
             f = e
-            e = bits::bit_and(d + temp1.clone(), 4294967295)
+            e = bits::mask32(d + temp1.clone())
             d = c
             c = b
             b = a
-            a = bits::bit_and(temp1 + temp2, 4294967295)
+            a = bits::mask32(temp1 + temp2)
         }
-        h0 = bits::bit_and(h0 + a, 4294967295)
-        h1 = bits::bit_and(h1 + b, 4294967295)
-        h2 = bits::bit_and(h2 + c, 4294967295)
-        h3 = bits::bit_and(h3 + d, 4294967295)
-        h4 = bits::bit_and(h4 + e, 4294967295)
-        h5 = bits::bit_and(h5 + f, 4294967295)
-        h6 = bits::bit_and(h6 + g, 4294967295)
-        h7 = bits::bit_and(h7 + h, 4294967295)
+        h0 = bits::mask32(h0 + a)
+        h1 = bits::mask32(h1 + b)
+        h2 = bits::mask32(h2 + c)
+        h3 = bits::mask32(h3 + d)
+        h4 = bits::mask32(h4 + e)
+        h5 = bits::mask32(h5 + f)
+        h6 = bits::mask32(h6 + g)
+        h7 = bits::mask32(h7 + h)
     }
     out: list<byte>
     for word in [h0, h1, h2, h3, h4, h5, h6, h7] {

@@ -50,7 +50,6 @@ func win_imports() list<(str, list<str>)> {
             ("api-ms-win-core-synch-l1-2-0.dll", [
             "WaitOnAddress",
             "WakeByAddressAll",
-            "WakeByAddressSingle",
             ]),
             ("bcrypt.dll", [
             "BCryptGenRandom",

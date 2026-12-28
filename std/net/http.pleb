@@ -164,36 +164,14 @@ func parse_request(raw: &list<byte>) (Request, err) {
     path    := if qidx >= 0 { target.slice(0, qidx.clone()) } else { target.clone() }
     query   := if qidx >= 0 { target.slice(qidx + 1, target.len()) } else { "" }
     headers: map<str, str>
-    has_cl := false
-    cl_val := ""
-    has_te := false
     for i := 1; i < lines.len(); i = i + 1 {
         line  := lines[i.clone()].clone()
         colon := str::index_of(line.clone(), ":")
         if colon > 0 {
-            raw_k := line.slice(0, colon.clone())
-            if raw_k.clone() != raw_k.clone().trim() {
-                return empty, error("http: whitespace in header field name")
-            }
-            k := raw_k.to_lower()
+            k := line.slice(0, colon.clone()).trim().to_lower()
             v := line.slice(colon + 1, line.len()).trim()
-            if k == "content-length" {
-                if v.contains(",") {
-                    return empty, error("http: multiple Content-Length values")
-                }
-                if has_cl && v != cl_val {
-                    return empty, error("http: conflicting Content-Length headers")
-                }
-                has_cl = true
-                cl_val = v.clone()
-            } else if k == "transfer-encoding" {
-                has_te = true
-            }
             headers.put(k, v)
         }
-    }
-    if has_cl && has_te {
-        return empty, error("http: conflicting Content-Length and Transfer-Encoding headers")
     }
     body := bytes::slice(raw, hend + 4, raw.len())
     return Request{

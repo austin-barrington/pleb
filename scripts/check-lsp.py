@@ -292,7 +292,7 @@ def main() -> int:
             print("  [ok] codeAction quickfix (E038 -> passes pleb check)")
 
             # codeAction E302
-            bad_e302 = 'func main() err {\n    s := "a\\qb"\n    return noerr\n}\n'
+            bad_e302 = 'func main() err {\n    s := "a\\nb"\n    return noerr\n}\n'
             e302_file = tmp / "e302.pleb"
             e302_uri = uri_of(e302_file)
             client.notify("textDocument/didOpen", {

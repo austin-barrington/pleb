@@ -1337,10 +1337,6 @@ func futex_wait(address: int, expected: int) {
     raw::free(cmp_buf, 8)
 }
 
-func futex_wake_one(address: int) {
-    raw::ext("WakeByAddressSingle", address)
-}
-
 func futex_wake_all(address: int) {
     raw::ext("WakeByAddressAll", address)
 }

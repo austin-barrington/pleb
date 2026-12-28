@@ -636,18 +636,10 @@ func check(nodes: &list<Node>, spans: &list<(int, int, bool)>, types: &list<str>
                 push(&mut tasks, "drop", 0, 0, 0)
                 push(&mut tasks, "expr", left, operand, 0)
             } else if kind == "call" {
-                callee := node_of(nodes, stripped(nodes, row.4[0].clone()))
-                handles_err := (callee.0 == "projection" && (callee.1 == "::assert_noerr" ||
-                        callee.1 == "::assert_err")) || (callee.0 == "name" &&
-                        (callee.1 == "assert_noerr" || callee.1 == "assert_err" ||
-                        callee.1.ends_with("::assert_noerr") ||
-                        callee.1.ends_with("::assert_err")))
-                arg_usage := if handles_err { handle } else { ordinary }
                 push(&mut tasks, "call-end", current, usage.clone(), 0)
                 for index := row.4.len() - 1; index >= 0; index = index - 1 {
                     push(&mut tasks, "drop", 0, 0, 0)
-                    push(&mut tasks, "expr", row.4[index.clone()].clone(),
-                            if index > 0 { arg_usage.clone() } else { ordinary }, 0)
+                    push(&mut tasks, "expr", row.4[index.clone()].clone(), ordinary, 0)
                 }
             } else if kind == "tuple" || kind == "binding-values" {
                 values.push(false)

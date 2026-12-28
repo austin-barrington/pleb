@@ -1197,15 +1197,6 @@ func program_split_for_target_with_opts(
     # Now remap entry module blocks against prefix_strings + append any new entry strings!
     entry_blocks := remap_blocks(entry_mblocks, entry_mstrs, &mut strings, &mut str_map, runtime,
             &mut seed_seen, &mut seed_list)
-    if arch == 1 && prefix_strings.len() < strings.len() {
-        entry_len := 0
-        for b in entry_blocks.clone() { entry_len = entry_len + b.1.len() }
-        if entry_len % 8 != 0 {
-            pad: list<byte>
-            for (entry_len.clone() + pad.len()) % 8 != 0 { pad.push(0x00) }
-            entry_blocks.push(("rt.entry.align", pad, []))
-        }
-    }
     for sidx := prefix_strings.len(); sidx < strings.len(); sidx = sidx + 1 {
         if arch == 1 {
             entry_blocks.push(emit_a64::string_block("s" + sidx.to_str(),
