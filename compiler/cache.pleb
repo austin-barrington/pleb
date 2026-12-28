@@ -11,7 +11,7 @@ import sha256
 
 import runtime/raw
 
-const cache_schema = "pleb-bcache-v3"
+const cache_schema = "pleb-bcache-v4"
 
 type Block = (str, list<byte>, list<(str, int, str)>)
 type OptConfig = (int, bool, bool, bool, bool)

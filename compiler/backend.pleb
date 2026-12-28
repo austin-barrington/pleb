@@ -1147,7 +1147,7 @@ func program_split_for_target_with_opts(
     rt_strs: list<str>
     rt_hit := false
     if use_cache {
-        rt_parts: list<str> = ["rt", canon.clone(), cache::opt_key(opts.clone())]
+        rt_parts: list<str> = ["rt", runtime_index.to_str(), canon.clone(), cache::opt_key(opts.clone())]
         for s in sorted_seeds.clone() { rt_parts.push(s) }
         rt_key = cache::digest_key(&rt_parts)
         cb, cs, ok := cache::load_blocks(cache::runtime_path(rt_key.clone()))

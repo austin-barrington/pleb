@@ -69,6 +69,15 @@ pleb check --lint clamp.pleb
 pleb fmt clamp.pleb
 ```
 
+## Trust Boundary & Verification
+
+Being explicit about what is proved vs. tested:
+
+- **Formally proved in Lean `4.34.0` (and dual-checked in Bend):** The S1 ownership/borrow checker and `NativeStorage` seam (`77/77` theorems strictly within `[propext, Classical.choice, Quot.sound]`, `7/7` Bend checks), plus independent replay of accepted S2 loop-free `law` proof certificates (`387/387` laws across 81 modules, `3/3` broken-kernel mutations caught).
+- **Tested rather than formally proved down to machine bytes:** Parsing, typechecking, IR lowering, optimization, and native binary emission are audited via `checked_storage = 1` invariant suites, a `1,200`-case Lean differential ownership oracle, conformance/error matrices, fuzzing, and reproducible `Stage 2 == Stage 3` self-hosting.
+- **Bootstrap provenance:** The compiler originally bootstrapped from a pinned Stage 0 seed and now builds strictly self-hosted (`Stage 2 == Stage 3` byte-identical) with zero external compiler dependencies in public CI.
+- **Full details:** See [hardening/AUDIT.md](hardening/AUDIT.md) for the exact trust perimeter and open items.
+
 ## Scope & Trade-offs
 
 Pleb optimizes for predictability, decidable verification, and zero-dependency static builds. Current explicit constraints:
