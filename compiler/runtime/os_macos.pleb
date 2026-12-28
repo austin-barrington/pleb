@@ -841,6 +841,9 @@ func now_ns() (int, int, int, int) {
     secs  := raw::load(ts.clone(), 0)
     nsecs := raw::load(ts.clone(), 8)
     raw::free(ts, 16)
+    if secs >= 0 && secs < 9000000000 && nsecs >= 0 && nsecs < 1000000000 {
+        return tag_int, secs * 1000000000 + nsecs, tag_err, 0
+    }
     t1, v1 := big_mul(tag_int, secs, tag_int, 1000000000)
     t2, v2 := big_add(t1, v1, tag_int, nsecs)
     return t2, v2, tag_err, 0
@@ -907,6 +910,11 @@ func hash_seed() (int, int) {
 func futex_wait(address: int, expected: int) {
     # UL_COMPARE_AND_WAIT (1) | ULF_NO_ERRNO (0x01000000) = 16777217
     raw::ext("___ulock_wait", 16777217, address, expected, 0)
+}
+
+func futex_wake_one(address: int) {
+    # UL_COMPARE_AND_WAIT (1) | ULF_NO_ERRNO (0x01000000) = 16777217
+    raw::ext("___ulock_wake", 16777217, address, 0)
 }
 
 func futex_wake_all(address: int) {
@@ -986,6 +994,9 @@ func monotonic_ns() (int, int, int, int) {
     secs  := raw::load(ts.clone(), 0)
     nsecs := raw::load(ts.clone(), 8)
     raw::free(ts, 16)
+    if secs >= 0 && secs < 9000000000 && nsecs >= 0 && nsecs < 1000000000 {
+        return tag_int, secs * 1000000000 + nsecs, tag_err, 0
+    }
     t1, v1 := big_mul(tag_int, secs, tag_int, 1000000000)
     t2, v2 := big_add(t1, v1, tag_int, nsecs)
     return t2, v2, tag_err, 0

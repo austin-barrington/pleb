@@ -1,6 +1,6 @@
 # The standard library
 
-`std/*` ships 56 bundled zero-dependency modules written in Pleb (`317` Lean-replayed laws), checked by the same compiler. Browse the complete 56-module API reference and Verified Law Badges at [`/pkg/`](https://pleblang.github.io/pleb/pkg/) or inspect any module locally with `pleb doc --std`. The tables below summarize the prelude and core foundational primitives.
+`std/*` ships 56 bundled zero-dependency modules written in Pleb (`317` Lean-replayed laws), checked by the same compiler. Browse the complete 56-module API reference and Verified Law Badges at [`/pkg/`](https://pleblang.org/pkg/) or inspect any module locally with `pleb doc --std`. The tables below summarize the prelude and core foundational primitives.
 
 ## `std` — prelude
 

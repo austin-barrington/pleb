@@ -4,6 +4,8 @@
 
 **Safe by ownership, simple by design, and proved by law.**
 
+[Interactive Playground](https://play.pleblang.org) · [Documentation & `/pkg/`](https://pleblang.org) · [5-Minute Quickstart](https://pleblang.org/docs/quickstart/) · [Benchmarks](docs/BENCHMARKS.md) · [`/llms.txt`](https://pleblang.org/llms.txt)
+
 Pleb is a self-hosted compiled systems language built around a simple workflow: **write clean value-oriented code, state critical invariants as 3-line `law`s, and let Lean `4.34.0` verify the compiler's word.**
 
 - **Ownership & borrowing without GC or lifetime annotations** — move by default, scoped `&` / `&mut` borrows, zero data races, and zero `unsafe` blocks.
@@ -18,15 +20,15 @@ Pleb is a self-hosted compiled systems language built around a simple workflow: 
 
 **Linux & macOS:**
 ```sh
-curl -fsSL https://raw.githubusercontent.com/pleblang/pleb/main/install.sh | sh
+curl -fsSL https://pleblang.org/install.sh | sh
 ```
 
 **Windows (PowerShell):**
 ```powershell
-irm https://raw.githubusercontent.com/pleblang/pleb/main/install.ps1 | iex
+irm https://pleblang.org/install.ps1 | iex
 ```
 
-Both installers resolve the latest published release, verify `SHA256SUMS`, and check `pleb --version`. Prebuilt archives for all five targets are on [GitHub Releases](https://github.com/pleblang/pleb/releases).
+Or try Pleb instantly in your browser at **[play.pleblang.org](https://play.pleblang.org)**. Both installers resolve the latest published release, verify `SHA256SUMS`, and check `pleb --version`. Prebuilt archives for all five targets are on [GitHub Releases](https://github.com/pleblang/pleb/releases).
 
 ### Write a function, state a law, prove it
 
@@ -114,7 +116,8 @@ Pleb trades maximal expressiveness for decidable verification, fast builds, and 
 
 | Resource | Contents |
 |---|---|
-| [Online Docs & `/llms.txt`](https://pleblang.github.io/pleb/) | Static `/docs/` hub, 3-column `/pkg/` portal with Verified Law Badges, and LLM briefs |
+| [Interactive Playground](https://play.pleblang.org) | Run, format, check, and prove Pleb `law`s in your browser with shareable links |
+| [Online Docs & `/llms.txt`](https://pleblang.org/) | Static `/docs/` hub, 3-column `/pkg/` portal with Verified Law Badges, and LLM briefs |
 | [guide/QUICKSTART.md](guide/QUICKSTART.md) | 5-minute Quickstart: install, first law, `pleb test`, error handling, JSON CLI, and editor setup |
 | [guide/GUIDE.md](guide/GUIDE.md) | Complete language guide: types, ownership, errors, laws, concurrency, package manager |
 | [guide/LAWS.md](guide/LAWS.md) | Writing & reading `law` / `proof` blocks (Human + LLM workflow + Lean `4.34.0` replay) |

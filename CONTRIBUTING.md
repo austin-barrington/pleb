@@ -9,13 +9,13 @@ Thank you for contributing to Pleb. `pleblang/pleb` is the primary source of tru
    ```sh
    git clone https://github.com/pleblang/pleb.git
    cd pleb
-   curl -fsSL https://raw.githubusercontent.com/pleblang/pleb/main/install.sh | sh
+   curl -fsSL https://pleblang.org/install.sh | sh
    ```
 
 2. Windows users can install with PowerShell:
 
    ```powershell
-   irm https://raw.githubusercontent.com/pleblang/pleb/main/install.ps1 | iex
+   irm https://pleblang.org/install.ps1 | iex
    ```
 
 ## Core Contract (`S1–S8`)

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install a prebuilt Pleb compiler release with SHA-256 verification.
 #
-#   curl -fsSL https://raw.githubusercontent.com/pleblang/pleb/main/install.sh | sh
+#   curl -fsSL https://pleblang.org/install.sh | sh
 #   PLEB_VERSION=v1.0.0-rc.1 sh install.sh
 set -eu
 

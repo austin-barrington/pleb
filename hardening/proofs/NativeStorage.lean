@@ -1760,7 +1760,7 @@ def Tag.isSync : Tag → Bool
   | .channel | .thread => true
   | _ => false
 
-/-- Matches `tag < tag_tuple || tag > tag_opt` in `compiler/runtime/core_common.pleb:3452`. -/
+/-- Matches `tag < tag_tuple || tag > tag_opt` in `compiler/runtime/core_common.pleb:3484`. -/
 def Tag.isContainer : Tag → Bool
   | .tuple | .list | .map | .struct | .choice | .opt => true
   | _ => false
@@ -1795,7 +1795,7 @@ def eraseObj (o : TObj) : Obj :=
 def eraseHeap (H : THeap) : Heap :=
   { next := H.next, get := fun a => (H.get a).map eraseObj }
 
-/-! Fuel-bounded model of `contains_reference` (`compiler/runtime/core_common.pleb:3450-3476`).
+/-! Fuel-bounded model of `contains_reference` (`compiler/runtime/core_common.pleb:3482-3508`).
 Fail-closed: running out of fuel returns `true`, rejecting boundary transfer.
 Packed byte lists (`flags == 1`) store only unboxed byte immediates, so they contain no `tag_ref`. -/
 mutual
@@ -1864,7 +1864,7 @@ theorem packed_list_no_ref {H : THeap} {n a : Nat} {o : TObj}
     simp [containsRef, Tag.isContainer, hg, hlist, hpack]
   exact ⟨hc, no_ref_across_boundary (n + 1) ⟨.list, .obj a⟩ hc⟩
 
-/-- `channel_send` (`core_common.pleb:3509-3542`): rejects values with `tag_ref`, then retains `v`
+/-- `channel_send` (`core_common.pleb:3545-3578`): rejects values with `tag_ref`, then retains `v`
 and appends it into the channel object's queue, preserving `Inv`. -/
 theorem channel_send_sound {H : Heap} {R : List CV} {ch : Nat} {och : Obj} {v : CV}
     {th : THeap} {fuel : Nat} {tv : TVal}
@@ -1936,7 +1936,7 @@ theorem channel_send_sound {H : Heap} {R : List CV} {ch : Nat} {och : Obj} {v : 
     · simp [hac] at ha
       exact hI1.stat a o ha hs
 
-/-- `channel_recv` (`core_common.pleb:3544-3584`): transferring the head element `v` from channel
+/-- `channel_recv` (`core_common.pleb:3580-3622`): transferring the head element `v` from channel
 `ch`'s buffer into a consumer cell leaves total reference counts unchanged, preserving `Inv`. -/
 theorem channel_recv_sound {H : Heap} {R : List CV} {ch : Nat} {och : Obj} {v : CV} {rest : List CV}
     (hI : Inv H R []) (hch : H.get ch = some och) (hkids : och.kids = v :: rest) :
@@ -1978,7 +1978,7 @@ theorem channel_recv_sound {H : Heap} {R : List CV} {ch : Nat} {och : Obj} {v : 
     · subst hac; simp at ha; cases ha; exact absurd (hI.stat a och hch hs) (by simp [hkids])
     · simp [hac] at ha; exact hI.stat a o ha hs
 
-/-- `thread_spawn` (`core_common.pleb:3644-3701`): retains non-`ref` arguments into `args_buf`
+/-- `thread_spawn` (`core_common.pleb:3686-3746`): retains non-`ref` arguments into `args_buf`
 and allocates the thread object with `rc = 2` (parent handle + worker thread), keeping `Inv`. -/
 theorem thread_spawn_sound {H : Heap} {R : List CV} {args : List CV} {defv : CV}
     (hI : Inv H R [])
@@ -2062,7 +2062,7 @@ theorem thread_spawn_sound {H : Heap} {R : List CV} {args : List CV} {defv : CV}
     · simp only [ha, ite_false] at hg
       exact hI1.stat a oa hg hs
 
-/-- `drop_sync` (`core_common.pleb:3768-3805`): when a channel or thread handle hits refcount 0
+/-- `drop_sync` (`core_common.pleb:3813-3850`): when a channel or thread handle hits refcount 0
 (modeled as releasing the final reference via `Drain`), freeing it and recursively releasing
 its owned fields preserves `Inv` and leaves every live cell's denotation intact. -/
 theorem drop_sync_sound {H H' : Heap} {R pend : List CV} {A : List AV}

@@ -1106,63 +1106,17 @@ func e038_action(uri: str, lines: &list<str>, d: DiagInfo) (str, bool) {
     return "", false
 }
 
-func rewrite_str_escape(line: str, esc: str, replacement: str) (str, bool) {
-    bs     := line.bytes()
-    in_str := false
-    i      := 0
-    for i < bs.len() {
-        b := raw::byte_val(byte_at(&bs, i.clone()))
-        if b == 34 {
-            in_str = !in_str
-            i = i + 1
-            continue
-        }
-        if in_str && b == 92 && i + 1 < bs.len() {
-            nxt       := raw::byte_val(byte_at(&bs, i.clone() + 1))
-            target_ch := if esc == "\\n" { 110 } else { 116 }
-            if nxt == target_ch {
-                before := line.slice(0, i.clone())
-                after  := line.slice(i.clone() + 2, line.len())
-                return before + "\" + " + replacement + " + \"" + after, true
-            }
-            i = i + 2
-            continue
-        }
-        i = i + 1
-    }
-    return line, false
-}
-
 func e302_action(uri: str, lines: &list<str>, d: DiagInfo) (str, bool) {
     if !d.message.contains("unsupported string escape") { return "", false }
     if d.sl < 0 || d.sl >= lines.len() { return "", false }
     orig := lines[d.sl.clone()].clone()
-    updated, chg_n := rewrite_str_escape(orig.clone(), "\\n", "str::newline()")
-    label := "Replace `\\n` with `str::newline()`"
-    if !chg_n {
-        u2, chg_t := rewrite_str_escape(orig.clone(), "\\t", "str::tab()")
-        if !chg_t { return "", false }
-        updated = u2
-        label = "Replace `\\t` with `str::tab()`"
-    }
-    edits: list<str>
-    edits.push("{\"range\":" + lsp_range(d.sl.clone(), 0, d.sl, orig.len()) +
-            ",\"newText\":" + json_esc(updated) + "}")
-    # Ensure `import std/str` is present.
-    has_str := false
-    for l in lines.clone() {
-        if l.trim() == "import std/str" {
-            has_str = true
-            break
-        }
-    }
-    if !has_str {
-        edits.push("{\"range\":" + lsp_range(0, 0, 0, 0) +
-                ",\"newText\":\"import std/str\\n\"}")
-    }
+    if d.sc < 0 || d.sc >= orig.len() { return "", false }
+    edit := "{\"range\":" + lsp_range(d.sl.clone(), d.sc.clone(), d.sl, d.sc) +
+            ",\"newText\":\"\\\\\"}"
+    label  := "Escape backslash as `\\\\`"
     action := "{\"title\":" + json_esc(label) +
             ",\"kind\":\"quickfix\",\"edit\":{\"changes\":{" + json_esc(uri) + ":[" +
-            str::join(",", edits) + "]}}}"
+            edit + "]}}}"
     return action, true
 }
 

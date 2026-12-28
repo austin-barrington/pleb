@@ -90,6 +90,7 @@ def md_to_html(md_text: str) -> str:
 
     def inline_fmt(s: str) -> str:
         esc = html.escape(s)
+        esc = re.sub(r"\[([^\]]+)\]\((https://[^)\s]+)\)", r'<a href="\2">\1</a>', esc)
         esc = re.sub(r"`([^`]+)`", r"<code>\1</code>", esc)
         esc = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", esc)
         esc = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", esc)
@@ -239,6 +240,7 @@ def page_shell(title: str, root_rel: str, body: str, active_nav: str = "") -> st
     {nav_link("pkg/index.html", "Packages", "pkg")}
     {nav_link("docs/errors/index.html", "Errors", "errors")}
     {nav_link("docs/benchmarks/index.html", "Benchmarks", "benchmarks")}
+    <a href="https://play.pleblang.org">Playground</a>
     <a href="{root_rel}llms.txt">llms.txt</a>
     <a href="https://github.com/pleblang/pleb-examples">Examples</a>
     <a href="https://github.com/pleblang/pleb">GitHub</a>
@@ -509,14 +511,16 @@ def main() -> int:
     <div class="card"><h3>LLM-First Briefs</h3><p>Token-budgeted <code>/llms.txt</code>, <code>/llm/lang-brief.md</code> (&le;1,500 tok), <code>/llm/std-index.md</code> (&le;800 tok), and per-module specs.</p><a href="{{rel}}llms.txt">Open /llms.txt →</a></div>
   </div>
   <h2>Quick Start</h2>
+  <pre><code>curl -fsSL https://pleblang.org/install.sh | sh</code></pre>
   <pre><code class="lang-pleb">import std/io
 
 func main() err {{
     return io::print("hello from Pleb!")
 }}</code></pre>
-  <p><a href="{{rel}}docs/quickstart/index.html">Follow the 5-minute Quickstart →</a> &middot; <a href="https://github.com/pleblang/pleb-examples">Browse 6 Runnable Example Tracks →</a></p>
+  <p><a href="https://play.pleblang.org">Try in Browser (Playground) →</a> &middot; <a href="{{rel}}docs/quickstart/index.html">Follow the 5-minute Quickstart →</a> &middot; <a href="https://github.com/pleblang/pleb-examples">Browse 6 Runnable Example Tracks →</a></p>
   <h2>Documentation Map</h2>
   <ul>
+    <li><a href="https://play.pleblang.org">Interactive Playground (play.pleblang.org)</a> — run, format, check, and prove Pleb laws in your browser</li>
     <li><a href="{{rel}}docs/quickstart/index.html">Quickstart</a> — install, first project, auto-proved law, S4 errors, JSON CLI, and editor setup</li>
     <li><a href="{{rel}}docs/guide/index.html">Language Guide</a> — types, ownership, S4 errors, laws, concurrency, and package manager</li>
     <li><a href="{{rel}}docs/laws/index.html">Laws &amp; Proofs Guide</a> — writing human-readable laws instead of tests, every tactic, and Lean 4.34.0 replay</li>
@@ -641,6 +645,11 @@ func main() err {{
         LANG_BRIEF_MD + "\n---\n\n" + std_index_md + "\n---\n\n" + "\n---\n\n".join(pkg_mds),
         encoding="utf-8",
     )
+
+    # 6. Custom domain CNAME & root installer scripts (https://pleblang.org/install.{sh,ps1})
+    (out / "CNAME").write_text("pleblang.org\n", encoding="utf-8")
+    shutil.copyfile(ROOT / "install.sh", out / "install.sh")
+    shutil.copyfile(ROOT / "install.ps1", out / "install.ps1")
 
     print(
         f"Generated docs-site in {out}: {len(modules)} pkg pages, {total_laws} stdlib laws, "

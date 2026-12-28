@@ -2952,8 +2952,24 @@ func add_utf8(block: int, code: int) {
 
 func to_lower(tag: int, payload: int) (int, int) {
     length := str_len(payload.clone())
-    block  := builder()
-    pos    := 0
+    ascii  := true
+    for i := 0; i < length; i = i + 1 {
+        if raw::load_byte(payload.clone(), 16 + i) >= 128 {
+            ascii = false
+            break
+        }
+    }
+    if ascii {
+        out := new_str(length.clone())
+        for i := 0; i < length; i = i + 1 {
+            b := raw::load_byte(payload.clone(), 16 + i.clone())
+            if b >= 65 && b <= 90 { b = b + 32 }
+            raw::store_byte(out.clone(), 16 + i, b)
+        }
+        return tag_str, out
+    }
+    block := builder()
+    pos   := 0
     for pos < length {
         code, width := char_at(payload.clone(), pos.clone())
         if (code >= 65 && code <= 90) || (code >= 192 && code <= 214) || (code >= 216 && code <=
@@ -2968,8 +2984,24 @@ func to_lower(tag: int, payload: int) (int, int) {
 
 func to_upper(tag: int, payload: int) (int, int) {
     length := str_len(payload.clone())
-    block  := builder()
-    pos    := 0
+    ascii  := true
+    for i := 0; i < length; i = i + 1 {
+        if raw::load_byte(payload.clone(), 16 + i) >= 128 {
+            ascii = false
+            break
+        }
+    }
+    if ascii {
+        out := new_str(length.clone())
+        for i := 0; i < length; i = i + 1 {
+            b := raw::load_byte(payload.clone(), 16 + i.clone())
+            if b >= 97 && b <= 122 { b = b - 32 }
+            raw::store_byte(out.clone(), 16 + i, b)
+        }
+        return tag_str, out
+    }
+    block := builder()
+    pos   := 0
     for pos < length {
         code, width := char_at(payload.clone(), pos.clone())
         if (code >= 97 && code <= 122) || (code >= 224 && code <= 246) || (code >= 248 && code <=
@@ -3475,14 +3507,14 @@ func contains_reference(tag: int, payload: int) bool {
     return found
 }
 
-# Channel object layout (96 bytes):
-#   +0 refcount, +8 lock, +16 seq (futex word), +24 capacity, +32 closed,
+# Channel object layout (104 bytes):
+#   +0 refcount, +8 lock, +16 recv_seq (futex word for receivers), +24 capacity, +32 closed,
 #   +40 waiting, +48 def_tag, +56 def_pay, +64 items_ptr, +72 items_cap,
-#   +80 head, +88 count.
+#   +80 head, +88 count, +96 send_seq (futex word for senders).
 func channel_new(cap_tag: int, cap: int, def_tag: int, def_pay: int) (int, int) {
     capacity  := check_index(cap_tag, cap)
     items_cap := if capacity > 0 { capacity.clone() } else { 1 }
-    obj       := raw::alloc(96)
+    obj       := raw::alloc(104)
     items     := raw::alloc(16 * items_cap.clone())
     raw::retain(def_tag.clone(), def_pay.clone())
     raw::store(obj.clone(), 0, 1)
@@ -3497,13 +3529,17 @@ func channel_new(cap_tag: int, cap: int, def_tag: int, def_pay: int) (int, int) 
     raw::store(obj.clone(), 72, items_cap)
     raw::store(obj.clone(), 80, 0)
     raw::store(obj.clone(), 88, 0)
+    raw::store(obj.clone(), 96, 0)
     return tag_channel, obj
 }
 
 func channel_notify(ch: int) {
-    next := (raw::load(ch.clone(), 16) + 1) % 2147483647
-    raw::atomic_store(ch.clone() + 16, next)
-    futex_wake_all(ch + 16)
+    next_r := (raw::load(ch.clone(), 16) + 1) % 2147483647
+    raw::atomic_store(ch.clone() + 16, next_r)
+    next_s := (raw::load(ch.clone(), 96) + 1) % 2147483647
+    raw::atomic_store(ch.clone() + 96, next_s)
+    futex_wake_all(ch.clone() + 16)
+    futex_wake_all(ch + 96)
 }
 
 func channel_send(ch_tag: int, ch: int, val_tag: int, val_pay: int) (int, int) {
@@ -3529,12 +3565,12 @@ func channel_send(ch_tag: int, ch: int, val_tag: int, val_pay: int) (int, int) {
             next := (raw::load(ch.clone(), 16) + 1) % 2147483647
             raw::atomic_store(ch.clone() + 16, next)
             spin_unlock(ch.clone() + 8)
-            futex_wake_all(ch + 16)
+            futex_wake_one(ch + 16)
             return tag_err, 0
         }
-        seq := raw::load(ch.clone(), 16)
+        seq := raw::load(ch.clone(), 96)
         spin_unlock(ch.clone() + 8)
-        futex_wait(ch.clone() + 16, seq)
+        futex_wait(ch.clone() + 96, seq)
         spin_lock(ch.clone() + 8)
     }
     spin_unlock(ch + 8)
@@ -3544,9 +3580,11 @@ func channel_send(ch_tag: int, ch: int, val_tag: int, val_pay: int) (int, int) {
 func channel_pop(ch: int) (bool, int, int) {
     spin_lock(ch.clone() + 8)
     raw::store(ch.clone(), 40, raw::load(ch.clone(), 40) + 1)
-    next := (raw::load(ch.clone(), 16) + 1) % 2147483647
-    raw::atomic_store(ch.clone() + 16, next)
-    futex_wake_all(ch.clone() + 16)
+    if raw::load(ch.clone(), 24) == 0 {
+        next := (raw::load(ch.clone(), 96) + 1) % 2147483647
+        raw::atomic_store(ch.clone() + 96, next)
+        futex_wake_one(ch.clone() + 96)
+    }
     for raw::load(ch.clone(), 88) == 0 && raw::load(ch.clone(), 32) == 0 {
         seq := raw::load(ch.clone(), 16)
         spin_unlock(ch.clone() + 8)
@@ -3563,10 +3601,10 @@ func channel_pop(ch: int) (bool, int, int) {
         vp        := raw::load(items, 16 * head.clone() + 8)
         raw::store(ch.clone(), 80, (head + 1) % items_cap)
         raw::store(ch.clone(), 88, count - 1)
-        next2 := (raw::load(ch.clone(), 16) + 1) % 2147483647
-        raw::atomic_store(ch.clone() + 16, next2)
+        next2 := (raw::load(ch.clone(), 96) + 1) % 2147483647
+        raw::atomic_store(ch.clone() + 96, next2)
         spin_unlock(ch.clone() + 8)
-        futex_wake_all(ch + 16)
+        futex_wake_one(ch + 96)
         return true, vt, vp
     }
     spin_unlock(ch + 8)
@@ -3598,10 +3636,13 @@ func channel_close(ch_tag: int, ch: int) (int, int) {
         return tag_err, message("channel is already closed")
     }
     raw::store(ch.clone(), 32, 1)
-    next := (raw::load(ch.clone(), 16) + 1) % 2147483647
-    raw::atomic_store(ch.clone() + 16, next)
+    next_r := (raw::load(ch.clone(), 16) + 1) % 2147483647
+    raw::atomic_store(ch.clone() + 16, next_r)
+    next_s := (raw::load(ch.clone(), 96) + 1) % 2147483647
+    raw::atomic_store(ch.clone() + 96, next_s)
     spin_unlock(ch.clone() + 8)
-    futex_wake_all(ch + 16)
+    futex_wake_all(ch.clone() + 16)
+    futex_wake_all(ch + 96)
     return tag_err, 0
 }
 
@@ -3626,19 +3667,20 @@ func channel_len(ch_tag: int, ch: int) (int, int) {
 #   +40 arg_count, +48 mode (0=Void,1=Fallible,2=Value,3=FalliblePair),
 #   +56 def_tag, +64 def_pay, +72 res_buf (32 bytes), +80 stack_base, +88 spawn_errno.
 func thread_entry(state_ptr: int) int {
-    fn_addr   := raw::load(state_ptr.clone(), 24)
-    args_buf  := raw::load(state_ptr.clone(), 32)
-    arg_count := raw::load(state_ptr.clone(), 40)
-    mode      := raw::load(state_ptr.clone(), 48)
-    res_buf   := raw::load(state_ptr.clone(), 72)
-    res_count := 0
+    fn_addr    := raw::load(state_ptr.clone(), 24)
+    args_buf   := raw::load(state_ptr.clone(), 32)
+    arg_count  := raw::load(state_ptr.clone(), 40)
+    mode       := raw::load(state_ptr.clone(), 48)
+    res_buf    := raw::load(state_ptr.clone(), 72)
+    stack_base := raw::load(state_ptr.clone(), 80)
+    res_count  := 0
     if mode == 1 || mode == 2 { res_count = 1 }
     if mode == 3 { res_count = 2 }
     raw::call_thread_fn(fn_addr, args_buf, arg_count, res_buf, res_count)
     raw::atomic_store(state_ptr.clone() + 16, 1)
     futex_wake_all(state_ptr.clone() + 16)
     raw::release(tag_thread, state_ptr)
-    return 0
+    return stack_base
 }
 
 func thread_spawn(
@@ -3692,9 +3734,12 @@ func thread_spawn(
         raw::store(obj.clone(), 88, stack_base)
         return tag_thread, obj
     }
-    tid := raw::spawn_thread(stack_base + thread_stack_size, raw::thread_entry_addr(), obj.clone())
+    tid := raw::spawn_thread(stack_base.clone() + thread_stack_size, raw::thread_entry_addr(),
+            obj.clone())
     if tid < 0 {
+        if stack_base > 0 { os_free_stack(stack_base, thread_stack_size) }
         raw::store(obj.clone(), 0, 1)
+        raw::store(obj.clone(), 80, 0)
         raw::store(obj.clone(), 88, tid)
     }
     return tag_thread, obj
@@ -3778,7 +3823,7 @@ func drop_sync(tag_word: int, obj: int) int {
                     pos + 8))
         }
         raw::free(items, 16 * items_cap)
-        raw::free(obj, 96)
+        raw::free(obj, 104)
         return 0
     }
     if tag_word == tag_thread {

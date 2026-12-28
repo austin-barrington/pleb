@@ -89,6 +89,9 @@ def main() -> int:
             "llm/std-index.md",
             "llm/errors.json",
             "llm/full-brief.md",
+            "CNAME",
+            "install.sh",
+            "install.ps1",
         ):
             assert (dist / rel).is_file(), f"missing generated file {rel}"
 

@@ -1,6 +1,6 @@
 # Quickstart
 
-Get from zero to a compiled Pleb binary, a proved `law`, and a Lean `4.34.0` certificate in under five minutes.
+Get from zero to a compiled Pleb binary, a proved `law`, and a Lean `4.34.0` certificate in under five minutes — or try Pleb directly in your browser at the [Interactive Playground](https://play.pleblang.org).
 
 ---
 
@@ -8,12 +8,12 @@ Get from zero to a compiled Pleb binary, a proved `law`, and a Lean `4.34.0` cer
 
 **Linux & macOS:**
 ```sh
-curl -fsSL https://raw.githubusercontent.com/pleblang/pleb/main/install.sh | sh
+curl -fsSL https://pleblang.org/install.sh | sh
 ```
 
 **Windows (PowerShell):**
 ```powershell
-irm https://raw.githubusercontent.com/pleblang/pleb/main/install.ps1 | iex
+irm https://pleblang.org/install.ps1 | iex
 ```
 
 Verify the installation:

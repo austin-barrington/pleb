@@ -193,6 +193,11 @@ func sys_munmap() int {
     return 11
 }
 
+func sys_madvise() int {
+    if raw::arch() == 1 { return 233 }
+    return 28
+}
+
 func sys_lseek() int {
     if raw::arch() == 1 { return 62 }
     return 8
@@ -1080,6 +1085,9 @@ func now_ns() (int, int, int, int) {
     secs  := raw::load(ts.clone(), 0)
     nsecs := raw::load(ts.clone(), 8)
     raw::free(ts, 16)
+    if secs >= 0 && secs < 9000000000 && nsecs >= 0 && nsecs < 1000000000 {
+        return tag_int, secs * 1000000000 + nsecs, tag_err, 0
+    }
     t1, v1 := big_mul(tag_int, secs, tag_int, 1000000000)
     t2, v2 := big_add(t1, v1, tag_int, nsecs)
     return t2, v2, tag_err, 0
@@ -1150,12 +1158,21 @@ func futex_wait(address: int, expected: int) {
     raw::syscall(sys_futex(), address, futex_wait_private, expected, 0, 0, 0)
 }
 
+func futex_wake_one(address: int) {
+    raw::syscall(sys_futex(), address, futex_wake_private, 1, 0, 0, 0)
+}
+
 func futex_wake_all(address: int) {
     raw::syscall(sys_futex(), address, futex_wake_private, 2147483647, 0, 0, 0)
 }
 
 func os_alloc_stack(size: int) int {
-    return raw::syscall(sys_mmap(), 0, size, 3, 34, -1, 0)
+    addr := raw::syscall(sys_mmap(), 0, size.clone(), 3, 34, -1, 0)
+    if addr > 0 {
+        # MADV_NOHUGEPAGE (15) avoids backing every idle 2 MiB thread stack with a huge page.
+        raw::syscall(sys_madvise(), addr.clone(), size, 15, 0, 0, 0)
+    }
+    return addr
 }
 
 func os_free_stack(address: int, size: int) {
@@ -1315,6 +1332,9 @@ func monotonic_ns() (int, int, int, int) {
     secs  := raw::load(ts.clone(), 0)
     nsecs := raw::load(ts.clone(), 8)
     raw::free(ts, 16)
+    if secs >= 0 && secs < 9000000000 && nsecs >= 0 && nsecs < 1000000000 {
+        return tag_int, secs * 1000000000 + nsecs, tag_err, 0
+    }
     t1, v1 := big_mul(tag_int, secs, tag_int, 1000000000)
     t2, v2 := big_add(t1, v1, tag_int, nsecs)
     return t2, v2, tag_err, 0
