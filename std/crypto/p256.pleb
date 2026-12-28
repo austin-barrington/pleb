@@ -1,0 +1,774 @@
+# ECDSA signing over NIST P-256 (FIPS 186-4, RFC 6979) in straight-line fixed-size arithmetic.
+#
+# Numbers modulo the field prime p, and modulo the group order n, are ten 26-bit limbs in Montgomery
+# form with R = 2^260, and always below twice the modulus. Column sums stay below 2^58, so Pleb never
+# switches to big integers.
+#
+# This code has had no outside audit. It signs and derives public keys; it does not verify signatures.
+#
+# No branch and no list index depends on a secret, but for one: a nonce outside 1..n-1 is drawn again,
+# which happens about once in four billion signatures and says nothing about the nonce used.
+
+import std/crypto/hmac
+import std/math/bits
+
+type Num = (int, int, int, int, int, int, int, int, int, int)
+type Point = (Num, Num, Num)
+
+func low26() int { return 67108863 }
+
+# Takes a value below four times p and returns it, less twice p if it is at least that.
+func fit_p(
+    t0: int,
+    t1: int,
+    t2: int,
+    t3: int,
+    t4: int,
+    t5: int,
+    t6: int,
+    t7: int,
+    t8: int,
+    t9: int
+) Num {
+    a0   := t0
+    a1   := t1 + bits::shr(a0.clone(), 26)
+    a2   := t2 + bits::shr(a1.clone(), 26)
+    a3   := t3 + bits::shr(a2.clone(), 26)
+    a4   := t4 + bits::shr(a3.clone(), 26)
+    a5   := t5 + bits::shr(a4.clone(), 26)
+    a6   := t6 + bits::shr(a5.clone(), 26)
+    a7   := t7 + bits::shr(a6.clone(), 26)
+    a8   := t8 + bits::shr(a7.clone(), 26)
+    a9   := t9 + bits::shr(a8.clone(), 26)
+    b0   := bits::bit_and(a0, low26())
+    b1   := bits::bit_and(a1, low26())
+    b2   := bits::bit_and(a2, low26())
+    b3   := bits::bit_and(a3, low26())
+    b4   := bits::bit_and(a4, low26())
+    b5   := bits::bit_and(a5, low26())
+    b6   := bits::bit_and(a6, low26())
+    b7   := bits::bit_and(a7, low26())
+    b8   := bits::bit_and(a8, low26())
+    b9   := a9
+    c0   := b0 + 2
+    c1   := b1 + 0 + bits::shr(c0.clone(), 26)
+    c2   := b2 + 0 + bits::shr(c1.clone(), 26)
+    c3   := b3 + 66584576 + bits::shr(c2.clone(), 26)
+    c4   := b4 + 67108863 + bits::shr(c3.clone(), 26)
+    c5   := b5 + 67108863 + bits::shr(c4.clone(), 26)
+    c6   := b6 + 67108863 + bits::shr(c5.clone(), 26)
+    c7   := b7 + 67106815 + bits::shr(c6.clone(), 26)
+    c8   := b8 + 131071 + bits::shr(c7.clone(), 26)
+    c9   := b9 + 58720256 + bits::shr(c8.clone(), 26)
+    take := 0 - bits::shr(c9.clone(), 26)
+    keep := -1 - take
+    return (bits::bit_or(bits::bit_and(bits::bit_and(c0, low26()), take.clone()), bits::bit_and(b0,
+            keep.clone())),
+            bits::bit_or(bits::bit_and(bits::bit_and(c1, low26()), take.clone()), bits::bit_and(b1,
+            keep.clone())),
+            bits::bit_or(bits::bit_and(bits::bit_and(c2, low26()), take.clone()), bits::bit_and(b2,
+            keep.clone())),
+            bits::bit_or(bits::bit_and(bits::bit_and(c3, low26()), take.clone()), bits::bit_and(b3,
+            keep.clone())),
+            bits::bit_or(bits::bit_and(bits::bit_and(c4, low26()), take.clone()), bits::bit_and(b4,
+            keep.clone())),
+            bits::bit_or(bits::bit_and(bits::bit_and(c5, low26()), take.clone()), bits::bit_and(b5,
+            keep.clone())),
+            bits::bit_or(bits::bit_and(bits::bit_and(c6, low26()), take.clone()), bits::bit_and(b6,
+            keep.clone())),
+            bits::bit_or(bits::bit_and(bits::bit_and(c7, low26()), take.clone()), bits::bit_and(b7,
+            keep.clone())),
+            bits::bit_or(bits::bit_and(bits::bit_and(c8, low26()), take.clone()), bits::bit_and(b8,
+            keep.clone())),
+            bits::bit_or(bits::bit_and(bits::bit_and(c9, low26()), take.clone()), bits::bit_and(b9,
+            keep.clone())))
+}
+
+func add_p(f: Num, g: Num) Num {
+    return fit_p(f.0 + g.0, f.1 + g.1, f.2 + g.2, f.3 + g.3, f.4 + g.4, f.5 + g.5, f.6 + g.6, f.7 +
+            g.7, f.8 + g.8, f.9 + g.9)
+}
+
+# Adds twice p first, with each limb lending to the one below, so that none goes negative.
+func sub_p(f: Num, g: Num) Num {
+    return fit_p(f.0 + 134217726 - g.0, f.1 + 134217726 - g.1, f.2 + 134217726 - g.2, f.3 +
+            67633150 - g.3, f.4 + 67108863 - g.4, f.5 + 67108863 - g.5, f.6 + 67108863 - g.6, f.7 +
+            67110911 - g.7, f.8 + 134086655 - g.8, f.9 + 8388606 - g.9)
+}
+
+# Montgomery multiplication: f * g / R modulo p.
+func mul_p(f: Num, g: Num) Num {
+    t0 := f.0 * g.0
+    t1 := f.0 * g.1 + f.1 * g.0
+    t2 := f.0 * g.2 + f.1 * g.1 + f.2 * g.0
+    t3 := f.0 * g.3 + f.1 * g.2 + f.2 * g.1 + f.3 * g.0
+    t4 := f.0 * g.4 + f.1 * g.3 + f.2 * g.2 + f.3 * g.1 + f.4 * g.0
+    t5 := f.0 * g.5 + f.1 * g.4 + f.2 * g.3 + f.3 * g.2 + f.4 * g.1 + f.5 * g.0
+    t6 := f.0 * g.6 + f.1 * g.5 + f.2 * g.4 + f.3 * g.3 + f.4 * g.2 + f.5 * g.1 + f.6 * g.0
+    t7 := f.0 * g.7 + f.1 * g.6 + f.2 * g.5 + f.3 * g.4 + f.4 * g.3 + f.5 * g.2 + f.6 * g.1 + f.7 *
+            g.0
+    t8 := f.0 * g.8 + f.1 * g.7 + f.2 * g.6 + f.3 * g.5 + f.4 * g.4 + f.5 * g.3 + f.6 * g.2 + f.7 *
+            g.1 + f.8 * g.0
+    t9 := f.0 * g.9 + f.1 * g.8 + f.2 * g.7 + f.3 * g.6 + f.4 * g.5 + f.5 * g.4 + f.6 * g.3 + f.7 *
+            g.2 + f.8 * g.1 + f.9 * g.0
+    t10 := f.1 * g.9 + f.2 * g.8 + f.3 * g.7 + f.4 * g.6 + f.5 * g.5 + f.6 * g.4 + f.7 * g.3 + f.8 *
+            g.2 + f.9 * g.1
+    t11 := f.2 * g.9 + f.3 * g.8 + f.4 * g.7 + f.5 * g.6 + f.6 * g.5 + f.7 * g.4 + f.8 * g.3 + f.9 *
+            g.2
+    t12 := f.3 * g.9 + f.4 * g.8 + f.5 * g.7 + f.6 * g.6 + f.7 * g.5 + f.8 * g.4 + f.9 * g.3
+    t13 := f.4 * g.9 + f.5 * g.8 + f.6 * g.7 + f.7 * g.6 + f.8 * g.5 + f.9 * g.4
+    t14 := f.5 * g.9 + f.6 * g.8 + f.7 * g.7 + f.8 * g.6 + f.9 * g.5
+    t15 := f.6 * g.9 + f.7 * g.8 + f.8 * g.7 + f.9 * g.6
+    t16 := f.7 * g.9 + f.8 * g.8 + f.9 * g.7
+    t17 := f.8 * g.9 + f.9 * g.8
+    t18 := f.9 * g.9
+    s0  := t0
+    m0  := bits::bit_and(s0.clone(), low26())
+    u0  := s0 + m0 * 67108863
+    s1  := t1 + m0 * 67108863 + bits::shr(u0, 26)
+    m1  := bits::bit_and(s1.clone(), low26())
+    u1  := s1 + m1 * 67108863
+    s2  := t2 + m0 * 67108863 + m1 * 67108863 + bits::shr(u1, 26)
+    m2  := bits::bit_and(s2.clone(), low26())
+    u2  := s2 + m2 * 67108863
+    s3  := t3 + m0 * 262143 + m1 * 67108863 + m2 * 67108863 + bits::shr(u2, 26)
+    m3  := bits::bit_and(s3.clone(), low26())
+    u3  := s3 + m3 * 67108863
+    s4  := t4 + m1 * 262143 + m2 * 67108863 + m3 * 67108863 + bits::shr(u3, 26)
+    m4  := bits::bit_and(s4.clone(), low26())
+    u4  := s4 + m4 * 67108863
+    s5  := t5 + m2 * 262143 + m3 * 67108863 + m4 * 67108863 + bits::shr(u4, 26)
+    m5  := bits::bit_and(s5.clone(), low26())
+    u5  := s5 + m5 * 67108863
+    s6  := t6 + m3 * 262143 + m4 * 67108863 + m5 * 67108863 + bits::shr(u5, 26)
+    m6  := bits::bit_and(s6.clone(), low26())
+    u6  := s6 + m6 * 67108863
+    s7  := t7 + m0 * 1024 + m4 * 262143 + m5 * 67108863 + m6 * 67108863 + bits::shr(u6, 26)
+    m7  := bits::bit_and(s7.clone(), low26())
+    u7  := s7 + m7 * 67108863
+    s8  := t8 + m0 * 67043328 + m1 * 1024 + m5 * 262143 + m6 * 67108863 + m7 * 67108863 +
+            bits::shr(u7, 26)
+    m8 := bits::bit_and(s8.clone(), low26())
+    u8 := s8 + m8 * 67108863
+    s9 := t9 + m0 * 4194303 + m1 * 67043328 + m2 * 1024 + m6 * 262143 + m7 * 67108863 + m8 *
+            67108863 + bits::shr(u8, 26)
+    m9  := bits::bit_and(s9.clone(), low26())
+    u9  := s9 + m9 * 67108863
+    u10 := t10 + m1 * 4194303 + m2 * 67043328 + m3 * 1024 + m7 * 262143 + m8 * 67108863 + m9 *
+            67108863 + bits::shr(u9, 26)
+    u11 := t11 + m2 * 4194303 + m3 * 67043328 + m4 * 1024 + m8 * 262143 + m9 * 67108863 +
+            bits::shr(u10.clone(), 26)
+    u12 := t12 + m3 * 4194303 + m4 * 67043328 + m5 * 1024 + m9 * 262143 + bits::shr(u11.clone(), 26)
+    u13 := t13 + m4 * 4194303 + m5 * 67043328 + m6 * 1024 + bits::shr(u12.clone(), 26)
+    u14 := t14 + m5 * 4194303 + m6 * 67043328 + m7 * 1024 + bits::shr(u13.clone(), 26)
+    u15 := t15 + m6 * 4194303 + m7 * 67043328 + m8 * 1024 + bits::shr(u14.clone(), 26)
+    u16 := t16 + m7 * 4194303 + m8 * 67043328 + m9 * 1024 + bits::shr(u15.clone(), 26)
+    u17 := t17 + m8 * 4194303 + m9 * 67043328 + bits::shr(u16.clone(), 26)
+    u18 := t18 + m9 * 4194303 + bits::shr(u17.clone(), 26)
+    u19 := bits::shr(u18.clone(), 26)
+    return (bits::bit_and(u10, low26()), bits::bit_and(u11, low26()), bits::bit_and(u12, low26()),
+            bits::bit_and(u13, low26()), bits::bit_and(u14, low26()), bits::bit_and(u15, low26()),
+            bits::bit_and(u16, low26()), bits::bit_and(u17, low26()), bits::bit_and(u18, low26()),
+            u19)
+}
+
+# Raises f to a public power, given as 32 big-endian bytes.
+func pow_p(f: Num, power: list<int>) Num {
+    r := (16, 0, 0, 62914560, 67108863, 67108863, 67108863, 67092479, 1048575, 0)
+    for b in power {
+        for i := 7; i >= 0; i = i - 1 {
+            r = mul_p(r.clone(), r)
+            if bits::bit_and(bits::shr(b.clone(), i.clone()), 1) == 1 { r = mul_p(r, f.clone()) }
+        }
+    }
+    return r
+}
+
+# Returns 1 / f modulo p, as f^(p - 2).
+func invert_p(f: Num) Num {
+    return pow_p(f, [255, 255, 255, 255, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255,
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 253])
+}
+
+func enter_p(f: Num) Num {
+    return mul_p(f, (768, 0, 66060288, 67108863, 67108859, 67108799, 67108863, 66584575, 16777215,
+            1))
+}
+
+# Leaves Montgomery form and returns the one value below p.
+func leave_p(f: Num) Num {
+    return below_p(mul_p(f, (1, 0, 0, 0, 0, 0, 0, 0, 0, 0)))
+}
+
+# Returns 1 if f is at least p, else 0.
+func reaches_p(f: Num) int {
+    c0 := f.0 + 1
+    c1 := f.1 + 0 + bits::shr(c0, 26)
+    c2 := f.2 + 0 + bits::shr(c1, 26)
+    c3 := f.3 + 66846720 + bits::shr(c2, 26)
+    c4 := f.4 + 67108863 + bits::shr(c3, 26)
+    c5 := f.5 + 67108863 + bits::shr(c4, 26)
+    c6 := f.6 + 67108863 + bits::shr(c5, 26)
+    c7 := f.7 + 67107839 + bits::shr(c6, 26)
+    c8 := f.8 + 65535 + bits::shr(c7, 26)
+    c9 := f.9 + 62914560 + bits::shr(c8, 26)
+    return bits::shr(c9, 26)
+}
+
+# Takes p off f, which is below twice p, if f reaches it.
+func below_p(f: Num) Num {
+    take := 0 - reaches_p(f.clone())
+    c0   := f.0 + bits::bit_and(1, take.clone())
+    c1   := f.1 + bits::bit_and(0, take.clone()) + bits::shr(c0.clone(), 26)
+    c2   := f.2 + bits::bit_and(0, take.clone()) + bits::shr(c1.clone(), 26)
+    c3   := f.3 + bits::bit_and(66846720, take.clone()) + bits::shr(c2.clone(), 26)
+    c4   := f.4 + bits::bit_and(67108863, take.clone()) + bits::shr(c3.clone(), 26)
+    c5   := f.5 + bits::bit_and(67108863, take.clone()) + bits::shr(c4.clone(), 26)
+    c6   := f.6 + bits::bit_and(67108863, take.clone()) + bits::shr(c5.clone(), 26)
+    c7   := f.7 + bits::bit_and(67107839, take.clone()) + bits::shr(c6.clone(), 26)
+    c8   := f.8 + bits::bit_and(65535, take.clone()) + bits::shr(c7.clone(), 26)
+    c9   := f.9 + bits::bit_and(62914560, take.clone()) + bits::shr(c8.clone(), 26)
+    return (bits::bit_and(c0, low26()), bits::bit_and(c1, low26()), bits::bit_and(c2, low26()),
+            bits::bit_and(c3, low26()), bits::bit_and(c4, low26()), bits::bit_and(c5, low26()),
+            bits::bit_and(c6, low26()), bits::bit_and(c7, low26()), bits::bit_and(c8, low26()),
+            bits::bit_and(c9, low26()))
+}
+
+# Takes a value below four times n and returns it, less twice n if it is at least that.
+func fit_n(
+    t0: int,
+    t1: int,
+    t2: int,
+    t3: int,
+    t4: int,
+    t5: int,
+    t6: int,
+    t7: int,
+    t8: int,
+    t9: int
+) Num {
+    a0   := t0
+    a1   := t1 + bits::shr(a0.clone(), 26)
+    a2   := t2 + bits::shr(a1.clone(), 26)
+    a3   := t3 + bits::shr(a2.clone(), 26)
+    a4   := t4 + bits::shr(a3.clone(), 26)
+    a5   := t5 + bits::shr(a4.clone(), 26)
+    a6   := t6 + bits::shr(a5.clone(), 26)
+    a7   := t7 + bits::shr(a6.clone(), 26)
+    a8   := t8 + bits::shr(a7.clone(), 26)
+    a9   := t9 + bits::shr(a8.clone(), 26)
+    b0   := bits::bit_and(a0, low26())
+    b1   := bits::bit_and(a1, low26())
+    b2   := bits::bit_and(a2, low26())
+    b3   := bits::bit_and(a3, low26())
+    b4   := bits::bit_and(a4, low26())
+    b5   := bits::bit_and(a5, low26())
+    b6   := bits::bit_and(a6, low26())
+    b7   := bits::bit_and(a7, low26())
+    b8   := bits::bit_and(a8, low26())
+    b9   := a9
+    c0   := b0 + 54113630
+    c1   := b1 + 52076161 + bits::shr(c0.clone(), 26)
+    c2   := b2 + 3105160 + bits::shr(c1.clone(), 26)
+    c3   := b3 + 43173699 + bits::shr(c2.clone(), 26)
+    c4   := b4 + 8794634 + bits::shr(c3.clone(), 26)
+    c5   := b5 + 0 + bits::shr(c4.clone(), 26)
+    c6   := b6 + 0 + bits::shr(c5.clone(), 26)
+    c7   := b7 + 67106816 + bits::shr(c6.clone(), 26)
+    c8   := b8 + 131071 + bits::shr(c7.clone(), 26)
+    c9   := b9 + 58720256 + bits::shr(c8.clone(), 26)
+    take := 0 - bits::shr(c9.clone(), 26)
+    keep := -1 - take
+    return (bits::bit_or(bits::bit_and(bits::bit_and(c0, low26()), take.clone()), bits::bit_and(b0,
+            keep.clone())),
+            bits::bit_or(bits::bit_and(bits::bit_and(c1, low26()), take.clone()), bits::bit_and(b1,
+            keep.clone())),
+            bits::bit_or(bits::bit_and(bits::bit_and(c2, low26()), take.clone()), bits::bit_and(b2,
+            keep.clone())),
+            bits::bit_or(bits::bit_and(bits::bit_and(c3, low26()), take.clone()), bits::bit_and(b3,
+            keep.clone())),
+            bits::bit_or(bits::bit_and(bits::bit_and(c4, low26()), take.clone()), bits::bit_and(b4,
+            keep.clone())),
+            bits::bit_or(bits::bit_and(bits::bit_and(c5, low26()), take.clone()), bits::bit_and(b5,
+            keep.clone())),
+            bits::bit_or(bits::bit_and(bits::bit_and(c6, low26()), take.clone()), bits::bit_and(b6,
+            keep.clone())),
+            bits::bit_or(bits::bit_and(bits::bit_and(c7, low26()), take.clone()), bits::bit_and(b7,
+            keep.clone())),
+            bits::bit_or(bits::bit_and(bits::bit_and(c8, low26()), take.clone()), bits::bit_and(b8,
+            keep.clone())),
+            bits::bit_or(bits::bit_and(bits::bit_and(c9, low26()), take.clone()), bits::bit_and(b9,
+            keep.clone())))
+}
+
+func add_n(f: Num, g: Num) Num {
+    return fit_n(f.0 + g.0, f.1 + g.1, f.2 + g.2, f.3 + g.3, f.4 + g.4, f.5 + g.5, f.6 + g.6, f.7 +
+            g.7, f.8 + g.8, f.9 + g.9)
+}
+
+# Montgomery multiplication: f * g / R modulo n.
+func mul_n(f: Num, g: Num) Num {
+    t0 := f.0 * g.0
+    t1 := f.0 * g.1 + f.1 * g.0
+    t2 := f.0 * g.2 + f.1 * g.1 + f.2 * g.0
+    t3 := f.0 * g.3 + f.1 * g.2 + f.2 * g.1 + f.3 * g.0
+    t4 := f.0 * g.4 + f.1 * g.3 + f.2 * g.2 + f.3 * g.1 + f.4 * g.0
+    t5 := f.0 * g.5 + f.1 * g.4 + f.2 * g.3 + f.3 * g.2 + f.4 * g.1 + f.5 * g.0
+    t6 := f.0 * g.6 + f.1 * g.5 + f.2 * g.4 + f.3 * g.3 + f.4 * g.2 + f.5 * g.1 + f.6 * g.0
+    t7 := f.0 * g.7 + f.1 * g.6 + f.2 * g.5 + f.3 * g.4 + f.4 * g.3 + f.5 * g.2 + f.6 * g.1 + f.7 *
+            g.0
+    t8 := f.0 * g.8 + f.1 * g.7 + f.2 * g.6 + f.3 * g.5 + f.4 * g.4 + f.5 * g.3 + f.6 * g.2 + f.7 *
+            g.1 + f.8 * g.0
+    t9 := f.0 * g.9 + f.1 * g.8 + f.2 * g.7 + f.3 * g.6 + f.4 * g.5 + f.5 * g.4 + f.6 * g.3 + f.7 *
+            g.2 + f.8 * g.1 + f.9 * g.0
+    t10 := f.1 * g.9 + f.2 * g.8 + f.3 * g.7 + f.4 * g.6 + f.5 * g.5 + f.6 * g.4 + f.7 * g.3 + f.8 *
+            g.2 + f.9 * g.1
+    t11 := f.2 * g.9 + f.3 * g.8 + f.4 * g.7 + f.5 * g.6 + f.6 * g.5 + f.7 * g.4 + f.8 * g.3 + f.9 *
+            g.2
+    t12 := f.3 * g.9 + f.4 * g.8 + f.5 * g.7 + f.6 * g.6 + f.7 * g.5 + f.8 * g.4 + f.9 * g.3
+    t13 := f.4 * g.9 + f.5 * g.8 + f.6 * g.7 + f.7 * g.6 + f.8 * g.5 + f.9 * g.4
+    t14 := f.5 * g.9 + f.6 * g.8 + f.7 * g.7 + f.8 * g.6 + f.9 * g.5
+    t15 := f.6 * g.9 + f.7 * g.8 + f.8 * g.7 + f.9 * g.6
+    t16 := f.7 * g.9 + f.8 * g.8 + f.9 * g.7
+    t17 := f.8 * g.9 + f.9 * g.8
+    t18 := f.9 * g.9
+    s0  := t0
+    m0  := bits::bit_and(bits::bit_and(s0.clone(), low26()) * 33602639, low26())
+    u0  := s0 + m0 * 6497617
+    s1  := t1 + m0 * 41070783 + bits::shr(u0, 26)
+    m1  := bits::bit_and(bits::bit_and(s1.clone(), low26()) * 33602639, low26())
+    u1  := s1 + m1 * 6497617
+    s2  := t2 + m0 * 32001851 + m1 * 41070783 + bits::shr(u1, 26)
+    m2  := bits::bit_and(bits::bit_and(s2.clone(), low26()) * 33602639, low26())
+    u2  := s2 + m2 * 6497617
+    s3  := t3 + m0 * 45522014 + m1 * 32001851 + m2 * 41070783 + bits::shr(u2, 26)
+    m3  := bits::bit_and(bits::bit_and(s3.clone(), low26()) * 33602639, low26())
+    u3  := s3 + m3 * 6497617
+    s4  := t4 + m0 * 62711546 + m1 * 45522014 + m2 * 32001851 + m3 * 41070783 + bits::shr(u3, 26)
+    m4  := bits::bit_and(bits::bit_and(s4.clone(), low26()) * 33602639, low26())
+    u4  := s4 + m4 * 6497617
+    s5  := t5 + m0 * 67108863 + m1 * 62711546 + m2 * 45522014 + m3 * 32001851 + m4 * 41070783 +
+            bits::shr(u4, 26)
+    m5 := bits::bit_and(bits::bit_and(s5.clone(), low26()) * 33602639, low26())
+    u5 := s5 + m5 * 6497617
+    s6 := t6 + m0 * 67108863 + m1 * 67108863 + m2 * 62711546 + m3 * 45522014 + m4 * 32001851 + m5 *
+            41070783 + bits::shr(u5, 26)
+    m6 := bits::bit_and(bits::bit_and(s6.clone(), low26()) * 33602639, low26())
+    u6 := s6 + m6 * 6497617
+    s7 := t7 + m0 * 1023 + m1 * 67108863 + m2 * 67108863 + m3 * 62711546 + m4 * 45522014 + m5 *
+            32001851 + m6 * 41070783 + bits::shr(u6, 26)
+    m7 := bits::bit_and(bits::bit_and(s7.clone(), low26()) * 33602639, low26())
+    u7 := s7 + m7 * 6497617
+    s8 := t8 + m0 * 67043328 + m1 * 1023 + m2 * 67108863 + m3 * 67108863 + m4 * 62711546 + m5 *
+            45522014 + m6 * 32001851 + m7 * 41070783 + bits::shr(u7, 26)
+    m8 := bits::bit_and(bits::bit_and(s8.clone(), low26()) * 33602639, low26())
+    u8 := s8 + m8 * 6497617
+    s9 := t9 + m0 * 4194303 + m1 * 67043328 + m2 * 1023 + m3 * 67108863 + m4 * 67108863 + m5 *
+            62711546 + m6 * 45522014 + m7 * 32001851 + m8 * 41070783 + bits::shr(u8, 26)
+    m9  := bits::bit_and(bits::bit_and(s9.clone(), low26()) * 33602639, low26())
+    u9  := s9 + m9 * 6497617
+    u10 := t10 + m1 * 4194303 + m2 * 67043328 + m3 * 1023 + m4 * 67108863 + m5 * 67108863 + m6 *
+            62711546 + m7 * 45522014 + m8 * 32001851 + m9 * 41070783 + bits::shr(u9, 26)
+    u11 := t11 + m2 * 4194303 + m3 * 67043328 + m4 * 1023 + m5 * 67108863 + m6 * 67108863 + m7 *
+            62711546 + m8 * 45522014 + m9 * 32001851 + bits::shr(u10.clone(), 26)
+    u12 := t12 + m3 * 4194303 + m4 * 67043328 + m5 * 1023 + m6 * 67108863 + m7 * 67108863 + m8 *
+            62711546 + m9 * 45522014 + bits::shr(u11.clone(), 26)
+    u13 := t13 + m4 * 4194303 + m5 * 67043328 + m6 * 1023 + m7 * 67108863 + m8 * 67108863 + m9 *
+            62711546 + bits::shr(u12.clone(), 26)
+    u14 := t14 + m5 * 4194303 + m6 * 67043328 + m7 * 1023 + m8 * 67108863 + m9 * 67108863 +
+            bits::shr(u13.clone(), 26)
+    u15 := t15 + m6 * 4194303 + m7 * 67043328 + m8 * 1023 + m9 * 67108863 + bits::shr(u14.clone(),
+            26)
+    u16 := t16 + m7 * 4194303 + m8 * 67043328 + m9 * 1023 + bits::shr(u15.clone(), 26)
+    u17 := t17 + m8 * 4194303 + m9 * 67043328 + bits::shr(u16.clone(), 26)
+    u18 := t18 + m9 * 4194303 + bits::shr(u17.clone(), 26)
+    u19 := bits::shr(u18.clone(), 26)
+    return (bits::bit_and(u10, low26()), bits::bit_and(u11, low26()), bits::bit_and(u12, low26()),
+            bits::bit_and(u13, low26()), bits::bit_and(u14, low26()), bits::bit_and(u15, low26()),
+            bits::bit_and(u16, low26()), bits::bit_and(u17, low26()), bits::bit_and(u18, low26()),
+            u19)
+}
+
+# Raises f to a public power, given as 32 big-endian bytes.
+func pow_n(f: Num, power: list<int>) Num {
+    r := (30255856, 13956110, 24841286, 9845272, 3248213, 1, 0, 67092480, 1048575, 0)
+    for b in power {
+        for i := 7; i >= 0; i = i - 1 {
+            r = mul_n(r.clone(), r)
+            if bits::bit_and(bits::shr(b.clone(), i.clone()), 1) == 1 { r = mul_n(r, f.clone()) }
+        }
+    }
+    return r
+}
+
+# Returns 1 / f modulo n, as f^(n - 2).
+func invert_n(f: Num) Num {
+    return pow_n(f, [255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 188,
+            230, 250, 173, 167, 23, 158, 132, 243, 185, 202, 194, 252, 99, 37, 79])
+}
+
+func enter_n(f: Num) Num {
+    return mul_n(f, (40747962, 24314746, 64528516, 6596633, 22376891, 50009688, 52662966, 8325398,
+            22665558, 3689317))
+}
+
+# Leaves Montgomery form and returns the one value below n.
+func leave_n(f: Num) Num {
+    return below_n(mul_n(f, (1, 0, 0, 0, 0, 0, 0, 0, 0, 0)))
+}
+
+# Returns 1 if f is at least n, else 0.
+func reaches_n(f: Num) int {
+    c0 := f.0 + 60611247
+    c1 := f.1 + 26038080 + bits::shr(c0, 26)
+    c2 := f.2 + 35107012 + bits::shr(c1, 26)
+    c3 := f.3 + 21586849 + bits::shr(c2, 26)
+    c4 := f.4 + 4397317 + bits::shr(c3, 26)
+    c5 := f.5 + 0 + bits::shr(c4, 26)
+    c6 := f.6 + 0 + bits::shr(c5, 26)
+    c7 := f.7 + 67107840 + bits::shr(c6, 26)
+    c8 := f.8 + 65535 + bits::shr(c7, 26)
+    c9 := f.9 + 62914560 + bits::shr(c8, 26)
+    return bits::shr(c9, 26)
+}
+
+# Takes n off f, which is below twice n, if f reaches it.
+func below_n(f: Num) Num {
+    take := 0 - reaches_n(f.clone())
+    c0   := f.0 + bits::bit_and(60611247, take.clone())
+    c1   := f.1 + bits::bit_and(26038080, take.clone()) + bits::shr(c0.clone(), 26)
+    c2   := f.2 + bits::bit_and(35107012, take.clone()) + bits::shr(c1.clone(), 26)
+    c3   := f.3 + bits::bit_and(21586849, take.clone()) + bits::shr(c2.clone(), 26)
+    c4   := f.4 + bits::bit_and(4397317, take.clone()) + bits::shr(c3.clone(), 26)
+    c5   := f.5 + bits::bit_and(0, take.clone()) + bits::shr(c4.clone(), 26)
+    c6   := f.6 + bits::bit_and(0, take.clone()) + bits::shr(c5.clone(), 26)
+    c7   := f.7 + bits::bit_and(67107840, take.clone()) + bits::shr(c6.clone(), 26)
+    c8   := f.8 + bits::bit_and(65535, take.clone()) + bits::shr(c7.clone(), 26)
+    c9   := f.9 + bits::bit_and(62914560, take.clone()) + bits::shr(c8.clone(), 26)
+    return (bits::bit_and(c0, low26()), bits::bit_and(c1, low26()), bits::bit_and(c2, low26()),
+            bits::bit_and(c3, low26()), bits::bit_and(c4, low26()), bits::bit_and(c5, low26()),
+            bits::bit_and(c6, low26()), bits::bit_and(c7, low26()), bits::bit_and(c8, low26()),
+            bits::bit_and(c9, low26()))
+}
+
+func curve_b() Num { return (4972029, 58558631, 9492636, 53092620, 47120476, 8698714, 35695607, 34407784, 31279220, 3194904) }
+
+# The base point, in projective coordinates.
+func base() Point {
+    return ((43074497, 12800098, 33651175, 51641197, 56338783, 25728065, 57879415, 24222334,
+            57365365, 2244989),
+            (22372520, 21847866, 6086130, 17729145, 11840398, 8899734, 8816861, 56710330, 25843845,
+            1427452),
+            (16, 0, 0, 62914560, 67108863, 67108863, 67108863, 67092479, 1048575, 0))
+}
+
+# Adds two points with the complete formulas of Renes, Costello and Batina (2016, algorithm 4), which
+# hold for every pair, doubling and the point at infinity included.
+func add_points(p: Point, q: Point) Point {
+    t0 := mul_p(p.0.clone(), q.0.clone())
+    t1 := mul_p(p.1.clone(), q.1.clone())
+    t2 := mul_p(p.2.clone(), q.2.clone())
+    t3 := add_p(p.0.clone(), p.1.clone())
+    t4 := add_p(q.0.clone(), q.1.clone())
+    t3 = mul_p(t3.clone(), t4.clone())
+    t4 = add_p(t0.clone(), t1.clone())
+    t3 = sub_p(t3.clone(), t4.clone())
+    t4 = add_p(p.1.clone(), p.2.clone())
+    x3 := add_p(q.1.clone(), q.2.clone())
+    t4 = mul_p(t4.clone(), x3.clone())
+    x3 = add_p(t1.clone(), t2.clone())
+    t4 = sub_p(t4.clone(), x3.clone())
+    x3 = add_p(p.0.clone(), p.2.clone())
+    y3 := add_p(q.0.clone(), q.2.clone())
+    x3 = mul_p(x3.clone(), y3.clone())
+    y3 = add_p(t0.clone(), t2.clone())
+    y3 = sub_p(x3.clone(), y3.clone())
+    z3 := mul_p(curve_b(), t2.clone())
+    x3 = sub_p(y3.clone(), z3.clone())
+    z3 = add_p(x3.clone(), x3.clone())
+    x3 = add_p(x3.clone(), z3.clone())
+    z3 = sub_p(t1.clone(), x3.clone())
+    x3 = add_p(t1.clone(), x3.clone())
+    y3 = mul_p(curve_b(), y3.clone())
+    t1 = add_p(t2.clone(), t2.clone())
+    t2 = add_p(t1.clone(), t2.clone())
+    y3 = sub_p(y3.clone(), t2.clone())
+    y3 = sub_p(y3.clone(), t0.clone())
+    t1 = add_p(y3.clone(), y3.clone())
+    y3 = add_p(t1.clone(), y3.clone())
+    t1 = add_p(t0.clone(), t0.clone())
+    t0 = add_p(t1.clone(), t0.clone())
+    t0 = sub_p(t0.clone(), t2.clone())
+    t1 = mul_p(t4.clone(), y3.clone())
+    t2 = mul_p(t0.clone(), y3.clone())
+    y3 = mul_p(x3.clone(), z3.clone())
+    y3 = add_p(y3.clone(), t2.clone())
+    x3 = mul_p(t3.clone(), x3.clone())
+    x3 = sub_p(x3.clone(), t1.clone())
+    z3 = mul_p(t4.clone(), z3.clone())
+    t1 = mul_p(t3.clone(), t0.clone())
+    z3 = add_p(z3.clone(), t1.clone())
+    return (x3, y3, z3)
+}
+
+# Returns every multiple of the base point that base_times() needs: for each of the 64 hexadecimal digits of
+# a scalar, lowest first, the points for digit values 0 to 15, as 30 limbs each. It takes as long to make as
+# a dozen signatures, so make it once.
+func base_table() list<int> {
+    out: list<int>
+    zero := (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    step := base()
+    none := (zero.clone(), step.2.clone(), zero)
+    for i := 0; i < 64; i = i + 1 {
+        p := none.clone()
+        for j := 0; j < 16; j = j + 1 {
+            for f in [p.0.clone(), p.1.clone(), p.2.clone()] {
+                for limb in [f.0, f.1, f.2, f.3, f.4, f.5, f.6, f.7, f.8, f.9] { out.push(limb) }
+            }
+            p = add_points(p, step.clone())
+        }
+        step = p
+    }
+    return out
+}
+
+# Reads the point for one digit. It looks at all 16 and keeps one, so which one can't be told from the
+# memory it reads.
+func look_up(table: &list<int>, row: int, digit: int) Point {
+    r0  := 0
+    r1  := 0
+    r2  := 0
+    r3  := 0
+    r4  := 0
+    r5  := 0
+    r6  := 0
+    r7  := 0
+    r8  := 0
+    r9  := 0
+    r10 := 0
+    r11 := 0
+    r12 := 0
+    r13 := 0
+    r14 := 0
+    r15 := 0
+    r16 := 0
+    r17 := 0
+    r18 := 0
+    r19 := 0
+    r20 := 0
+    r21 := 0
+    r22 := 0
+    r23 := 0
+    r24 := 0
+    r25 := 0
+    r26 := 0
+    r27 := 0
+    r28 := 0
+    r29 := 0
+    for j := 0; j < 16; j = j + 1 {
+        at := (row.clone() * 16 + j.clone()) * 30
+        # All ones when j is the digit, else zero.
+        take := 0 - bits::shr(bits::bit_xor(j.clone(), digit.clone()) - 1, 63)
+        r0 = bits::bit_or(r0.clone(), bits::bit_and(table[at.clone() + 0].clone(), take.clone()))
+        r1 = bits::bit_or(r1.clone(), bits::bit_and(table[at.clone() + 1].clone(), take.clone()))
+        r2 = bits::bit_or(r2.clone(), bits::bit_and(table[at.clone() + 2].clone(), take.clone()))
+        r3 = bits::bit_or(r3.clone(), bits::bit_and(table[at.clone() + 3].clone(), take.clone()))
+        r4 = bits::bit_or(r4.clone(), bits::bit_and(table[at.clone() + 4].clone(), take.clone()))
+        r5 = bits::bit_or(r5.clone(), bits::bit_and(table[at.clone() + 5].clone(), take.clone()))
+        r6 = bits::bit_or(r6.clone(), bits::bit_and(table[at.clone() + 6].clone(), take.clone()))
+        r7 = bits::bit_or(r7.clone(), bits::bit_and(table[at.clone() + 7].clone(), take.clone()))
+        r8 = bits::bit_or(r8.clone(), bits::bit_and(table[at.clone() + 8].clone(), take.clone()))
+        r9 = bits::bit_or(r9.clone(), bits::bit_and(table[at.clone() + 9].clone(), take.clone()))
+        r10 = bits::bit_or(r10.clone(), bits::bit_and(table[at.clone() + 10].clone(), take.clone()))
+        r11 = bits::bit_or(r11.clone(), bits::bit_and(table[at.clone() + 11].clone(), take.clone()))
+        r12 = bits::bit_or(r12.clone(), bits::bit_and(table[at.clone() + 12].clone(), take.clone()))
+        r13 = bits::bit_or(r13.clone(), bits::bit_and(table[at.clone() + 13].clone(), take.clone()))
+        r14 = bits::bit_or(r14.clone(), bits::bit_and(table[at.clone() + 14].clone(), take.clone()))
+        r15 = bits::bit_or(r15.clone(), bits::bit_and(table[at.clone() + 15].clone(), take.clone()))
+        r16 = bits::bit_or(r16.clone(), bits::bit_and(table[at.clone() + 16].clone(), take.clone()))
+        r17 = bits::bit_or(r17.clone(), bits::bit_and(table[at.clone() + 17].clone(), take.clone()))
+        r18 = bits::bit_or(r18.clone(), bits::bit_and(table[at.clone() + 18].clone(), take.clone()))
+        r19 = bits::bit_or(r19.clone(), bits::bit_and(table[at.clone() + 19].clone(), take.clone()))
+        r20 = bits::bit_or(r20.clone(), bits::bit_and(table[at.clone() + 20].clone(), take.clone()))
+        r21 = bits::bit_or(r21.clone(), bits::bit_and(table[at.clone() + 21].clone(), take.clone()))
+        r22 = bits::bit_or(r22.clone(), bits::bit_and(table[at.clone() + 22].clone(), take.clone()))
+        r23 = bits::bit_or(r23.clone(), bits::bit_and(table[at.clone() + 23].clone(), take.clone()))
+        r24 = bits::bit_or(r24.clone(), bits::bit_and(table[at.clone() + 24].clone(), take.clone()))
+        r25 = bits::bit_or(r25.clone(), bits::bit_and(table[at.clone() + 25].clone(), take.clone()))
+        r26 = bits::bit_or(r26.clone(), bits::bit_and(table[at.clone() + 26].clone(), take.clone()))
+        r27 = bits::bit_or(r27.clone(), bits::bit_and(table[at.clone() + 27].clone(), take.clone()))
+        r28 = bits::bit_or(r28.clone(), bits::bit_and(table[at.clone() + 28].clone(), take.clone()))
+        r29 = bits::bit_or(r29.clone(), bits::bit_and(table[at.clone() + 29].clone(), take.clone()))
+    }
+    return ((r0, r1, r2, r3, r4, r5, r6, r7, r8, r9),
+            (r10, r11, r12, r13, r14, r15, r16, r17, r18, r19),
+            (r20, r21, r22, r23, r24, r25, r26, r27, r28, r29))
+}
+
+# Multiplies the base point by a scalar, with the same steps whatever the scalar.
+func base_times(table: &list<int>, k: Num) Point {
+    digits: list<int>
+    for raw in to_bytes(k) {
+        b := bits::byte_to_int(raw)
+        digits.push(bits::shr(b.clone(), 4))
+        digits.push(bits::bit_and(b, 15))
+    }
+    r := look_up(table, 0, digits[63].clone())
+    for i := 1; i < 64; i = i + 1 {
+        r = add_points(r, look_up(table, i.clone(), digits[63 - i.clone()].clone()))
+    }
+    return r
+}
+
+# Reads 32 big-endian bytes.
+func from_bytes(data: &list<byte>) Num {
+    limbs: list<int>
+    acc  := 0
+    have := 0
+    for i := 31; i >= 0; i = i - 1 {
+        acc = acc + bits::shl(bits::byte_to_int(data[i.clone()].clone()), have.clone())
+        have = have + 8
+        if have >= 26 {
+            limbs.push(bits::bit_and(acc.clone(), low26()))
+            acc = bits::shr(acc, 26)
+            have = have - 26
+        }
+    }
+    limbs.push(acc)
+    return (limbs[0].clone(), limbs[1].clone(), limbs[2].clone(), limbs[3].clone(),
+            limbs[4].clone(), limbs[5].clone(), limbs[6].clone(), limbs[7].clone(),
+            limbs[8].clone(), limbs[9].clone())
+}
+
+# Writes a value below 2^256 as 32 big-endian bytes.
+func to_bytes(f: Num) list<byte> {
+    little: list<byte>
+    acc  := 0
+    have := 0
+    for limb in [f.0, f.1, f.2, f.3, f.4, f.5, f.6, f.7, f.8, f.9] {
+        acc = acc + bits::shl(limb, have.clone())
+        have = have + 26
+        for have >= 8 {
+            little.push(bits::low_byte(acc.clone()))
+            acc = bits::shr(acc, 8)
+            have = have - 8
+        }
+    }
+    out: list<byte>
+    for i := 31; i >= 0; i = i - 1 { out.push(little[i.clone()].clone()) }
+    return out
+}
+
+func all_zero(f: Num) bool {
+    seen := 0
+    for limb in [f.0, f.1, f.2, f.3, f.4, f.5, f.6, f.7, f.8, f.9] { seen = bits::bit_or(seen, limb) }
+    return seen == 0
+}
+
+# Reads a private key or nonce, which must be 32 bytes and in 1..n-1.
+func read_scalar(data: &list<byte>) (Num, err) {
+    none := (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    if data.len() != 32 { return none, error("p256: a private key is 32 bytes") }
+    k := from_bytes(data)
+    if all_zero(k.clone()) || reaches_n(k.clone()) == 1 {
+        return none, error("p256: private key out of range")
+    }
+    return k, noerr
+}
+
+# Returns the public key as 0x04, x, y. table is what base_table() returns, here and in sign().
+func public_key(table: &list<int>, key: &list<byte>) (list<byte>, err) {
+    k, problem := read_scalar(key)
+    if problem != noerr { return [], problem }
+    q  := base_times(table, k)
+    zi := invert_p(q.2.clone())
+    x  := to_bytes(leave_p(mul_p(q.0.clone(), zi.clone())))
+    y  := to_bytes(leave_p(mul_p(q.1.clone(), zi)))
+    head: list<byte> = [0x04]
+    return head + x + y, noerr
+}
+
+# Encodes a positive number as a DER INTEGER.
+func der_integer(data: list<byte>) list<byte> {
+    at := 0
+    for at < 31 && data[at.clone()] == 0x00 { at = at + 1 }
+    body := data.slice(at.clone(), 32)
+    lead: list<byte>
+    if bits::byte_to_int(body[0].clone()) >= 128 { lead.push(0x00) }
+    head: list<byte> = [0x02, bits::low_byte(body.len() + lead.len())]
+    return head + lead + body
+}
+
+# hmac::sum_sha256 over a value that nobody needs afterwards.
+func mac(key: &list<byte>, data: list<byte>) list<byte> { return hmac::sum_sha256(key, &data) }
+
+# Signs a 32-byte digest and returns the DER signature. The nonce comes from the key and the digest, as
+# in RFC 6979, so a weak random source can't leak the key.
+func sign(table: &list<int>, key: &list<byte>, digest: &list<byte>) (list<byte>, err) {
+    d, problem := read_scalar(key)
+    if problem != noerr { return [], problem }
+    if digest.len() != 32 { return [], error("p256: a digest is 32 bytes") }
+    e    := below_n(from_bytes(digest))
+    seed := key.clone() + to_bytes(e.clone())
+    v: list<byte>
+    k: list<byte>
+    for v.len() < 32 {
+        v.push(0x01)
+        k.push(0x00)
+    }
+    zero: list<byte> = [0x00]
+    one: list<byte> = [0x01]
+    k = mac(&k, v.clone() + zero.clone() + seed.clone())
+    v = mac(&k, v)
+    k = mac(&k, v.clone() + one + seed)
+    v = mac(&k, v)
+    for {
+        v = mac(&k, v)
+        nonce, range_err := read_scalar(&v)
+        if range_err == noerr {
+            q := base_times(table, nonce.clone())
+            x := leave_p(mul_p(q.0.clone(), invert_p(q.2.clone())))
+            r := below_n(x)
+            m := add_n(enter_n(e.clone()), mul_n(enter_n(r.clone()), enter_n(d.clone())))
+            s := leave_n(mul_n(invert_n(enter_n(nonce)), m))
+            if !all_zero(r.clone()) && !all_zero(s.clone()) {
+                body := der_integer(to_bytes(r)) + der_integer(to_bytes(s))
+                head: list<byte> = [0x30, bits::low_byte(body.len())]
+                return head + body, noerr
+            }
+        }
+        k = mac(&k, v.clone() + zero.clone())
+        v = mac(&k, v)
+    }
+}
+
+# Pure helper: validates P-256 private scalar and SHA-256 digest length (32 bytes).
+func valid_key_len(n: int) bool { return n == 32 }
+
+# Pure helper: validates uncompressed SEC1 P-256 public key length (65 bytes: 0x04 || x || y).
+func valid_pub_len(n: int) bool { return n == 65 }
+
+# Pure helper: uncompressed SEC1 public key byte length for a curve with coord_len-byte coordinates.
+func uncompressed_pub_len(coord_len: int) int { return 1 + coord_len + coord_len }
+
+law p256_key_and_pub_sizes {
+    valid_key_len(32) && !valid_key_len(31) && !valid_key_len(33) &&
+            valid_pub_len(65) && !valid_pub_len(64) && !valid_pub_len(66)
+}
+proof {
+    done
+}
+
+law p256_pub_is_two_coords_plus_tag {
+    for n: int: uncompressed_pub_len(n) == 1 + n + n
+}
+proof {
+    done
+}
+
+law p256_uncompressed_len_32 {
+    valid_pub_len(uncompressed_pub_len(32))
+}
+proof {
+    done
+}

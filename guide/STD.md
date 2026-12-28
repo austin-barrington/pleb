@@ -1,6 +1,6 @@
 # The standard library
 
-`std/*` ships 56 bundled zero-dependency modules written in Pleb (`317` Lean-replayed laws), checked by the same compiler. Browse the complete 56-module API reference and Verified Law Badges at [`/pkg/`](https://pleblang.org/pkg/) or inspect any module locally with `pleb doc --std`. The tables below summarize the prelude and core foundational primitives.
+`std/*` ships 58 bundled zero-dependency modules written in Pleb (`323` Lean-replayed laws), checked by the same compiler. Browse the complete 58-module API reference and Verified Law Badges at [`/pkg/`](https://pleblang.org/pkg/) or inspect any module locally with `pleb doc --std`. The tables below summarize the prelude and core foundational primitives.
 
 ## `std` — prelude
 
@@ -167,7 +167,7 @@ Channels are the only sharing primitive. See GUIDE.md §Concurrency.
 | `hash_bytes` | `(list<byte>) int` | universal hash of a byte sequence |
 
 Hashes are stable within a single process run, not across runs.
-Hashes in `std/hash` are not cryptographic; for cryptographic hashing and AEAD/signatures, use `std/crypto/{sha256,sha512,hmac,aes,chacha20,ed25519}`.
+Hashes in `std/hash` are not cryptographic; for cryptographic hashing and AEAD/signatures, use `std/crypto/{sha256,sha512,hmac,aes,chacha20,ed25519,p256}`.
 
 ## `std/json`
 

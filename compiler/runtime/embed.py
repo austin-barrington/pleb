@@ -115,6 +115,8 @@ modules = [
     "crypto/aes",
     "crypto/chacha20",
     "crypto/ed25519",
+    "crypto/p256",
+    "crypto/keys",
     "net",
     "net/url",
     "crypto/tls",
