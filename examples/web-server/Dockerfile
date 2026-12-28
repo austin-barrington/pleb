@@ -16,7 +16,7 @@ RUN sh /tmp/install.sh
 
 WORKDIR /src
 COPY examples/web-server ./examples/web-server
-RUN pleb build -O2 examples/web-server/main.pleb -o /out/web-server
+RUN mkdir -p /out && pleb build -O2 examples/web-server/main.pleb -o /out/web-server
 
 FROM scratch
 COPY --from=builder /out/web-server /web-server
