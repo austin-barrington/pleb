@@ -4,7 +4,7 @@
     python3 docs-site/generate.py [--pleb /path/to/pleb] [--out docs-site/dist]
 
 Generates:
-  Human site (dark slate/indigo theme):
+  Human site (Laurel & Basalt olive-led dark theme):
     /index.html, /docs/index.html     - Language hub, Getting Started, Guide, Soundness & Benchmarks
     /docs/errors/index.html           - Interactive searchable error/warning matrix (E001-E306, W101-W105)
     /docs/quickstart/index.html       - Rendered QUICKSTART.md
@@ -158,20 +158,24 @@ def md_to_html(md_text: str) -> str:
 
 CSS = """
 :root {
-  --bg: #0e1117; --bg-panel: #151a23; --bg-code: #1b2230;
-  --border: #263042; --text: #e6edf3; --muted: #8b949e;
-  --accent: #6c8cff; --accent-soft: #1f2b4d; --green: #3fb950;
-  --green-soft: #122a1c; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --bg: #161715; --bg-panel: #1f201d; --bg-code: #272924;
+  --border: #373932; --text: #f3efe6; --muted: #a4a69d;
+  --accent: #b5bf72; --accent-soft: #2a2e1e;
+  --law: #b59dce; --law-soft: #2d2635; --law-border: #4f4060;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.6 system-ui, -apple-system, sans-serif; }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 header.topbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 20px; padding: 12px 24px; background: var(--bg-panel); border-bottom: 1px solid var(--border); }
-header.topbar .brand { font-weight: 700; font-size: 18px; color: #fff; letter-spacing: 0.4px; }
+header.topbar .brand { font-weight: 700; font-size: 18px; color: var(--text); letter-spacing: 0.4px; }
 header.topbar nav { display: flex; gap: 16px; flex-wrap: wrap; }
+header.topbar nav a { color: var(--muted); }
+header.topbar nav a:hover { color: var(--text); text-decoration: none; }
 header.topbar .spacer { flex: 1; }
 header.topbar input.search { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; width: 240px; }
+header.topbar input.search:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
 .layout-3col { display: grid; grid-template-columns: 260px minmax(0, 1fr) 230px; min-height: calc(100vh - 53px); }
 .sidebar-left { background: var(--bg-panel); border-right: 1px solid var(--border); padding: 16px; overflow-y: auto; max-height: calc(100vh - 53px); position: sticky; top: 53px; }
 .sidebar-right { border-left: 1px solid var(--border); padding: 16px; overflow-y: auto; max-height: calc(100vh - 53px); position: sticky; top: 53px; font-size: 13px; }
@@ -180,7 +184,7 @@ header.topbar input.search { background: var(--bg); color: var(--text); border: 
 .pkg-link { display: flex; justify-content: space-between; align-items: center; padding: 5px 8px; border-radius: 5px; font-family: var(--mono); font-size: 13px; color: var(--text); }
 .pkg-link:hover, .pkg-link.active { background: var(--accent-soft); text-decoration: none; }
 .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-family: var(--mono); }
-.badge-law { background: var(--green-soft); color: var(--green); border: 1px solid #245735; }
+.badge-law { background: var(--law-soft); color: var(--law); border: 1px solid var(--law-border); }
 .badge-kind { background: var(--accent-soft); color: var(--accent); margin-right: 8px; }
 .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; margin: 18px 0; }
 .card { background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
@@ -218,7 +222,7 @@ function filterItems(inputId, selector) {
 
 def page_shell(title: str, root_rel: str, body: str, active_nav: str = "") -> str:
     def nav_link(href: str, label: str, key: str) -> str:
-        style = ' style="color:#fff;font-weight:600"' if active_nav == key else ""
+        style = ' style="color:var(--accent);font-weight:600"' if active_nav == key else ""
         return f'<a href="{root_rel}{href}"{style}>{label}</a>'
 
     return f"""<!doctype html>
