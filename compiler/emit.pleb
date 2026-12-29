@@ -1374,7 +1374,7 @@ func intrinsic(asm: &mut Asm, dst: int, name: str, operands: list<int>, runtime:
         word(asm, rcx, &operands, 4)
         x86::push(asm, rbp)
         x86::move(asm, rbp, rsp)
-        x86::sub_imm(asm, rsp, 32)
+        x86::sub_imm(asm, rsp, 24)
         x86::store(asm, rbp, -8, r10)
         x86::store(asm, rbp, -16, r11)
         x86::store(asm, rbp, -24, rcx)
