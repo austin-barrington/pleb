@@ -287,6 +287,7 @@ def page_shell(title: str, root_rel: str, body: str, active_nav: str = "") -> st
     {nav_link("docs/quickstart/index.html", "Quickstart", "quickstart")}
     {nav_link("docs/guide/index.html", "Guide", "guide")}
     {nav_link("docs/laws/index.html", "Laws", "laws")}
+    {nav_link("docs/proofs/index.html", "Proofs", "proofs")}
     {nav_link("pkg/index.html", "Packages", "pkg")}
     {nav_link("docs/errors/index.html", "Errors", "errors")}
     {nav_link("docs/benchmarks/index.html", "Benchmarks", "benchmarks")}
@@ -603,7 +604,7 @@ func main() err {{
 
     proofs_path = ROOT / "guide" / "PROOFS.md"
     proofs_html = '<div class="container">' + md_to_html(proofs_path.read_text(encoding="utf-8") if proofs_path.exists() else "# Proofs") + "</div>"
-    (out / "docs" / "proofs" / "index.html").write_text(page_shell("Proofs", "../../", proofs_html, "laws"), encoding="utf-8")
+    (out / "docs" / "proofs" / "index.html").write_text(page_shell("Proofs", "../../", proofs_html, "proofs"), encoding="utf-8")
 
     spec_parts = []
     for fname in ("SPEC.md", "GRAMMAR.md", "FMT.md"):
