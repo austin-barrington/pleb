@@ -11,7 +11,7 @@ import sha256
 
 import runtime/raw
 
-const cache_schema = "pleb-bcache-v4"
+const cache_schema = "pleb-bcache-v5"
 
 type Block = (str, list<byte>, list<(str, int, str)>)
 type OptConfig = (int, bool, bool, bool, bool)
@@ -91,8 +91,22 @@ func push_str_list(out: &mut list<byte>, items: &list<str>) {
     for item in items.clone() { push_str(out, item) }
 }
 
+func sort_keys(items: list<str>) list<str> {
+    out := items
+    for i := 1; i < out.len(); i = i + 1 {
+        key := out[i.clone()].clone()
+        j   := i.clone() - 1
+        for j >= 0 && out[j.clone()] > key {
+            out[j.clone() + 1] = out[j.clone()].clone()
+            j = j - 1
+        }
+        out[j + 1] = key
+    }
+    return out
+}
+
 func push_str_map(out: &mut list<byte>, entries: &map<str, str>) {
-    ks := entries.keys()
+    ks := sort_keys(entries.keys())
     push_u32(out, ks.len())
     for k in ks {
         push_str(out, k.clone())
@@ -102,7 +116,7 @@ func push_str_map(out: &mut list<byte>, entries: &map<str, str>) {
 }
 
 func push_int_map(out: &mut list<byte>, entries: &map<str, int>) {
-    ks := entries.keys()
+    ks := sort_keys(entries.keys())
     push_u32(out, ks.len())
     for k in ks {
         push_str(out, k.clone())
@@ -112,7 +126,7 @@ func push_int_map(out: &mut list<byte>, entries: &map<str, int>) {
 }
 
 func push_fields_map(out: &mut list<byte>, entries: &map<str, list<Field>>) {
-    ks := entries.keys()
+    ks := sort_keys(entries.keys())
     push_u32(out, ks.len())
     for k in ks {
         push_str(out, k.clone())
@@ -127,7 +141,7 @@ func push_fields_map(out: &mut list<byte>, entries: &map<str, list<Field>>) {
 }
 
 func push_variants_map(out: &mut list<byte>, entries: &map<str, list<Variant>>) {
-    ks := entries.keys()
+    ks := sort_keys(entries.keys())
     push_u32(out, ks.len())
     for k in ks {
         push_str(out, k.clone())
@@ -353,7 +367,7 @@ func encode_blocks(blocks: &list<Block>, strings: &list<str>) list<byte> {
     out.push(0x4c)
     out.push(0x42)
     out.push(0x43)
-    out.push(0x02)
+    out.push(0x03)
     push_u32(&mut out, blocks.len())
     for block in blocks.clone() {
         name, code, fixups := block
@@ -381,7 +395,7 @@ func decode_blocks(data: &list<byte>) (list<Block>, list<str>, bool) {
     if data.len() < 9 { return empty_b, empty_s, false }
     if raw::byte_val(data[0].clone()) != 0x50 || raw::byte_val(data[1].clone()) != 0x4c ||
             raw::byte_val(data[2].clone()) != 0x42 || raw::byte_val(data[3].clone()) != 0x43 ||
-            raw::byte_val(data[4].clone()) != 0x02 {
+            raw::byte_val(data[4].clone()) != 0x03 {
         return empty_b, empty_s, false
     }
     bcount, pos, ok := read_u32(data, 5)

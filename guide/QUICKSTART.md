@@ -1,43 +1,39 @@
 # Quickstart
 
-Get from zero to a compiled Pleb binary, a proved `law`, and a Lean `4.34.0` certificate in under five minutes — or try Pleb directly in your browser at the [Interactive Playground](https://play.pleblang.org).
+This guide installs Pleb, creates a project, proves a `law`, and builds a native executable. You can also try the language at [play.pleblang.org](https://play.pleblang.org).
 
----
+## 1. Install
 
-## 1. Install Pleb
+Linux and macOS:
 
-**Linux & macOS:**
 ```sh
 curl -fsSL https://pleblang.org/install.sh | sh
 ```
 
-**Windows (PowerShell):**
+Windows (PowerShell):
+
 ```powershell
 irm https://pleblang.org/install.ps1 | iex
 ```
 
-Verify the installation:
+Verify the binary:
 
 ```sh
 pleb --version
 ```
 
-Both installers automatically resolve the latest published release (including pre-releases) and verify `SHA256SUMS` before installing. Manual archives are available on [GitHub Releases](https://github.com/pleblang/pleb/releases).
+Both installers verify `SHA256SUMS` before placing the executable. Release archives are on [GitHub Releases](https://github.com/pleblang/pleb/releases). `v1.0` supports `linux-x86_64` and `windows-x86_64`; `linux-aarch64` and macOS targets are planned for `v1.1`.
 
----
-
-## 2. Create Your First Project
-
-Scaffold a new project — add `--ai` (and optionally `--claude`) to include `AGENTS.md` / `CLAUDE.md` pointing coding agents at `/llm/lang-brief.md` and the law-first workflow:
+## 2. Create a project
 
 ```sh
-pleb init --ai hello-pleb
+pleb init hello-pleb
 cd hello-pleb
 ```
 
----
+Pass `--ai` (and optionally `--claude`) to also write `AGENTS.md` / `CLAUDE.md` pointing tools at `/llm/lang-brief.md`.
 
-## 3. Write a Function, State a Law, and Prove It
+## 3. Write a function, a law, and a test
 
 Replace `main.pleb` with:
 
@@ -64,12 +60,12 @@ func main() err {
 }
 ```
 
-Run tests and laws together, then run and compile:
+Run checks, tests, and build:
 
 ```sh
 pleb test main.pleb
 # PROVED  clamp_nonneg_ge_zero
-# PASS  test_clamp
+# PASS    test_clamp
 # 1 laws proved, 1 passed, 0 failed
 
 pleb run main.pleb
@@ -79,11 +75,9 @@ pleb build -O2 main.pleb -o hello
 ./hello
 ```
 
----
+## 4. Handle errors
 
-## 4. Handle Errors Explicitly
-
-Every fallible function returns `(value, err)` or `err`. The compiler rejects unchecked errors (`E005`) and unguarded integer division (`E014`):
+Recoverable failures return `(value, err)` or `err`, and callers must check or return `err` in the same block (`E005`). Integer and byte division require a nonzero literal or a zero-checked variable (`E014`). Out-of-bounds list and slice accesses abort.
 
 ```pleb
 import std/io
@@ -100,32 +94,22 @@ func main() err {
 }
 ```
 
----
-
-## 5. Format, Check JSON Diagnostics & Export Docs
+## 5. Formatting, JSON output, and editor support
 
 ```sh
-pleb fmt main.pleb                     # canonical formatting (S7)
-pleb check --lint main.pleb            # ownership, types, laws, lint (W101–W105)
-pleb check --format json main.pleb     # structured diagnostics for editors & agents
-pleb test --format json main.pleb      # structured law & test results
-pleb doc --format json main.pleb       # extract # doc comments, signatures, and laws
+pleb fmt main.pleb
+pleb check --lint main.pleb
+pleb check --format json main.pleb
+pleb test --format json main.pleb
+pleb doc --format json main.pleb
 ```
 
----
+The compiler also provides `pleb lsp` over stdio. Editor and tool packages live in [`pleblang/pleb-vscode`](https://github.com/pleblang/pleb-vscode), [`pleblang/tree-sitter-pleb`](https://github.com/pleblang/tree-sitter-pleb), and [`pleblang/pleb-mcp`](https://github.com/pleblang/pleb-mcp).
 
-## 6. Editor Support & AI Tools
+## Next
 
-- **VS Code / Cursor / OpenVSX:** [`pleblang/pleb-vscode`](https://github.com/pleblang/pleb-vscode) (launches built-in `pleb lsp` with diagnostics, hover, go-to-definition, format-on-save, quick-fixes, and `pleb test` CodeLens)
-- **Tree-sitter Grammar:** [`pleblang/tree-sitter-pleb`](https://github.com/pleblang/tree-sitter-pleb) (`highlights.scm`, `locals.scm`, `folds.scm`)
-- **MCP Server & Agent Skill:** [`pleblang/pleb-mcp`](https://github.com/pleblang/pleb-mcp) (`pleb_check`, `pleb_test`, `pleb_fmt`, `pleb_doc`, `pleb_build`)
-
----
-
-## 7. Next Steps
-
-- **Runnable Examples & Lean Replay:** [`pleblang/pleb-examples`](https://github.com/pleblang/pleb-examples) — 6 progressive tracks including `pleb check --certificates` replayed in **Lean `4.34.0`**, ownership before/after pairs, CLI JSON tool, worker pool, and a `FROM scratch` HTTP server.
-- **Language Guide:** [guide/GUIDE.md](GUIDE.md)
-- **Laws & Proofs Guide:** [guide/LAWS.md](LAWS.md)
-- **Standard Library Portal:** `/pkg/` (59 bundled modules, 326 Lean-replayed laws)
-- **LLM Brief (`<= 1,500` tokens):** `/llm/lang-brief.md`
+- [Language Guide](GUIDE.md)
+- [Laws & Proofs Guide](LAWS.md)
+- [Standard Library Reference](STD.md) (59 modules, 326 Lean-replayed laws at `/pkg/`)
+- [Runnable examples](https://github.com/pleblang/pleb-examples)
+- [LLM brief](/llm/lang-brief.md)

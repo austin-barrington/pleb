@@ -86,11 +86,24 @@ jobs:
           set -euo pipefail
           python3 hardening/emit-certificates.py "$PLEB_STAGE2" "$RUNNER_TEMP/certificates"
 
+      - name: Cross-build Windows x86-64 compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PLEB_STAGE2" windows-x86_64 compiler/main.pleb "$RUNNER_TEMP/self-host/pleb.exe" -O2
+
       - name: Upload Stage 2 compiler
         uses: actions/upload-artifact@v4
         with:
           name: pleb-stage2-linux-x86_64
           path: ${{ runner.temp }}/self-host/stage2/pleb
+          if-no-files-found: error
+
+      - name: Upload Stage 2 Windows compiler
+        uses: actions/upload-artifact@v4
+        with:
+          name: pleb-stage2-windows-x86_64
+          path: ${{ runner.temp }}/self-host/pleb.exe
           if-no-files-found: error
 
       - name: Upload kernel certificates
@@ -167,3 +180,22 @@ jobs:
       - name: Replay every law certificate in Lean 4.34.0
         shell: bash
         run: hardening/replay-certificates.sh "$RUNNER_TEMP/certificates"
+
+  windows-native:
+    name: windows-native
+    needs: bootstrap-and-test
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pleb-stage2-windows-x86_64
+          path: ${{ runner.temp }}/pleb
+
+      - name: Verify pleb.exe natively on Windows
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/check-windows-native.ps1 -Compiler "${{ runner.temp }}/pleb/pleb.exe"

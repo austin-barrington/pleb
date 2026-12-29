@@ -879,7 +879,7 @@ func ai_guide_lines() list<str> {
             "- Run `pleb test --format json` and fix any `FAIL` or `E205` result before moving on.",
             "",
             "## Key Pleb Rules", "",
-            "- String escapes support only `\\\"` and `\\\\`. Use `str::newline()` and `str::tab()` (never literal escape sequences; `E302`).",
+            "- String escapes support `\\\"`, `\\\\`, `\\n`, `\\r`, and `\\t` (other escapes raise `E302`).",
             "- Check every `err` return value with `e != noerr` or return it in the same block (`E005`).",
             "- Call `.clone()` before moving a value you still need later (`E038`).",
             "- Always unwrap `opt<T>` inside `if o.is_some { v := o.value ... }` (`E001`).",

@@ -493,6 +493,136 @@ def check_incremental_cache(pleb, work):
         raise AssertionError(f"incremental build median {median_ms:.2f} ms >= 50.0 ms budget")
 
 
+def check_cross_program_shared_cache(pleb, work):
+    proj = work / "shared-ed25519"
+    proj.mkdir()
+    cache_dir = work / "shared-ed25519-cache"
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "PLEB_CACHE_DIR": str(cache_dir),
+    }
+
+    programs = [
+        (
+            "ed_sign",
+            """import std/crypto/ed25519
+import std/encoding/hex
+import std/io
+
+func main() err {
+    seed, e0 := hex::decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    if e0 != noerr { return e0 }
+    pub, e1 := ed25519::public_key(&seed)
+    if e1 != noerr { return e1 }
+    msg: list<byte> = []
+    sig, e2 := ed25519::sign(&seed, &msg)
+    if e2 != noerr { return e2 }
+    ok, e3 := ed25519::verify(&pub, &msg, &sig)
+    if e3 != noerr { return e3 }
+    return io::print("sign:" + ok.to_str() + ":" + hex::encode(&pub).slice(0, 12))
+}
+""",
+            b"sign:true:d75a980182b1\n",
+        ),
+        (
+            "ed_kex",
+            """import std/bytes
+import std/crypto/aes
+import std/crypto/chacha20
+import std/crypto/ed25519
+import std/crypto/hmac
+import std/crypto/sha256
+import std/io
+
+func main() err {
+    priv_a: list<byte>
+    priv_b: list<byte>
+    for i := 0; i < 32; i = i + 1 {
+        priv_a.push(0x11)
+        priv_b.push(0x22)
+    }
+    pub_a, ea := ed25519::x25519_public(&priv_a)
+    if ea != noerr { return ea }
+    pub_b, eb := ed25519::x25519_public(&priv_b)
+    if eb != noerr { return eb }
+    s1, e1 := ed25519::x25519(&priv_a, &pub_b)
+    if e1 != noerr { return e1 }
+    s2, e2 := ed25519::x25519(&priv_b, &pub_a)
+    if e2 != noerr { return e2 }
+    mac := hmac::sum_sha256(&s1, &s2)
+    return io::print("kex:" + bytes::equal(&s1, &s2).to_str() + ":" + mac.len().to_str())
+}
+""",
+            b"kex:true:32\n",
+        ),
+        (
+            "ed_no_io",
+            """import std/crypto/ed25519
+import std/process
+
+func main() err {
+    if !ed25519::valid_key_len(32) || !ed25519::valid_sig_len(64) {
+        return process::exit(2)
+    }
+    return process::exit(0)
+}
+""",
+            b"",
+        ),
+    ]
+
+    cached_bins = {}
+    for name, src, expected in programs:
+        src_path = proj / f"{name}.pleb"
+        src_path.write_text(src, encoding="utf-8", newline="\n")
+        out_cached = proj / f"{name}_cached"
+        res = run_cmd([str(pleb), "build", str(src_path), "-O2", "-o", str(out_cached)], env=env, cwd=proj)
+        if res.returncode != 0:
+            raise AssertionError(
+                f"shared-cache build failed for {name} ({res.returncode}):\n"
+                f"{res.stdout.decode(errors='replace')}\n{res.stderr.decode(errors='replace')}"
+            )
+        run = run_cmd([str(out_cached)], env=env, cwd=proj)
+        if run.returncode != 0 or run.stdout != expected:
+            raise AssertionError(
+                f"shared-cache binary {name} failed: rc={run.returncode} out={run.stdout!r} err={run.stderr!r}"
+            )
+        cached_bins[name] = (src_path, out_cached, expected)
+
+    # Rebuild the first program against the populated shared cache and verify byte identity vs --no-cache.
+    for name, (src_path, out_cached, expected) in cached_bins.items():
+        if name == "ed_sign":
+            res = run_cmd([str(pleb), "build", str(src_path), "-O2", "-o", str(out_cached)], env=env, cwd=proj)
+            if res.returncode != 0:
+                raise AssertionError(
+                    f"shared-cache rebuild failed for {name} ({res.returncode}):\n"
+                    f"{res.stderr.decode(errors='replace')}"
+                )
+        out_cold = proj / f"{name}_cold"
+        cold = run_cmd(
+            [str(pleb), "build", str(src_path), "-O2", "--no-cache", "-o", str(out_cold)],
+            env=env,
+            cwd=proj,
+        )
+        if cold.returncode != 0:
+            raise AssertionError(
+                f"no-cache build failed for {name} ({cold.returncode}):\n"
+                f"{cold.stderr.decode(errors='replace')}"
+            )
+        h_cached = sha256_file(out_cached)
+        h_cold = sha256_file(out_cold)
+        if h_cached != h_cold:
+            raise AssertionError(
+                f"shared-cache byte mismatch for {name}: cached={h_cached} cold={h_cold}"
+            )
+        run_cold = run_cmd([str(out_cold)], env=env, cwd=proj)
+        if run_cold.returncode != 0 or run_cold.stdout != expected:
+            raise AssertionError(
+                f"no-cache binary {name} failed: rc={run_cold.returncode} out={run_cold.stdout!r}"
+            )
+    print("  [OK] cross-program shared-cache (-O2, std/crypto/ed25519, 3 programs byte-identical to --no-cache)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
@@ -544,6 +674,9 @@ def main():
 
         for name, src_dir, extra in WORKLOADS:
             check_parity_case(pleb, env, work, name, src_dir / f"{name}.pleb", extra_args=extra)
+
+        print("=== Cross-Program Shared Cache Regression (-O2, std/crypto/ed25519) ===")
+        check_cross_program_shared_cache(pleb, work)
 
         if not args.skip_cache_budget:
             print("=== Track 7-P2: Incremental Build (<50ms) & Cache Determinism ===")

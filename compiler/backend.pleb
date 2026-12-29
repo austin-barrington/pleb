@@ -153,7 +153,7 @@ func link_prefix(
         }
         off := image.len()
         all_offsets.put(bname.clone(), off.clone())
-        if bname.clone().split(".").len() <= 2 {
+        if !bname.clone().contains(".L") {
             export_labels.put(bname, off)
         }
         for octet in block.1 { image.push(octet) }
@@ -656,26 +656,205 @@ func sort_strings(items: list<str>) list<str> {
     return out
 }
 
-func module_cache_key(
-    id:       int,
-    canon:    str,
-    opts:     OptConfig,
-    mod_src:  str,
-    std_name: str,
+func is_concrete_mod_label(label: str) bool {
+    if label.len() < 3 || !label.starts_with("m") { return false }
+    bytes := label.bytes()
+    pos   := 1
+    for pos < bytes.len() {
+        v := raw::byte_val(bytes[pos.clone()].clone())
+        if v >= 48 && v <= 57 {
+            pos = pos + 1
+            continue
+        }
+        return pos > 1 && v == 46
+    }
+    return false
+}
+
+func first_dot_after(label: str, start: int) int {
+    bytes := label.bytes()
+    for i := start; i < bytes.len(); i = i + 1 {
+        if raw::byte_val(bytes[i.clone()].clone()) == 46 { return i }
+    }
+    return -1
+}
+
+func rewrite_prefix_pairs(label: str, pairs: &list<(str, str)>) str {
+    for pair in pairs.clone() {
+        if label.starts_with(pair.0.clone()) {
+            return pair.1.clone() + label.slice(pair.0.len(), label.len())
+        }
+    }
+    return label
+}
+
+func templatize_module_blocks(
+    blocks:   list<Block>,
+    self_id:  int,
     mod:      &Module,
-    infos:    &list<map<str, FunctionInfo>>,
-    ext_s:    &map<str, list<Field>>,
-    ext_c:    &map<str, list<Variant>>,
-    tmap:     &map<str, str>,
     std_mods: &map<str, int>
+) (list<Block>, bool) {
+    empty: list<Block>
+    pairs: list<(str, str)>
+    pairs.push(("m" + self_id.to_str() + ".", "selfmod."))
+    for alias in sort_strings(mod.3.keys()) {
+        found := mod.3.get(alias.clone())
+        if found.is_some {
+            pairs.push(("m" + found.value.to_str() + ".", "depmod:" + alias + "."))
+        }
+    }
+    for imp in mod.4.clone() {
+        found := std_mods.get(imp.clone())
+        if found.is_some {
+            pairs.push(("m" + found.value.to_str() + ".", "stdmod:" + imp + "."))
+        }
+    }
+    out: list<Block>
+    for block in blocks {
+        bname, bbytes, bfixups := block
+        nb := rewrite_prefix_pairs(bname, &pairs)
+        if is_concrete_mod_label(nb.clone()) { return empty, false }
+        nfixups: list<(str, int, str)>
+        for fixup in bfixups {
+            fkind, foff, ftarget := fixup
+            nt := rewrite_prefix_pairs(ftarget, &pairs)
+            if is_concrete_mod_label(nt.clone()) { return empty, false }
+            nfixups.push((fkind, foff, nt))
+        }
+        out.push((nb, bbytes, nfixups))
+    }
+    return out, true
+}
+
+func instantiate_mod_label(
+    label:    str,
+    self_id:  int,
+    mod:      &Module,
+    std_mods: &map<str, int>
+) (str, bool) {
+    if label.starts_with("selfmod.") {
+        return "m" + self_id.to_str() + "." + label.slice(8, label.len()), true
+    }
+    if label.starts_with("depmod:") {
+        dot := first_dot_after(label.clone(), 7)
+        if dot < 0 { return "", false }
+        alias := label.slice(7, dot.clone())
+        found := mod.3.get(alias)
+        if found.is_some {
+            return "m" + found.value.to_str() + "." + label.slice(dot + 1, label.len()), true
+        }
+        return "", false
+    }
+    if label.starts_with("stdmod:") {
+        dot := first_dot_after(label.clone(), 7)
+        if dot < 0 { return "", false }
+        imp   := label.slice(7, dot.clone())
+        found := std_mods.get(imp)
+        if found.is_some {
+            return "m" + found.value.to_str() + "." + label.slice(dot + 1, label.len()), true
+        }
+        return "", false
+    }
+    return label, true
+}
+
+func instantiate_module_blocks(
+    blocks:   list<Block>,
+    self_id:  int,
+    mod:      &Module,
+    std_mods: &map<str, int>
+) (list<Block>, bool) {
+    empty: list<Block>
+    out: list<Block>
+    for block in blocks {
+        bname, bbytes, bfixups := block
+        nb, nok := instantiate_mod_label(bname, self_id.clone(), mod, std_mods)
+        if !nok { return empty, false }
+        nfixups: list<(str, int, str)>
+        for fixup in bfixups {
+            fkind, foff, ftarget := fixup
+            nt, tok := instantiate_mod_label(ftarget, self_id.clone(), mod, std_mods)
+            if !tok { return empty, false }
+            nfixups.push((fkind, foff, nt))
+        }
+        out.push((nb, bbytes, nfixups))
+    }
+    return out, true
+}
+
+func templatize_rt_blocks(blocks: list<Block>, runtime_index: int) (list<Block>, bool) {
+    empty: list<Block>
+    prefix := "m" + runtime_index.to_str() + "."
+    pairs: list<(str, str)> = [(prefix, "selfrt.")]
+    out: list<Block>
+    for block in blocks {
+        bname, bbytes, bfixups := block
+        nb := rewrite_prefix_pairs(bname, &pairs)
+        if is_concrete_mod_label(nb.clone()) { return empty, false }
+        nfixups: list<(str, int, str)>
+        for fixup in bfixups {
+            fkind, foff, ftarget := fixup
+            nt := rewrite_prefix_pairs(ftarget, &pairs)
+            if is_concrete_mod_label(nt.clone()) { return empty, false }
+            nfixups.push((fkind, foff, nt))
+        }
+        out.push((nb, bbytes, nfixups))
+    }
+    return out, true
+}
+
+func instantiate_rt_blocks(blocks: list<Block>, runtime: str) list<Block> {
+    out: list<Block>
+    for block in blocks {
+        bname, bbytes, bfixups := block
+        nb := if bname.starts_with("selfrt.") {
+            runtime.clone() + bname.slice(7, bname.len())
+        } else {
+            bname
+        }
+        nfixups: list<(str, int, str)>
+        for fixup in bfixups {
+            fkind, foff, ftarget := fixup
+            nt := if ftarget.starts_with("selfrt.") {
+                runtime.clone() + ftarget.slice(7, ftarget.len())
+            } else {
+                ftarget
+            }
+            nfixups.push((fkind, foff, nt))
+        }
+        out.push((nb, bbytes, nfixups))
+    }
+    return out
+}
+
+func module_cache_key(
+    canon:        str,
+    opts:         OptConfig,
+    mod_src:      str,
+    std_name:     str,
+    mod:          &Module,
+    infos:        &list<map<str, FunctionInfo>>,
+    ext_s:        &map<str, list<Field>>,
+    ext_c:        &map<str, list<Variant>>,
+    tmap:         &map<str, str>,
+    all_prefixes: &list<str>,
+    all_locals:   &list<map<str, int>>
 ) str {
-    parts: list<str> = ["mod", id.to_str(), canon, cache::opt_key(opts), std_name, mod_src]
+    parts: list<str> = ["mod", canon, cache::opt_key(opts), std_name, mod_src]
     for imp in mod.4.clone() { parts.push("imp:" + imp) }
-    for alias in mod.3.keys() {
+    for alias in sort_strings(mod.3.keys()) {
         found := mod.3.get(alias.clone())
         if found.is_some {
             idx := found.value
             parts.push("e:" + alias + "=" + idx.to_str())
+            if idx >= 0 && idx < all_prefixes.len() {
+                parts.push("ep:" + all_prefixes[idx.clone()].clone())
+            }
+            if idx >= 0 && idx < all_locals.len() {
+                for lname in sort_strings(all_locals[idx.clone()].keys()) {
+                    parts.push("el:" + lname)
+                }
+            }
             fmap := infos[idx].clone()
             for fname in sort_strings(fmap.keys()) {
                 fi := fmap.get(fname.clone())
@@ -685,10 +864,6 @@ func module_cache_key(
                 }
             }
         }
-    }
-    for sname in sort_strings(std_mods.keys()) {
-        found := std_mods.get(sname.clone())
-        if found.is_some { parts.push("sm:" + sname + "=" + found.value.to_str()) }
     }
     for tk in sort_strings(tmap.keys()) {
         tv := tmap.get(tk.clone())
@@ -1087,15 +1262,20 @@ func program_split_for_target_with_opts(
         mstrs: list<str>
         hit := false
         if use_cache {
-            mod_key = module_cache_key(id.clone(), canon.clone(), opts.clone(),
+            mod_key = module_cache_key(canon.clone(), opts.clone(),
                     mod_sources[id.clone()].clone(), modules[id.clone()].0.clone(),
                     &modules[id.clone()], &infos, &ext_structs[id.clone()],
-                    &ext_choices[id.clone()], &type_maps[id.clone()], &std_modules)
+                    &ext_choices[id.clone()], &type_maps[id.clone()], &all_module_prefixes,
+                    &all_module_locals)
             cb, cs, ok := cache::load_blocks(cache::module_path(mod_key.clone()))
             if ok {
-                mblocks = cb
-                mstrs = cs
-                hit = true
+                inst, inst_ok := instantiate_module_blocks(cb, id.clone(), &modules[id.clone()],
+                        &std_modules)
+                if inst_ok {
+                    mblocks = inst
+                    mstrs = cs
+                    hit = true
+                }
             }
         }
         if !hit {
@@ -1116,7 +1296,11 @@ func program_split_for_target_with_opts(
                 emit::module_blocks_for_os(opt_fns, "rtmod.", os.clone())
             }
             if use_cache {
-                cache::store_blocks(cache::module_path(mod_key), &mblocks, &mstrs)
+                tmpl, tok := templatize_module_blocks(mblocks.clone(), id.clone(),
+                        &modules[id.clone()], &std_modules)
+                if tok {
+                    cache::store_blocks(cache::module_path(mod_key), &tmpl, &mstrs)
+                }
             }
         }
         remapped := remap_blocks(mblocks, mstrs, &mut strings, &mut str_map, runtime.clone(),
@@ -1162,13 +1346,12 @@ func program_split_for_target_with_opts(
     rt_strs: list<str>
     rt_hit := false
     if use_cache {
-        rt_parts: list<str> = ["rt", runtime_index.to_str(), canon.clone(),
-                cache::opt_key(opts.clone())]
+        rt_parts: list<str> = ["rt", canon.clone(), cache::opt_key(opts.clone())]
         for s in sorted_seeds.clone() { rt_parts.push(s) }
         rt_key = cache::digest_key(&rt_parts)
         cb, cs, ok := cache::load_blocks(cache::runtime_path(rt_key.clone()))
         if ok {
-            rt_blocks = cb
+            rt_blocks = instantiate_rt_blocks(cb, runtime.clone())
             rt_strs = cs
             rt_hit = true
         }
@@ -1188,7 +1371,10 @@ func program_split_for_target_with_opts(
             emit::module_blocks_for_os(opt_rt, "rtmod.", os.clone())
         }
         if use_cache {
-            cache::store_blocks(cache::runtime_path(rt_key), &rt_blocks, &rt_strs)
+            tmpl, tok := templatize_rt_blocks(rt_blocks.clone(), runtime_index.clone())
+            if tok {
+                cache::store_blocks(cache::runtime_path(rt_key), &tmpl, &rt_strs)
+            }
         }
     }
     rt_remapped := remap_blocks(rt_blocks, rt_strs, &mut strings, &mut str_map, runtime.clone(),

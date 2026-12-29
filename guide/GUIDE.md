@@ -1,34 +1,8 @@
-# Pleb
+# Pleb Language Guide
 
-Safe by ownership, simple by design, and proved by law.
+Pleb is a statically typed, self-hosted compiled language. It uses move-by-default ownership with scoped borrows over copy-on-write storage, explicit `(value, err)` error handling, an acyclic call graph (no recursion), canonical formatting (`pleb fmt`), and loop-free `law` declarations whose certificates replay in Lean `4.34.0`.
 
-Pleb is a self-hosted, general-purpose compiled programming language. It gives you:
-
-- **Ownership and borrowing** backed by copy-on-write value semantics and Lean-verified storage invariants (with `-O2` ownership-driven RC and `unique()` elision).
-- **A single total error channel (S4):** every fallible function returns `(value, err)` or `err`. No exceptions, no panics on OS/parse errors, no hidden control flow.
-- **Machine-checked laws and proofs:** declare invariants directly in `.pleb` source, checked by Pleb's decidable kernel and replayable in **Lean `4.34.0`**.
-- **One canonical format (S7):** `pleb fmt` is deterministic, total, and confluent.
-- **Zero-dependency standard library & toolchain:** 59 bundled `std/*` modules with **320+ Lean-replayed laws**, native x86-64/AArch64 binaries, `< 50 ms` incremental builds, and built-in `pleb get` / `pleb mod` package management.
-
-```pleb
-import std/io
-
-func main() err {
-    name, problem := io::input()
-    if problem != noerr {
-        return error("input failed: %s", problem.to_str())
-    }
-    return io::print("hello, " + name)
-}
-```
-
-## The philosophy
-
-1. **The compiler is your enemy, and your best friend.** It rejects aliasing bugs, unchecked errors, division by possibly zero divisors, and unproved laws — and emits an exact code (`E001`–`E306`, `W101`–`W105`), span, and actionable fix.
-2. **Errors are values.** Every fallible function returns `err` as its final return value. The caller must compare `e` against `noerr` or return it in the same block (`E005`).
-3. **Code proves what it claims.** Loop-free core logic can declare `law` / `proof` blocks checked structurally by the compiler and replayable in Lean `4.34.0` using only `[propext, Classical.choice, Quot.sound]`.
-4. **One way to write code.** `pleb fmt` is deterministic and confluent. Style arguments end at the formatter.
-5. **Batteries-included, law-verified standard library.** `std/*` ships 59 bundled modules (I/O, OS, networking, HTTP/1.1, TLS 1.3, modern cryptography, cooperative tasks, compression, archives, linear-time regex, PNG, and native windowing) with zero external toolchain dependencies.
+The compiler emits native ELF64 and PE32+ binaries directly with no LLVM, C compiler, or external linker (direct syscalls on Linux; system DLL imports on Windows). `v1.0` supports `linux-x86_64` and `windows-x86_64`. Cross-emitters for `linux-aarch64`, `macos-aarch64`, and `macos-x86_64` exist today and are targeted for Tier 1 support in `v1.1`.
 
 ## Hello, world
 
@@ -42,30 +16,29 @@ func main() err {
 
 Compile and run:
 
-```
-$ pleb build main.pleb -o hello
-$ ./hello
-hello, world
+```sh
+pleb build -O2 main.pleb -o hello
+./hello
 ```
 
 ## Types
 
-Pleb is statically typed. Every value has a concrete type known at compile time.
+Every value has a concrete static type.
 
 ### Primitives
 
-| Type     | Description                                       | Example               |
-|----------|---------------------------------------------------|-----------------------|
-| `int`    | arbitrary-precision signed integer (inline i64 fast path + exact bignum promotion on overflow) | `42`, `-1`, `0xff`    |
-| `float`  | IEEE 754 double-precision floating point          | `3.14`, `1e10`        |
-| `bool`   | boolean truth value                               | `true`, `false`       |
-| `byte`   | unsigned 8-bit integer                            | `0x00`, `0xff`        |
-| `str`    | immutable UTF-8 text (escapes `\"` and `\\` only) | `"hi"`, `"a\\b"`      |
-| `err`    | total error channel value                         | `noerr`, `error("x")` |
+| Type | Description | Example |
+| --- | --- | --- |
+| `int` | Arbitrary-precision signed integer (inline `i64` fast path, bignum promotion on overflow) | `42`, `-1`, `0xff` |
+| `float` | IEEE 754 double-precision floating point | `3.14`, `1e10` |
+| `bool` | Boolean value | `true`, `false` |
+| `byte` | Unsigned 8-bit integer | `0x00`, `0xff` |
+| `str` | Immutable UTF-8 text (escapes `\"`, `\\`, `\n`, `\r`, `\t`) | `"hi"`, `"a\nb"` |
+| `err` | Error value | `noerr`, `error("x")` |
 
 ### Compound types
 
-Tuples, `struct` products, and `choice` sum types are first-class and exportable across modules:
+Tuples, `struct` products, and `choice` sum types can be exported across modules:
 
 ```pleb
 type Point = (int, int)
@@ -90,7 +63,7 @@ func area(s: Shape) int {
 
 ### Built-in containers
 
-Pleb has no user generics. The type system provides built-in concrete containers:
+There are no user-defined generics. Concrete container types are built in:
 
 ```pleb
 func container_demo() int {
@@ -102,16 +75,16 @@ func container_demo() int {
 }
 ```
 
-- `list<T>` — dynamically grown value-semantic array (`push`, `pop`, `len`, `get`, `slice`, `clone`).
-- `map<K, V>` — $O(1)$ open-addressed hash table (`put`, `get`, `delete`, `keys`, `len`).
-- `opt<T>` — optional value (`opt.none`, `opt.some(v)`, `.is_some`, `.value`).
-- `channel<T>` / `handle<T>` — typed message-passing channels and thread/task join handles (`std/sync`, `std/task`).
+- `list<T>`: value-semantic dynamic array (`push`, `pop`, `len`, `get`, `slice`, `clone`).
+- `map<K, V>`: open-addressed hash table (`put`, `get`, `delete`, `keys`, `len`).
+- `opt<T>`: optional value (`opt.none`, `opt.some(v)`, `.is_some`, `.value` inside `if o.is_some`).
+- `channel<T>` and `handle<T>`: typed channels and thread/task join handles (`std/sync`, `std/task`).
 
 ## Ownership and borrowing
 
-Every variable owns its value uniquely at the source level, backed by copy-on-write reference-counted storage with compile-time borrow checking (proved sound in Lean `S1Composition.lean`) and `-O2` ownership-driven RC/`unique()` elision when values are provably unaliased.
+Each binding owns its value logically, backed by copy-on-write reference-counted storage with compile-time borrow checking (proved in Lean `S1Composition.lean`) and `-O2` RC/`unique()` elision when values are unaliased.
 
-### Move by default and explicit `.clone()`
+### Move by default and `.clone()`
 
 ```pleb
 import std/io
@@ -120,16 +93,14 @@ func move_demo() err {
     x := "hello"
     y := x.clone()
     z := x
-    # x is now moved (using x here raises E038)
+    # x is moved; reading x here raises E038
     return io::print(y + " " + z)
 }
 ```
 
 ### Borrowing (`&T` and `&mut T`)
 
-1. At any point, a value has either a unique owner, **one** `&mut` borrow, or **any number** of `&` borrows.
-2. References cannot be stored in structs (`E033`) or returned from functions (`E034`), so no lifetime annotations exist.
-3. Temporary expressions cannot be borrowed (`E035`) — bind to a local name first.
+At any program point a value has an owner, one `&mut` borrow, or any number of `&` borrows. References cannot be stored in structs (`E033`) or returned from functions (`E034`), so no lifetime annotations are needed. Temporaries cannot be borrowed (`E035`); bind them to a local variable first.
 
 ```pleb
 struct Counter {
@@ -151,9 +122,9 @@ func borrow_demo() int {
 }
 ```
 
-## Total error handling (S4)
+## Error handling
 
-Every fallible function declares `err` as its final return element. The compiler rejects any path that drops an `err` without comparing it to `noerr` or returning it (`E005`).
+Recoverable failures use `err` as the final return value. Every `err` binding must be compared against `noerr` or returned in the same block (`E005`). There are no exceptions. Out-of-bounds list and slice accesses abort at runtime.
 
 ```pleb
 func safe_div(a: int, b: int) (int, err) {
@@ -170,11 +141,11 @@ func run_div(x: int) (int, err) {
 }
 ```
 
-Division and remainder (`/`, `%`) on `int` and `byte` statically require a nonzero literal or a zero-checked bare local variable (`E014`).
+Division and remainder (`/`, `%`) on `int` and `byte` require a nonzero literal or a zero-checked bare local variable (`E014`).
 
 ## Control flow and loops
 
-Pleb has `for` loops (`for init; cond; step`, `for cond`, `for`, `for x in xs`, `for k, v in m`), `if` / `else if` / `else` (usable as an expression when `else` is present), `break`, and `continue`.
+Pleb provides `for` loops (`for init; cond; step`, `for cond`, `for`, `for x in xs`, `for k, v in m`), `if` / `else if` / `else` (usable as an expression when `else` is present), `break`, and `continue`.
 
 ```pleb
 func sum_squares(n: int) int {
@@ -186,11 +157,11 @@ func sum_squares(n: int) int {
 }
 ```
 
-Recursion is forbidden (`E106`): the function call graph is strictly acyclic, guaranteeing decidable termination analysis (S3) and trivial acyclic inlining in `-O1`/`-O2`.
+Recursion is disallowed (`E106`). Call graphs are acyclic so compile-time checks terminate and inlining stays bounded.
 
-## Functions and non-capturing lambdas
+## Functions and lambdas
 
-Functions are first-class values (`func(int) int`), and anonymous functions cannot capture outer variables (preventing closure aliasing bugs):
+Functions are first-class values (`func(int) int`). Anonymous functions cannot capture outer variables.
 
 ```pleb
 func apply(f: func(int) int, x: int) int {
@@ -204,7 +175,7 @@ func demo_apply() int {
 
 ## Laws and proofs
 
-Loop-free functions can be paired with `law` declarations that look like parameterized compile-time tests. When `proof { ... }` is omitted (or written `proof { auto }`), Pleb's bounded S3 synthesizer expands `if`/`case` guards into explicit elementary proof steps checked by Pleb's kernel and independently replayed in **Lean `4.34.0`**:
+Loop-free functions without `map` types (`E208`, `E209`) can be paired with `law` declarations. When `proof { ... }` is omitted (or written `proof { auto }`), the compiler synthesizes explicit `case`/`cases`/`done` steps checked by the kernel and replayable in Lean `4.34.0`.
 
 ```pleb
 func max_int(a: int, b: int) int {
@@ -216,16 +187,11 @@ law max_int_commutes(a: int, b: int) {
 }
 ```
 
-You can still write `{ for a: int, b: int: ... }` and explicit `proof { ... }` blocks whenever you want structural `induct` or lemma reuse:
-
-- Use `auto` (or omit `proof`) for direct reduction, `if`-guard splits, and `bool`/`choice` case splits — Lean `4.34.0` replays the exact synthesized certificate with zero expansion of the trusted kernel.
-- Use `case <pred> { ... }` for boolean/inequality splits and `cases <val> { case <ctor> { ... } }` or `induct <val> { ... }` for structural splits over `bool`, `int`, `list<T>`, `opt<T>`, and `choice`.
-- Functions containing `for` loops cannot be lawed (`E209`); factor pure core invariants into loop-free helper functions and prove laws over those helpers.
-- Run `pleb test` to see both `PROVED` laws and `PASS`/`FAIL` runtime `test_*` functions in one unified summary. See [LAWS.md](LAWS.md) for the full guide.
+Use explicit `proof { ... }` blocks with `case`, `cases`, or `induct` when you need structural induction or lemma reuse. Run `pleb test` to execute both `law` checks and runtime `test_*()` functions together. See [LAWS.md](LAWS.md).
 
 ## Concurrency
 
-Threads communicate exclusively by moving values over typed `sync::channel<T>(cap)` buffers, spawned via non-capturing `sync::spawn(fn, args...)`:
+Threads communicate by moving values over typed `sync::channel<T>(cap)` buffers, started with non-capturing `sync::spawn(fn, args...)`:
 
 ```pleb
 import std/io
@@ -254,27 +220,26 @@ func main() err {
 }
 ```
 
-`std/sync` also provides channel-backed `Semaphore`, `Mutex`, `WaitGroup`, and `Once`. For lightweight concurrency (thousands of connections on a small OS worker pool), use `std/task`: `task::spawn(fn, args...)` returns the same `sync.handle` and shares `std/sync` channels, with cooperative yielding on channels, `join()`, `time::sleep()`, and Linux sockets — no `async`/`await` syntax required.
+`std/sync` also provides `Semaphore`, `Mutex`, `WaitGroup`, and `Once`. `std/task` runs cooperative tasks on a worker pool with `task::spawn(fn, args...)`, returning the same `sync.handle` and yielding on channels, `join()`, `time::sleep()`, and Linux sockets (OS worker threads are used for blocking sockets on Windows).
 
-## Standard library (59 bundled modules)
+## Standard library
 
-Pleb ships a zero-dependency standard library organized in three tiers, with **320+ Lean-replayed laws**:
+59 bundled `std/*` modules (326 Lean-replayed laws):
 
-- **Tier 1 (Core):** `std`, `std/io`, `std/process`, `std/list`, `std/map`, `std/sync`, `std/task`, `std/hash`, `std/math/bits`, `std/unicode`, `std/utf8`, `std/bytes`, `std/str`, `std/json`, `std/sort`, `std/slices`, `std/maps`, `std/heap`, `std/strconv`, `std/flag`, `std/time`, `std/fmt`, `std/path`, `std/os`, `std/bufio`, `std/log`, `std/math`, `std/math/rand`.
-- **Tier 2 (Networking, Crypto, Encodings, Archives):** `std/net`, `std/net/url`, `std/net/http`, `std/crypto/{rand,sha256,sha512,hmac,aes,chacha20,ed25519,p256,keys,tls}`, `std/encoding/{binary,hex,base64,csv,toml,json}`, `std/compress/{flate,zlib,gzip}`, `std/archive/{tar,zip}`.
-- **Tier 3 (Application & UI):** `std/regexp` (linear-time Thompson NFA), `std/html`, `std/template`, `std/testing`, `std/image`, `std/image/png`, `std/window` (Linux X11 + headless RGBA framebuffer).
+- Core: `std`, `std/io`, `std/process`, `std/list`, `std/map`, `std/sync`, `std/task`, `std/hash`, `std/math/bits`, `std/unicode`, `std/utf8`, `std/bytes`, `std/str`, `std/json`, `std/sort`, `std/slices`, `std/maps`, `std/heap`, `std/strconv`, `std/flag`, `std/time`, `std/fmt`, `std/path`, `std/os`, `std/bufio`, `std/log`, `std/math`, `std/math/rand`.
+- Networking, crypto, encodings, archives: `std/net` (TCP/UDP/poll on Linux and Windows; `epoll` and Unix sockets on Linux), `std/net/url`, `std/net/http`, `std/crypto/{rand,sha256,sha512,hmac,aes,chacha20,ed25519,p256,keys,tls}`, `std/encoding/{binary,hex,base64,csv,toml,json}`, `std/compress/{flate,zlib,gzip}`, `std/archive/{tar,zip}`.
+- Application and UI: `std/regexp` (Thompson NFA), `std/html`, `std/template`, `std/testing`, `std/image`, `std/image/png`, `std/window` (Linux X11 and headless RGBA).
 
-Browse complete API documentation and Verified Law Badges at `/pkg/`, or inspect programmatically with `pleb doc --format json --std`.
+See `/pkg/` or run `pleb doc --std` for full signatures.
 
-## Toolchain & package management
+## CLI and package manager
 
-- `pleb check [-v | --certificates | --lint] [--format text|json] <file.pleb>... | --std` — typecheck, ownership-check, proof-check, and lint (`W101`–`W105`), with machine-readable JSON diagnostics via `--format json`.
-- `pleb build <file.pleb> [-o out] [-O0|-O1|-O2] [--no-cache] [-l dir]` — compile native binaries (`< 50 ms` warm incremental builds at `-O0`, full optimizer at `-O1`/`-O2`).
-- `pleb run <file.pleb> [args...]` — build and execute.
-- `pleb fmt <file.pleb>...` — canonical atomic formatter (S7).
-- `pleb test [--format text|json] [path...]` — run `law` proofs and `func test_*` suites in `*_test.pleb`, with structured JSON results via `--format json`.
-- `pleb lsp` — built-in Language Server Protocol server over stdio (JSON-RPC 2.0, zero external dependencies): live diagnostics, hover with doc comments and verified law badges, go-to-definition, document symbols, formatting, and quick-fix code actions (`E005`, `E038`, `E302`).
-- `pleb doc [path...] [--std] [--format html|json] [-o path]` — generate HTML or JSON documentation from `#` comments and laws.
-- `pleb init [--ai] [--claude] [directory | module-path]` — create a v1 project or v2 `pleb.toml` module (`pleb init example.com/acme/app`). Pass `--ai` to scaffold `AGENTS.md` (and `--claude` for `CLAUDE.md`) pinned to `/llm/lang-brief.md`, `--format json` commands, and the law-first `pleb test` workflow.
-- `pleb get <module>[@<version>]` — fetch modules over HTTP (`PLEB_PROXY`), resolve versions via deterministic **Minimal Version Selection (MVS)**, and record `h1:` SHA-256 tree hashes + `laws:` attestations in `pleb.sum`.
-- `pleb mod <tidy|verify|vendor|graph|why <module>>` — sync dependencies, verify cryptographic + law integrity, vendor for air-gapped offline builds, and inspect the dependency graph.
+- `pleb check [-v | --certificates | --lint] [--format text|json] <file.pleb>... | --std`: type, ownership, law, and lint checks.
+- `pleb build <file.pleb> [-o out] [-O0|-O1|-O2] [--no-cache] [-l dir]`: compile native executable.
+- `pleb run <file.pleb> [args...]`: build and run.
+- `pleb fmt <file.pleb>...`: canonical formatter.
+- `pleb test [--format text|json] [path...]`: check laws and run `func test_*` functions.
+- `pleb lsp`: stdio Language Server Protocol server (diagnostics, hover, definitions, symbols, formatting, quick-fixes).
+- `pleb doc [path...] [--std] [--format html|json] [-o path]`: generate HTML or JSON docs.
+- `pleb init [--ai] [--claude] [directory | module-path]`: initialize a v1 project or v2 `pleb.toml` module.
+- `pleb get <module>[@<version>]` and `pleb mod <tidy|verify|vendor|graph|why <module>>`: Minimal Version Selection with `pleb.sum` (`h1:` and `laws:` entries) and offline `vendor/`.

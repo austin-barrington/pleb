@@ -123,10 +123,32 @@ def verify_pe32plus(path):
             j += 1
         dlls[dll_name] = funcs
 
-    expected_dlls = {"KERNEL32.dll", "api-ms-win-core-synch-l1-2-0.dll", "bcrypt.dll"}
+    expected_dlls = {"KERNEL32.dll", "WS2_32.dll", "api-ms-win-core-synch-l1-2-0.dll", "bcrypt.dll"}
     assert set(dlls.keys()) == expected_dlls, f"unexpected DLLs: {dlls.keys()}"
-    for req in ("VirtualAlloc", "CreateThread", "GetSystemTimePreciseAsFileTime", "MoveFileExW"):
+    for req in (
+        "VirtualAlloc",
+        "CreateThread",
+        "GetSystemTimePreciseAsFileTime",
+        "MoveFileExW",
+        "SetCurrentDirectoryW",
+        "GetEnvironmentStringsW",
+        "GetCurrentProcessId",
+        "GetFileSizeEx",
+    ):
         assert req in dlls["KERNEL32.dll"], f"missing {req}"
+    assert {
+        "WSAStartup",
+        "WSAGetLastError",
+        "WSAPoll",
+        "select",
+        "socket",
+        "bind",
+        "listen",
+        "accept",
+        "connect",
+        "closesocket",
+        "ioctlsocket",
+    } <= set(dlls["WS2_32.dll"])
     assert {"WaitOnAddress", "WakeByAddressAll"} <= set(dlls["api-ms-win-core-synch-l1-2-0.dll"])
     assert "BCryptGenRandom" in dlls["bcrypt.dll"]
     total_syms = sum(len(v) for v in dlls.values())

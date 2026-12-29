@@ -1,36 +1,26 @@
 # Pleb
 
-<img width="600" height="400" alt="Pleb" src="https://github.com/user-attachments/assets/51e7cbc5-a953-447b-ba58-d544d131623e" />
+Pleb is a statically typed, self-hosted compiled systems language with ownership and borrowing, explicit `(value, err)` error handling, acyclic call graphs, canonical formatting (`pleb fmt`), and loop-free `law` specifications whose proof certificates replay in Lean `4.34.0`.
 
-**Safe by ownership, simple by design, and proved by law.**
+[Playground](https://play.pleblang.org) · [Docs & stdlib](https://pleblang.org) · [Quickstart](guide/QUICKSTART.md) · [Benchmarks](docs/BENCHMARKS.md) · [`/llms.txt`](https://pleblang.org/llms.txt)
 
-[Interactive Playground](https://play.pleblang.org) · [Documentation & `/pkg/`](https://pleblang.org) · [5-Minute Quickstart](https://pleblang.org/docs/quickstart/) · [Benchmarks](docs/BENCHMARKS.md) · [`/llms.txt`](https://pleblang.org/llms.txt)
+## Install
 
-Pleb is a self-hosted compiled systems language built around a simple workflow: **write clean value-oriented code, state critical invariants as 3-line `law`s, and let Lean `4.34.0` verify the compiler's word.**
+Linux and macOS:
 
-- **Ownership & borrowing without GC or lifetime annotations** — move by default, scoped `&` / `&mut` borrows, zero data races, and zero `unsafe` blocks.
-- **Test-like `law`s replayed in Lean `4.34.0`** — write universal properties right beside `func test_*()`, run both with `pleb test`, and replay exported proof certificates in an independent theorem prover.
-- **One total `err` channel** — fallible functions return `(value, err)` with mandatory handling; no exceptions, no panics, no unguarded division by zero, and no silent integer overflow.
-- **Decidable & canonical** — acyclic call graphs (no recursion or macros), bounded compile-time checking that always terminates, and one zero-config format (`pleb fmt`).
-- **Zero-dependency native binaries** — direct ELF64, PE32+, and Mach-O64 emission with no LLVM, no libc, and no system linker (`< 28 ms` incremental builds, `1.34 MB` `FROM scratch` containers).
-
-## Quick Start
-
-### Install
-
-**Linux & macOS:**
 ```sh
 curl -fsSL https://pleblang.org/install.sh | sh
 ```
 
-**Windows (PowerShell):**
+Windows (PowerShell):
+
 ```powershell
 irm https://pleblang.org/install.ps1 | iex
 ```
 
-Or try Pleb instantly in your browser at **[play.pleblang.org](https://play.pleblang.org)**. Both installers resolve the latest published release, verify `SHA256SUMS`, and check `pleb --version`. Prebuilt archives for all five targets are on [GitHub Releases](https://github.com/pleblang/pleb/releases).
+Both scripts fetch the latest release archive from [GitHub Releases](https://github.com/pleblang/pleb/releases), verify `SHA256SUMS`, and run `pleb --version`.
 
-### Write a function, state a law, prove it
+## Example
 
 Save as `clamp.pleb`:
 
@@ -63,92 +53,54 @@ pleb test clamp.pleb
 # 1 laws proved, 1 passed, 0 failed
 
 pleb run clamp.pleb
-# ok 0
-
 pleb build -O2 clamp.pleb -o clamp
 pleb check --lint clamp.pleb
 pleb fmt clamp.pleb
 ```
 
-## Trust Boundary & Verification
+## Design and trade-offs
 
-Being explicit about what is formally proved vs. tested:
+- Ownership uses move-by-default semantics with scoped `&` and `&mut` borrows over copy-on-write storage. References cannot be stored in structs (`E033`) or returned from functions (`E034`), so there are no lifetime annotations and no `unsafe` blocks.
+- Recoverable failures use `(value, err)` or `err` with mandatory checking in the same block (`E005`). There are no exceptions. Out-of-bounds list and slice accesses abort at runtime. Integer and byte division require a nonzero literal or a zero-checked local variable (`E014`).
+- Call graphs are strictly acyclic (`E106`: no recursion), and there are no macros or user-defined generics. Built-in generic types are `list<T>`, `map<K, V>`, `opt<T>`, `channel<T>`, and `handle<T>`.
+- `law` blocks verify pure, loop-free functions without `map` types (`E208`, `E209`). Loop-heavy or stateful code is tested with `func test_*()`.
+- There is no FFI. The compiler emits native ELF64 and PE32+ executables directly without LLVM, a C compiler, or an external linker (direct syscalls on Linux; system DLL imports on Windows).
+- `pleb fmt` enforces a single canonical layout.
 
-- **Formally proved in Lean `4.34.0` (and dual-checked in Bend):** The `S1` ownership/borrow checker and `NativeStorage` seam (**77/77** theorems strictly within `[propext, Classical.choice, Quot.sound]`, **7/7** Bend checks), plus independent replay of accepted `S2` loop-free `law` certificates (**387/387** laws across 81 modules, **3/3** injected broken-kernel mutations caught).
-- **Tested rather than proved down to machine bytes:** Parsing, typechecking, IR lowering, optimization, and native binary emission are audited via `checked_storage = 1` invariant builds, a **1,200-case** Lean differential ownership oracle, conformance/error matrices, fuzzing, and reproducible `Stage 2 == Stage 3` self-hosting.
-- **Bootstrap provenance:** Originally bootstrapped from a pinned Stage 0 seed; now builds strictly self-hosted (`Stage 2 == Stage 3` byte-identical) with zero external compiler dependencies in public CI.
-- **Full details:** See [hardening/AUDIT.md](hardening/AUDIT.md) for the exact trust perimeter and open items.
+## Platform support
 
-## Scope & Trade-offs
+| Release | Targets | Notes |
+| --- | --- | --- |
+| `v1.0` | `linux-x86_64`, `windows-x86_64` | Native self-hosted builds, `std/os`, `std/net` (Linux syscalls / Winsock2), `std/net/http`, `std/crypto/tls`, `std/task`, `pleb test`. Linux-only `epoll`, Unix sockets, and X11 `window` return unsupported errors on Windows until `v1.1`. |
+| `v1.1` (planned) | `linux-aarch64`, `macos-aarch64`, `macos-x86_64` | Cross-emitters exist today and pass binary-format checks, but these targets are not yet Tier 1. |
 
-Pleb trades maximal expressiveness for decidable verification, fast builds, and small static binaries:
+## Standard library and tooling
 
-- **No recursion (`E106`)** — call graphs are strictly acyclic to guarantee termination of `S3` checks and straightforward inlining; use `for` loops instead.
-- **No user-defined generics** — built-in typed containers cover `list<T>`, `map<K, V>`, `opt<T>`, `channel<T>`, and `handle<T>`.
-- **No foreign-function interface (FFI)** — binaries issue direct OS syscalls with zero external C library dependencies.
-- **Loop-free laws (`E209`)** — `law` specifications verify pure, loop-free core logic; test stateful or loop-heavy shells with `func test_*()`.
-- **Tier 2 OS backends** — `linux-aarch64`, `windows-x86_64`, and `macos-{aarch64,x86_64}` emit verified native binaries for CLI, file, and law workloads, while OS-specific socket/`epoll`/X11 hooks return `err` stubs on Windows and macOS until `v1.1`.
+The compiler bundles 59 `std/*` modules with 326 Lean-replayed laws covering I/O, OS descriptors and environment, TCP/UDP/poll sockets (plus Linux `epoll`), HTTP/1.1, TLS 1.3, SHA-256/512, HMAC/HKDF, AES-GCM, ChaCha20-Poly1305, X25519/Ed25519, P-256, PEM keys, JSON/CSV/TOML/binary/hex/base64, DEFLATE/zlib/gzip, tar/zip, Thompson NFA `regexp`, HTML/templates, cooperative `std/task`, `std/sync`, `std/testing`, PNG, and X11/headless `window`.
 
-## Batteries-Included Standard Library & Tooling
+Module management uses `pleb.toml` v2, `pleb.sum` (`h1:` tree hashes and `laws:` attestations), Minimal Version Selection, `pleb init`, `pleb get`, `pleb mod {tidy,verify,vendor,graph,why}`, offline `vendor/`, and `tools/pleb-proxy/`.
 
-- **59 bundled `std/*` modules (326 Lean-replayed laws):** `bytes`, `str`, `unicode`, `utf8`, `strconv`, `path`, `os`, `io`, `bufio`, `fmt`, `log`, `time`, `math`, `math/bits`, `math/rand`, `sort`, `slices`, `maps`, `heap`, `flag`, `net` (incl. Linux `epoll` `net::Poller`), `net/url`, `net/http`, `crypto/{sha256,sha512,hmac,rand,aes,chacha20,ed25519,p256,keys,tls}`, `encoding/{hex,base64,csv,toml,binary,json}`, `compress/{flate,zlib,gzip}`, `archive/{tar,zip}`, Thompson NFA `regexp`, `html`, `template`, `sync`, `task` (cooperative M:N tasks), `testing`, `image`, `image/png`, and Linux X11 + headless `window`.
-- **MVS package manager:** `pleb.toml` v2, `pleb.sum` (`h1:` SHA-256 tree hash + `laws:` attestation), deterministic Minimal Version Selection (`12` Lean-replayed laws), `pleb init [--ai] [--claude]`, `pleb get`, `pleb mod {tidy,verify,vendor,graph,why}`, offline `vendor/`, and a pure-Pleb module proxy (`tools/pleb-proxy/`).
-- **Developer & AI tooling:** `--format json` on `pleb check` and `pleb test`, in-binary `pleb lsp` (diagnostics, hover with verified law badges, go-to-definition, symbols, formatting, quick-fixes), [`tree-sitter-pleb`](https://github.com/pleblang/tree-sitter-pleb), [`pleb-vscode`](https://github.com/pleblang/pleb-vscode), and [`pleb-mcp`](https://github.com/pleblang/pleb-mcp).
-- **Integrated docs & LLM brief:** `pleb doc --format json --std` + `docs-site/generate.py` build `/docs/`, `/pkg/`, `/llms.txt`, `/llm/lang-brief.md` (`<= 1,500` tokens), `/llm/std-index.md` (`<= 800` tokens), and `/llm/errors.json` — with every doc code fence compiled in CI.
+For editors and automation, the compiler includes `pleb lsp` over stdio, `--format json` on `pleb check`, `pleb test`, and `pleb doc`, and generated reference pages including [`/llms.txt`](https://pleblang.org/llms.txt).
 
-## Flagship Examples (`linux-x86_64`)
+## Trust boundary
 
-- **[`examples/web-server/`](examples/web-server/main.pleb):** Zero-dependency Linux `epoll` HTTP/1.1 + JSON + SSE + gzip server with 12 Lean-replayed router and rate-limiter laws (**26,313 req/s** across 100k keep-alive requests, flat `21.9 MiB` RSS; `FROM scratch` [`Dockerfile`](examples/web-server/Dockerfile) included):
-  ```sh
-  docker build -f examples/web-server/Dockerfile -t pleb-web-server .
-  docker run --rm -p 8080:8080 pleb-web-server
-  ```
-- **[`examples/2d-game/`](examples/2d-game/main.pleb):** Real-time 2D arena game over native X11 (`std/window`) or `--headless` RGBA framebuffer (`std/image/png`) with 15 Lean-replayed AABB and grid laws (**558 FPS**, `4.8 ms` p99).
+- Formally proved in Lean `4.34.0` (and checked in Bend): the `S1` ownership and borrow checker and `NativeStorage` seam (`77/77` Lean theorems within `[propext, Classical.choice, Quot.sound]`, `7/7` Bend checks), plus independent replay of emitted `S2` law certificates.
+- Tested rather than formally proved: parsing, type checking, IR lowering, optimization, and native code emission. These are covered by `checked_storage = 1` builds, a 1,200-case differential ownership oracle, conformance and error matrices, fuzzing, and byte-identical `Stage 2 == Stage 3` self-hosting.
+- Details are in [hardening/AUDIT.md](hardening/AUDIT.md).
 
-## Platform Support Tiers
+## Examples
 
-| Tier | Targets | Status |
-|---|---|---|
-| **Tier 1 (Full Native)** | `linux-x86_64` | Full reproducible `Stage 2 == Stage 3` self-hosting, full native syscalls (`net`, Linux `epoll`, `http`, TLS 1.3, X11 `window`), `-O2`, packed `list<byte>`, `< 28 ms` build cache, full CI & stress suites |
-| **Tier 2 (Cross-Compiled / Core)** | `linux-aarch64`, `windows-x86_64`, `macos-aarch64`, `macos-x86_64` | Native ELF64 / PE32+ / Mach-O64 codegen (`verify-binary-format.py` green; native Windows 11 `Stage 2 == Stage 3` verified); OS-specific socket/`epoll`/X11 hooks return `err` stubs on Windows/macOS until `v1.1` |
+- [`examples/web-server/`](examples/web-server/main.pleb): Linux `epoll` HTTP/1.1, JSON, SSE, and gzip server with a `FROM scratch` [`Dockerfile`](examples/web-server/Dockerfile).
+- [`examples/2d-game/`](examples/2d-game/main.pleb): 2D arena game over Linux X11 or `--headless` RGBA PNG output.
+- [`pleblang/pleb-examples`](https://github.com/pleblang/pleb-examples): standalone example tracks including Lean certificate replay.
 
-## Documentation & Benchmarks
+## Docs and related repos
 
-| Resource | Contents |
-|---|---|
-| [Interactive Playground](https://play.pleblang.org) | Run, format, check, and prove Pleb `law`s in your browser with shareable links |
-| [Online Docs & `/llms.txt`](https://pleblang.org/) | Static `/docs/` hub, 3-column `/pkg/` portal with Verified Law Badges, and LLM briefs |
-| [guide/QUICKSTART.md](guide/QUICKSTART.md) | 5-minute Quickstart: install, first law, `pleb test`, error handling, JSON CLI, and editor setup |
-| [guide/GUIDE.md](guide/GUIDE.md) | Complete language guide: types, ownership, errors, laws, concurrency, package manager |
-| [guide/LAWS.md](guide/LAWS.md) | Writing & reading `law` / `proof` blocks (Human + LLM workflow + Lean `4.34.0` replay) |
-| [guide/ERRORS.md](guide/ERRORS.md) | All 41 compiler error codes (`E001–E306`) and 5 lint warnings (`W101–W105`) |
-| [guide/FMT.md](guide/FMT.md) | Canonical formatting rules (`pleb fmt`) |
-| [GRAMMAR.md](GRAMMAR.md) | Full EBNF grammar and operator precedence |
-| [SPEC.md](SPEC.md) | Formal soundness and decidability contract (`S1–S8`) |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Cross-language benchmarks, hardware specs, flagship stress numbers, and safety-vs.-speed ablation |
-| [docs/V1.md](docs/V1.md) | `v1.0` 15-gate release verification record |
-| [hardening/AUDIT.md](hardening/AUDIT.md) | Formal trust perimeter, Lean/Bend proofs, citation lock, ownership oracle, and fuzzing audit |
-
-## Ecosystem & Community
-
-| Repository | Purpose |
-| --- | --- |
-| [`pleblang/pleb-examples`](https://github.com/pleblang/pleb-examples) | 6 progressive runnable example tracks (incl. Lean `4.34.0` replay CI & `1.34 MB` `FROM scratch` HTTP container) |
-| [`pleblang/tree-sitter-pleb`](https://github.com/pleblang/tree-sitter-pleb) | Tree-sitter grammar and editor highlight queries |
-| [`pleblang/pleb-vscode`](https://github.com/pleblang/pleb-vscode) | Official extension for VS Code, Cursor, and OpenVSX (`.vsix` on Releases) |
-| [`pleblang/pleb-mcp`](https://github.com/pleblang/pleb-mcp) | Official Model Context Protocol (MCP) server and Agent Skill |
-
-- Discussions & Q&A: [GitHub Discussions](https://github.com/pleblang/pleb/discussions)
-- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
-- Security & soundness reporting: [SECURITY.md](SECURITY.md)
-
-## Roadmap (`v1.1`, Non-Breaking Upgrades)
-
-All `v1.1` performance and platform improvements preserve `v1.0` source compatibility:
-
-- **Packed unboxed numeric slices (`list<int>` / `list<float>`):** Extend `v1.0`'s contiguous unboxed `list<byte>` backing storage to numeric slices and tighter JSON parsing.
-- **Native `kqueue` / IOCP event loops & Tier 2 → Tier 1 OS backends:** Full native Win32/Winsock2/IOCP and Darwin BSD/`kqueue`/Cocoa hooks for `std/net` and `std/window` on Windows and macOS.
+- Guides: [guide/QUICKSTART.md](guide/QUICKSTART.md), [guide/GUIDE.md](guide/GUIDE.md), [guide/STD.md](guide/STD.md), [guide/LAWS.md](guide/LAWS.md), [guide/ERRORS.md](guide/ERRORS.md), [guide/FMT.md](guide/FMT.md)
+- Specification: [SPEC.md](SPEC.md), [GRAMMAR.md](GRAMMAR.md), [docs/V1.md](docs/V1.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), [hardening/AUDIT.md](hardening/AUDIT.md)
+- Tooling: [`tree-sitter-pleb`](https://github.com/pleblang/tree-sitter-pleb), [`pleb-vscode`](https://github.com/pleblang/pleb-vscode), [`pleb-mcp`](https://github.com/pleblang/pleb-mcp)
+- Contributing & security: [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [GitHub Discussions](https://github.com/pleblang/pleb/discussions)
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

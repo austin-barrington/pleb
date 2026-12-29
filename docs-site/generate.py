@@ -261,7 +261,7 @@ Pleb is a statically-typed, self-hosted systems/app language with minimal syntax
 
 ## Types & Literals
 - Primitives: `int` (arbitrary precision, i64 fast path), `float` (f64), `bool`, `byte` (`0x00`..`0xff`), `str` (UTF-8), `err` (`noerr`, `error("fmt %s %d", a, b)`).
-- String escapes: ONLY `\"` and `\\`. NEVER write `\n`, `\r`, `\t` in string literals (raises `E302`); use `str::newline()`, `str::cr()`, `str::tab()`, or byte literals `0x0a`/`0x0d`/`0x09`.
+- String escapes: `\"`, `\\`, `\n`, `\r`, `\t`. Other escapes raise `E302`.
 - Containers (no user generics): `list<T>`, `map<K, V>`, `opt<T>` (`opt.none`, `opt.some(v)`), `channel<T>`, `handle<T>`.
 - Map literal requires explicit type: `m := map<str, int>{"a": 1}`. Empty typed container: `xs: list<int>`.
 - User types: `type Alias = T`, `struct S { f: T, }`, `choice C { v1, v2(int), }`. No `&`/`&mut` inside structs (`E033`) or returns (`E034`).
@@ -358,7 +358,7 @@ def build_std_index_md(modules: list[dict]) -> str:
         "std/crypto/ed25519": "Ed25519/X25519",
         "std/crypto/p256": "ECDSA P-256 signing",
         "std/crypto/keys": "PEM certificates/keys",
-        "std/net": "TCP/UDP/Unix/poll/epoll",
+        "std/net": "TCP/UDP/poll + Linux epoll",
         "std/net/url": "RFC3986 URL",
         "std/crypto/tls": "RFC 8446 TLS 1.3 server",
         "std/net/http": "HTTP/1.1 client/server/SSE",
@@ -504,14 +504,14 @@ def main() -> int:
 
     # 1. Human landing & /docs/ hub
     hub_body = f"""<div class="container">
-  <h1>Pleb Language Documentation</h1>
-  <p>Self-hosted compiled language with ownership and borrowing, total S4 error handling,
-  canonical formatting (S7), and <strong>Lean 4.34.0-verified laws</strong>.</p>
+  <h1>Pleb</h1>
+  <p>Statically typed, self-hosted systems language with ownership and borrowing, explicit <code>(value, err)</code> errors,
+  canonical formatting (<code>pleb fmt</code>), and loop-free <code>law</code> specs replayed in Lean <code>4.34.0</code>.</p>
   <div class="card-grid">
-    <div class="card"><h3>59 Stdlib Modules</h3><p>{total_funcs} documented functions across networking, HTTP/1.1, TLS 1.3, crypto, tasks, compression, regex, PNG, and X11 windowing.</p><a href="{{rel}}pkg/index.html">Browse Packages →</a></div>
-    <div class="card"><h3>{total_laws} Stdlib Laws</h3><p>Verified by Pleb's kernel and independently replayed in Lean <code>4.34.0</code> using only standard axioms, alongside 77 compiler soundness theorems.</p><a href="{{rel}}docs/spec/index.html">Formal Spec →</a></div>
-    <div class="card"><h3>26 ms Incremental Builds</h3><p>SHA-256 content-addressed base snapshots + <code>-O1</code>/<code>-O2</code> packed <code>list&lt;byte&gt;</code> codegen with S1 RC elision and BCE.</p><a href="{{rel}}docs/benchmarks/index.html">Benchmarks & Ablation →</a></div>
-    <div class="card"><h3>LLM-First Briefs</h3><p>Token-budgeted <code>/llms.txt</code>, <code>/llm/lang-brief.md</code> (&le;1,500 tok), <code>/llm/std-index.md</code> (&le;800 tok), and per-module specs.</p><a href="{{rel}}llms.txt">Open /llms.txt →</a></div>
+    <div class="card"><h3>59 Stdlib Modules</h3><p>{total_funcs} functions across I/O, OS, TCP/UDP/HTTP, TLS 1.3, crypto, tasks, compression, regex, PNG, and Linux X11.</p><a href="{{rel}}pkg/index.html">Packages</a></div>
+    <div class="card"><h3>{total_laws} Stdlib Laws</h3><p>Checked by the compiler and replayed in Lean <code>4.34.0</code>, alongside 77 soundness theorems.</p><a href="{{rel}}docs/spec/index.html">Spec</a></div>
+    <div class="card"><h3>Direct Native Output</h3><p>Emits ELF64 and PE32+ binaries without LLVM, a C compiler, or an external linker. <code>v1.0</code> targets <code>linux-x86_64</code> and <code>windows-x86_64</code>.</p><a href="{{rel}}docs/benchmarks/index.html">Benchmarks</a></div>
+    <div class="card"><h3>Tooling &amp; Reference</h3><p>Built-in <code>pleb lsp</code>, <code>--format json</code> diagnostics, and compact <code>/llms.txt</code> reference files.</p><a href="{{rel}}llms.txt">/llms.txt</a></div>
   </div>
   <h2>Quick Start</h2>
   <pre><code>curl -fsSL https://pleblang.org/install.sh | sh</code></pre>
@@ -520,19 +520,18 @@ def main() -> int:
 func main() err {{
     return io::print("hello from Pleb!")
 }}</code></pre>
-  <p><a href="https://play.pleblang.org">Try in Browser (Playground) →</a> &middot; <a href="{{rel}}docs/quickstart/index.html">Follow the 5-minute Quickstart →</a> &middot; <a href="https://github.com/pleblang/pleb-examples">Browse 6 Runnable Example Tracks →</a></p>
-  <h2>Documentation Map</h2>
+  <p><a href="https://play.pleblang.org">Playground</a> &middot; <a href="{{rel}}docs/quickstart/index.html">Quickstart</a> &middot; <a href="https://github.com/pleblang/pleb-examples">Examples</a></p>
+  <h2>Documentation</h2>
   <ul>
-    <li><a href="https://play.pleblang.org">Interactive Playground (play.pleblang.org)</a> — run, format, check, and prove Pleb laws in your browser</li>
-    <li><a href="{{rel}}docs/quickstart/index.html">Quickstart</a> — install, first project, auto-proved law, S4 errors, JSON CLI, and editor setup</li>
-    <li><a href="{{rel}}docs/guide/index.html">Language Guide</a> — types, ownership, S4 errors, laws, concurrency, and package manager</li>
-    <li><a href="{{rel}}docs/laws/index.html">Laws &amp; Proofs Guide</a> — writing human-readable laws instead of tests, every tactic, and Lean 4.34.0 replay</li>
-    <li><a href="{{rel}}pkg/index.html">Standard Library Portal (/pkg/)</a> — 3-column browser with Verified Law Badges</li>
-    <li><a href="{{rel}}docs/errors/index.html">Error & Warning Reference</a> — all {len(errors_list)} codes (E001–E306, W101–W105)</li>
-    <li><a href="{{rel}}docs/spec/index.html">SPEC, GRAMMAR & FMT</a> — formal guarantees S1–S7</li>
-    <li><a href="{{rel}}docs/benchmarks/index.html">Benchmarks &amp; Safety-vs-Speed Ablation</a></li>
-    <li><a href="https://github.com/pleblang/pleb-examples">Runnable Examples</a> — 6 progressive tracks with Lean 4.34.0 replay, ownership pairs, CLI, and HTTP server</li>
-    <li><a href="https://github.com/pleblang/tree-sitter-pleb">Tree-sitter Grammar</a> &middot; <a href="https://github.com/pleblang/pleb-vscode">VS Code / Cursor Extension</a> &middot; <a href="https://github.com/pleblang/pleb-mcp">Official MCP Server &amp; Skill</a></li>
+    <li><a href="https://play.pleblang.org">Playground</a>: run, format, check, and prove laws in the browser</li>
+    <li><a href="{{rel}}docs/quickstart/index.html">Quickstart</a>: install, first law, errors, and build</li>
+    <li><a href="{{rel}}docs/guide/index.html">Language Guide</a>: types, ownership, errors, laws, concurrency, modules</li>
+    <li><a href="{{rel}}docs/laws/index.html">Laws &amp; Proofs</a>: law syntax, tactics, and Lean 4.34.0 replay</li>
+    <li><a href="{{rel}}pkg/index.html">Packages (/pkg/)</a>: 59 standard library modules</li>
+    <li><a href="{{rel}}docs/errors/index.html">Errors</a>: {len(errors_list)} error and warning codes (E001–E306, W101–W105)</li>
+    <li><a href="{{rel}}docs/spec/index.html">Spec, Grammar &amp; Format</a>: S1–S7</li>
+    <li><a href="{{rel}}docs/benchmarks/index.html">Benchmarks</a></li>
+    <li><a href="https://github.com/pleblang/pleb-examples">Examples</a> &middot; <a href="https://github.com/pleblang/tree-sitter-pleb">tree-sitter-pleb</a> &middot; <a href="https://github.com/pleblang/pleb-vscode">pleb-vscode</a> &middot; <a href="https://github.com/pleblang/pleb-mcp">pleb-mcp</a></li>
   </ul>
 </div>"""
     (out / "index.html").write_text(page_shell("Home", "./", hub_body.replace("{rel}", "./"), "docs"), encoding="utf-8")

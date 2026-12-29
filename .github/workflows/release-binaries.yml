@@ -30,7 +30,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="${PLEB_RELEASE_NAME:-0.1.0}"
+          version="${PLEB_RELEASE_NAME:-1.0.0}"
           cat > compiler/version.pleb <<EOF
           # Version metadata stamped into release builds (deterministic across Stage 2 and Stage 3).
           func number() str { return "$version" }
@@ -59,9 +59,9 @@ jobs:
           cp -R compiler std "$work/stage1/"
           cp -R compiler std "$work/stage2/"
           cp -R compiler std "$work/stage3/"
-          (cd "$work/stage1" && /usr/bin/env -i "$RUNNER_TEMP/seed/pleb" "$PLEB_PLATFORM" compiler/main_linux.pleb "$work/pleb-stage1")
-          (cd "$work/stage2" && /usr/bin/env -i "$work/pleb-stage1" "$PLEB_PLATFORM" compiler/main_linux.pleb pleb)
-          (cd "$work/stage3" && /usr/bin/env -i "$work/stage2/pleb" "$PLEB_PLATFORM" compiler/main_linux.pleb pleb)
+          (cd "$work/stage1" && /usr/bin/env -i "$RUNNER_TEMP/seed/pleb" "$PLEB_PLATFORM" compiler/main_linux.pleb "$work/pleb-stage1" -O2)
+          (cd "$work/stage2" && /usr/bin/env -i "$work/pleb-stage1" "$PLEB_PLATFORM" compiler/main_linux.pleb pleb -O2)
+          (cd "$work/stage3" && /usr/bin/env -i "$work/stage2/pleb" "$PLEB_PLATFORM" compiler/main_linux.pleb pleb -O2)
           cmp "$work/stage2/pleb" "$work/stage3/pleb"
           sha256sum "$work/stage2/pleb" "$work/stage3/pleb"
           echo "PLEB_RELEASE_BIN=$work/stage2/pleb" >> "$GITHUB_ENV"
@@ -106,10 +106,10 @@ jobs:
           tar -czf "pleb-$PLEB_PLATFORM.tar.gz" -C "$stage_dir" pleb
           work="$RUNNER_TEMP/release-build"
           mkdir -p "$work/aarch64" "$work/windows" "$work/macos-arm64" "$work/macos-x64"
-          (cd "$work/aarch64" && "$PLEB_RELEASE_BIN" linux-aarch64 "$GITHUB_WORKSPACE/compiler/main_linux.pleb" pleb && tar -czf "$GITHUB_WORKSPACE/pleb-linux-aarch64.tar.gz" pleb)
-          (cd "$work/windows" && "$PLEB_RELEASE_BIN" windows-x86_64 "$GITHUB_WORKSPACE/compiler/main.pleb" pleb.exe && python3 -m zipfile -c "$GITHUB_WORKSPACE/pleb-windows-x86_64.zip" pleb.exe)
-          (cd "$work/macos-arm64" && "$PLEB_RELEASE_BIN" macos-aarch64 "$GITHUB_WORKSPACE/compiler/main.pleb" pleb && tar -czf "$GITHUB_WORKSPACE/pleb-macos-aarch64.tar.gz" pleb)
-          (cd "$work/macos-x64" && "$PLEB_RELEASE_BIN" macos-x86_64 "$GITHUB_WORKSPACE/compiler/main.pleb" pleb && tar -czf "$GITHUB_WORKSPACE/pleb-macos-x86_64.tar.gz" pleb)
+          (cd "$work/aarch64" && "$PLEB_RELEASE_BIN" linux-aarch64 "$GITHUB_WORKSPACE/compiler/main_linux.pleb" pleb -O2 && tar -czf "$GITHUB_WORKSPACE/pleb-linux-aarch64.tar.gz" pleb)
+          (cd "$work/windows" && "$PLEB_RELEASE_BIN" windows-x86_64 "$GITHUB_WORKSPACE/compiler/main.pleb" pleb.exe -O2 && python3 -m zipfile -c "$GITHUB_WORKSPACE/pleb-windows-x86_64.zip" pleb.exe)
+          (cd "$work/macos-arm64" && "$PLEB_RELEASE_BIN" macos-aarch64 "$GITHUB_WORKSPACE/compiler/main.pleb" pleb -O2 && tar -czf "$GITHUB_WORKSPACE/pleb-macos-aarch64.tar.gz" pleb)
+          (cd "$work/macos-x64" && "$PLEB_RELEASE_BIN" macos-x86_64 "$GITHUB_WORKSPACE/compiler/main.pleb" pleb -O2 && tar -czf "$GITHUB_WORKSPACE/pleb-macos-x86_64.tar.gz" pleb)
 
       - uses: actions/upload-artifact@v4
         with:
@@ -142,10 +142,41 @@ jobs:
           path: ${{ runner.temp }}/pleb-src.tar.gz
           if-no-files-found: error
 
+  verify-windows:
+    name: Verify pleb.exe (Windows)
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pleb-windows-x86_64
+          path: ${{ runner.temp }}/win-artifact
+
+      - name: Extract and verify pleb.exe natively
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path $env:RUNNER_TEMP 'win-bin'
+          Expand-Archive -Path (Join-Path $env:RUNNER_TEMP 'win-artifact/pleb-windows-x86_64.zip') -DestinationPath $dest -Force
+          $exe = Join-Path $dest 'pleb.exe'
+          $ver = (& $exe --version | Out-String)
+          Write-Host $ver
+          if ($env:PLEB_RELEASE_NAME) {
+            if ($ver -notmatch [regex]::Escape("pleb $env:PLEB_RELEASE_NAME")) {
+              throw "Expected version $env:PLEB_RELEASE_NAME, got:`n$ver"
+            }
+          }
+          pwsh -NoProfile -File scripts/check-windows-native.ps1 -Compiler $exe
+
   publish:
     name: Publish GitHub Release
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build
+    needs: [build, verify-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

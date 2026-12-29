@@ -277,9 +277,11 @@ func environ() (list<str>, err) { return os::env_list() }
 
 # Returns the system temporary directory.
 func temp_dir() str {
-    val := getenv_or("TMPDIR", "/tmp")
-    if val == "" { return "/tmp" }
-    return val
+    for name in ["TMPDIR", "TEMP", "TMP"] {
+        val := getenv_or(name, "")
+        if val != "" { return val }
+    }
+    return "/tmp"
 }
 
 # Creates a unique temporary file in temp_dir() with the given filename prefix.
