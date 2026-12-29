@@ -1,35 +1,12 @@
 # Laws
 
-If you've used property-based testing (`rapid` in Go, `proptest` in Rust, `Hypothesis` in Python), a Pleb `law` is the same idea — except instead of sampling random inputs at runtime, the compiler checks the rule for *every* possible input at compile time with zero runtime overhead.
+Unit tests check the specific inputs you write down. A `law` states a rule that holds for *every* possible input and is checked at compile time with zero runtime overhead.
 
-Most everyday rules need no proof syntax at all: write the rule like a small parameterized test, and run `pleb test`.
+Everyday laws need no proof syntax — write them next to your functions and run `pleb test`.
 
-## Writing your first law
+## Writing laws: quickstart
 
-In Go with [`rapid`](https://pkg.go.dev/pgregory.net/rapid), a property test for sorting looks like this:
-
-```go
-package rapid_test
-
-import (
-	"slices"
-	"testing"
-
-	"pgregory.net/rapid"
-)
-
-func TestSortStrings(t *testing.T) {
-	rapid.Check(t, func(t *rapid.T) {
-		s := rapid.SliceOf(rapid.String()).Draw(t, "s")
-		slices.Sort(s)
-		if !slices.IsSorted(s) {
-			t.Fatalf("unsorted after sort: %v", s)
-		}
-	})
-}
-```
-
-In Pleb, there are no generators or random seeds. Save two one-line laws — **sorting idempotence** (sorting twice equals sorting once) and a **commutative law** (`max_int` gives the same result regardless of argument order) — as `laws_demo.pleb`:
+Save two one-line laws — **sorting idempotence** (sorting twice equals sorting once) and a **commutative law** (`max_int` returns the same result regardless of argument order) — as `laws_demo.pleb`:
 
 ```pleb
 law sort_is_idempotent(xs: list<int>) {
@@ -61,7 +38,7 @@ PASS  test_max_int
 2 laws proved, 1 passed, 0 failed
 ```
 
-`PROVED` means the rule holds for *every* `list<int>` and *every* pair of integers `(a, b)` — no sampling, no shrinking, and no runtime cost. If you break `max_int` (for example, changing `if a >= b` to `if a > 0`), `pleb test` rejects `max_int_commutes` before the program even runs instead of waiting for a random seed to hit a counterexample:
+`PROVED` means each rule holds for *every* `list<int>` and *every* pair of integers `(a, b)` with zero runtime cost. If you break `max_int` (for example, changing `if a >= b` to `if a > 0`), `pleb test` rejects `max_int_commutes` before the program runs:
 
 ```text
 laws_demo.pleb:10:1: error E204: law max_int_commutes has no proof (and could not be closed automatically)
@@ -71,7 +48,7 @@ laws_demo.pleb:10:1: error E204: law max_int_commutes has no proof (and could no
    = add a proof block following this law
 ```
 
-## Everyday examples
+## More examples
 
 ### Bounds and idempotence
 
