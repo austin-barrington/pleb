@@ -80,6 +80,7 @@ def main() -> int:
             "docs/quickstart/index.html",
             "docs/guide/index.html",
             "docs/laws/index.html",
+            "docs/proofs/index.html",
             "docs/spec/index.html",
             "docs/errors/index.html",
             "docs/benchmarks/index.html",
@@ -125,6 +126,7 @@ def main() -> int:
             ("guide/QUICKSTART.md", ROOT / "guide" / "QUICKSTART.md"),
             ("guide/GUIDE.md", ROOT / "guide" / "GUIDE.md"),
             ("guide/LAWS.md", ROOT / "guide" / "LAWS.md"),
+            ("guide/PROOFS.md", ROOT / "guide" / "PROOFS.md"),
             ("llm/lang-brief.md", dist / "llm" / "lang-brief.md"),
         ]:
             text = path.read_text(encoding="utf-8")

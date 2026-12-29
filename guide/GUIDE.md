@@ -173,9 +173,9 @@ func demo_apply() int {
 }
 ```
 
-## Laws and proofs
+## Laws
 
-Loop-free functions without `map` types (`E208`, `E209`) can be paired with `law` declarations. When `proof { ... }` is omitted (or written `proof { auto }`), the compiler synthesizes explicit `case`/`cases`/`done` steps checked by the kernel and replayable in Lean `4.34.0`.
+Loop-free functions without `map` types (`E208`, `E209`) can be paired with `law` declarations that hold across all inputs at compile time. Run `pleb test` to execute both `law` checks and runtime `test_*()` functions together.
 
 ```pleb
 func max_int(a: int, b: int) int {
@@ -187,7 +187,7 @@ law max_int_commutes(a: int, b: int) {
 }
 ```
 
-Use explicit `proof { ... }` blocks with `case`, `cases`, or `induct` when you need structural induction or lemma reuse. Run `pleb test` to execute both `law` checks and runtime `test_*()` functions together. See [LAWS.md](LAWS.md).
+See [LAWS.md](LAWS.md) for everyday examples. When a law needs structural induction, lemma reuse, or manual case splits, see [PROOFS.md](PROOFS.md).
 
 ## Concurrency
 

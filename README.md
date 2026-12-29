@@ -96,7 +96,7 @@ For editors and automation, the compiler includes `pleb lsp` over stdio, `--form
 
 ## Docs and related repos
 
-- Guides: [guide/QUICKSTART.md](guide/QUICKSTART.md), [guide/GUIDE.md](guide/GUIDE.md), [guide/STD.md](guide/STD.md), [guide/LAWS.md](guide/LAWS.md), [guide/ERRORS.md](guide/ERRORS.md), [guide/FMT.md](guide/FMT.md)
+- Guides: [guide/QUICKSTART.md](guide/QUICKSTART.md), [guide/GUIDE.md](guide/GUIDE.md), [guide/STD.md](guide/STD.md), [guide/LAWS.md](guide/LAWS.md), [guide/PROOFS.md](guide/PROOFS.md), [guide/ERRORS.md](guide/ERRORS.md), [guide/FMT.md](guide/FMT.md)
 - Specification: [SPEC.md](SPEC.md), [GRAMMAR.md](GRAMMAR.md), [docs/RELEASE.md](docs/RELEASE.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), [hardening/AUDIT.md](hardening/AUDIT.md)
 - Tooling: [`tree-sitter-pleb`](https://github.com/pleblang/tree-sitter-pleb), [`pleb-vscode`](https://github.com/pleblang/pleb-vscode), [`pleb-mcp`](https://github.com/pleblang/pleb-mcp)
 - Contributing & security: [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [GitHub Discussions](https://github.com/pleblang/pleb/discussions)

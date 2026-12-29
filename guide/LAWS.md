@@ -1,315 +1,286 @@
-# Laws & Proofs in Pleb
+# Laws
 
-**The human reads the 3-line `law`. The LLM writes the implementation and `proof`. Lean `4.34.0` independently verifies both.**
+Unit tests check the inputs you write down. A `law` states a rule that holds for *every* possible input — every integer, every enum variant — and the compiler checks it at compile time with zero runtime overhead.
 
-Unit tests only check the inputs you thought to write. A Pleb `law` states a universal invariant over *all* inputs — every integer, every list, every enum variant — and the compiler checks the `proof` on every `pleb check`, with zero runtime overhead and guaranteed termination (`S3`).
+Most everyday rules need no proof syntax at all: write the rule like a small parameterized test, and run `pleb test`.
 
----
+## Unit test vs. law
 
-## 1. The Human + LLM Workflow
-
-When an LLM generates systems code, reviewing 200 lines of branching arithmetic and 300 lines of unit tests is slow and error-prone. With Pleb laws, you flip the review burden:
-
-1. **You review the `law` (3–5 lines):** Does the stated invariant actually say what your domain requires? (e.g. *"clamping always stays in `[lo, hi]`"*, *"AABB overlap is symmetric"*, *"rate-limiter never allows negative remaining tokens"*.)
-2. **The LLM writes the function and `proof`:** The compiler checks both structurally in milliseconds (`pleb check`). If a branch is missed or an edge case is wrong, `pleb check` rejects it with an exact diagnostic (`E201`–`E209`).
-3. **Independent Lean `4.34.0` replay audits the compiler itself:** Running `pleb check --certificates` emits proof certificates that `KernelCheck.lean` replays from scratch using only `[propext, Classical.choice, Quot.sound]`. And `pleb.sum` records a `laws:` attestation for every dependency.
-
----
-
-## 2. Anatomy of a `law` and `proof`
-
-A `law` declares a universal boolean property — either in compact **test-like syntax** (`law name(x: T, y: U) { <goal> }`, with `proof` elided or `proof { auto }`) or in explicit quantifier + proof form (`law name { for x: T, y: U: <goal> } proof { ... }`):
+A unit test checks a few sample inputs:
 
 ```pleb
-func clamp(x: int, lo: int, hi: int) int {
-    if lo > hi { return lo }
-    if x < lo { return lo }
-    if x > hi { return hi }
-    return x
+func clamp_page_size(requested: int) int {
+    if requested < 1 { return 1 }
+    if requested > 100 { return 100 }
+    return requested
 }
 
-# Compact test-like form: Pleb synthesizes explicit case splits and Lean 4.34.0 replays them.
-law clamp_stays_in_bounds(x: int, lo: int, hi: int) {
-    if lo <= hi { clamp(x, lo, hi) >= lo && clamp(x, lo, hi) <= hi } else { true }
+law page_size_always_safe(requested: int) {
+    clamp_page_size(requested) >= 1 && clamp_page_size(requested) <= 100
+}
+
+func test_page_size() err {
+    if clamp_page_size(0) != 1 { return error("expected 1") }
+    if clamp_page_size(25) != 25 { return error("expected 25") }
+    if clamp_page_size(500) != 100 { return error("expected 100") }
+    return noerr
 }
 ```
 
-Explicit `proof { ... }` gives full control for induction, lemma calls, or documenting branch structure:
+Running `pleb test` checks both together:
+
+```text
+PROVED  page_size_always_safe
+PASS    test_page_size
+1 laws proved, 1 passed, 0 failed
+```
+
+`PROVED` means the rule holds for *all* integers `requested` (negative, zero, huge, arbitrary-precision). If you change `return 100` to `return 101`, `pleb check` and `pleb test` fail immediately before the program runs.
+
+## Everyday examples
+
+### Bounds and idempotence
+
+Percentage clamping should stay within `0..100`, and clamping twice should do nothing extra:
 
 ```pleb
-func clamp_exp(x: int, lo: int, hi: int) int {
-    if lo > hi { return lo }
-    if x < lo { return lo }
-    if x > hi { return hi }
-    return x
+func clamp_percent(p: int) int {
+    if p < 0 { return 0 }
+    if p > 100 { return 100 }
+    return p
 }
 
-law clamp_exp_in_bounds {
-    for x: int, lo: int, hi: int: if lo <= hi {
-        clamp_exp(x, lo, hi) >= lo && clamp_exp(x, lo, hi) <= hi
+law clamp_percent_in_range(p: int) {
+    clamp_percent(p) >= 0 && clamp_percent(p) <= 100
+}
+
+law clamp_percent_idempotent(p: int) {
+    clamp_percent(clamp_percent(p)) == clamp_percent(p)
+}
+```
+
+Configurable bounds work the same way — here, clamping a request timeout between `min_ms` and `max_ms`:
+
+```pleb
+func clamp_timeout(ms: int, min_ms: int, max_ms: int) int {
+    if min_ms > max_ms { return min_ms }
+    if ms < min_ms { return min_ms }
+    if ms > max_ms { return max_ms }
+    return ms
+}
+
+law timeout_stays_in_bounds(ms: int, min_ms: int, max_ms: int) {
+    if min_ms <= max_ms {
+        clamp_timeout(ms, min_ms, max_ms) >= min_ms && clamp_timeout(ms, min_ms, max_ms) <= max_ms
     } else {
         true
     }
 }
-proof {
-    case lo <= hi {
-        case x < lo {
-            done
-        }
-        case x >= lo {
-            case x > hi {
-                done
-            }
-            case x <= hi {
-                done
-            }
-        }
-    }
-    case lo > hi {
-        done
-    }
-}
 ```
 
-Run `pleb test` on a `*_test.pleb` file to check both `PROVED` laws and `PASS`/`FAIL` runtime `test_*` functions in a single unified summary:
+### Permissions (RBAC)
 
-```text
-PROVED  clamp_stays_in_bounds
-PASS    test_clamp_integration
-1 laws proved, 1 passed, 0 failed
-```
-
-### How to read that in 5 seconds
-- **`for x: int, lo: int, hi: int:`** — holds for *every* arbitrary-precision integer (not just 64-bit, not just sample test cases).
-- **`case ... { ... }`** — splits the proof into exhaustive sub-cases. Every branch must close with `done` (otherwise `E204: open branch`).
-- **`done`** — instructs Pleb's symbolic reducer to unfold function definitions, simplify arithmetic/booleans under the branch's known facts, and verify the goal reduces to `true`.
-
----
-
-## 3. Every Proof Tactic
-
-Pleb's proof language is intentionally tiny — five moves cover all 376 laws across `std/*`, MVS package resolution, and the flagship apps.
-
-### 3.1 `done` — Direct Reduction & Algebraic Normalization
-For concrete identities, algebraic equalities (`x + y == y + x`), and short-circuiting safety guards (`x == 0 || 1 / x == 1 / x`), `done` alone closes the law:
+Express access rules directly against your `choice` type so a future role or permission edit cannot silently widen access:
 
 ```pleb
-func add_score(score: int, delta: int) int {
-    if delta <= 0 { return score }
-    return score + delta
+choice Role {
+    viewer,
+    editor,
+    admin,
 }
 
-law score_additive_zero {
-    for s: int: add_score(s, 0) == s
-}
-proof {
-    done
+func can_read(r: Role) bool {
+    return case r {
+        viewer => true,
+        editor => true,
+        admin => true,
+    }
 }
 
-law safe_division_guard {
-    for x: int: (x == 0 || 1 / x == 1 / x) == true
+func can_delete(r: Role) bool {
+    return case r {
+        viewer => false,
+        editor => false,
+        admin => true,
+    }
 }
-proof {
-    done
+
+law only_admins_delete(r: Role) {
+    if can_delete(r) { r == Role.admin } else { true }
+}
+
+law delete_implies_read(r: Role) {
+    if can_delete(r) { can_read(r) } else { true }
 }
 ```
 
-### 3.2 `case <pred> { ... }` — Boolean & Inequality Splits
-When a function branches on `if`, mirror its branch condition with complementary `case` blocks:
+### State machines
+
+Lock down invalid transitions — for example, once an order ships, cancelling leaves it shipped:
 
 ```pleb
-func max_int(a: int, b: int) int {
-    return if a >= b { a } else { b }
+choice OrderState {
+    pending,
+    paid,
+    shipped,
+    cancelled,
 }
 
-law max_int_commutes {
-    for a: int, b: int: max_int(a, b) == max_int(b, a)
+func cancel_order(s: OrderState) OrderState {
+    return case s {
+        pending => OrderState.cancelled,
+        paid => OrderState.cancelled,
+        shipped => OrderState.shipped,
+        cancelled => OrderState.cancelled,
+    }
 }
-proof {
-    case a >= b {
-        case b >= a {
-            done
-        }
-        case b < a {
-            done
-        }
-    }
-    case a < b {
-        done
-    }
+
+law shipped_cannot_be_cancelled(s: OrderState) {
+    if s == OrderState.shipped { cancel_order(s) == OrderState.shipped } else { true }
 }
 ```
 
-> **Tip (Guard-Shape Matching):** Match the exact comparison shape used in the function (`< 1` vs. `>= 1`, not `<= 0` vs. `>= 1`) so the symbolic reducer immediately fires the matching `if` branch.
+### Rate limiting and admission control
 
-### 3.3 `cases <val> { ... }` — Structural Case Analysis (`choice`, `bool`, `opt<T>`)
-Use `cases` to split exhaustively over every variant of a `choice` (sum type):
+Verify that refilling a token bucket never exceeds capacity and ignores negative refill amounts:
+
+```pleb
+func refill(tokens: int, added: int, cap: int) int {
+    if cap < 1 { return 0 }
+    if added < 0 { return tokens }
+    if tokens + added > cap { return cap }
+    return tokens + added
+}
+
+law refill_respects_cap(tokens: int, added: int, cap: int) {
+    if cap >= 1 && tokens <= cap { refill(tokens, added, cap) <= cap } else { true }
+}
+
+law refill_ignores_negative_add(tokens: int, added: int, cap: int) {
+    if cap >= 1 && added < 0 { refill(tokens, added, cap) == tokens } else { true }
+}
+```
+
+Check admission gates against full queues and zero limits:
+
+```pleb
+func can_accept(active: int, limit: int) bool {
+    if limit < 1 { return false }
+    if active < 0 { return false }
+    return active < limit
+}
+
+law never_accept_when_full(active: int, limit: int) {
+    if active >= limit { !can_accept(active, limit) } else { true }
+}
+
+law never_accept_zero_limit(active: int) {
+    !can_accept(active, 0)
+}
+```
+
+### HTTP routes and status codes
+
+Keep route tables, status codes, and write classification consistent across every variant:
 
 ```pleb
 choice Route {
     health,
-    tasks,
+    list_users,
+    create_user,
     not_found,
 }
 
-func route_status(r: Route) int {
+func status_code(r: Route) int {
     return case r {
         health => 200,
-        tasks => 200,
+        list_users => 200,
+        create_user => 201,
         not_found => 404,
     }
 }
 
-law route_status_valid_http {
-    for r: Route: route_status(r) >= 200 && route_status(r) < 500
-}
-proof {
-    cases r {
-        case health {
-            done
-        }
-        case tasks {
-            done
-        }
-        case not_found {
-            done
-        }
+func is_write(r: Route) bool {
+    return case r {
+        create_user => true,
+        health => false,
+        list_users => false,
+        not_found => false,
     }
 }
+
+law status_codes_valid(r: Route) {
+    status_code(r) >= 200 && status_code(r) < 500
+}
+
+law writes_return_created(r: Route) {
+    if is_write(r) { status_code(r) == 201 } else { true }
+}
 ```
 
-### 3.4 `induct <val> { ... }` + `ih(...)` — Structural Induction (`list<T>`, `choice`, `int`)
-For lists, recursive `choice`s, or integers, `induct` gives you an inductive hypothesis `ih(smaller)` that can only be applied to structurally smaller terms (`E201` rejects non-decreasing applications):
+### Plan entitlements
+
+Ensure every billing plan has positive seat capacity and gated features require the right tier:
 
 ```pleb
-law list_length_additive {
-    for xs: list<int>, ys: list<int>: (xs + ys).len() == xs.len() + ys.len()
+choice Plan {
+    free,
+    pro,
+    enterprise,
 }
-proof {
-    induct xs {
-        case nil {
-            done
-        }
-        case cons(head, tail) {
-            ih(tail)
-            done
-        }
+
+func max_seats(p: Plan) int {
+    return case p {
+        free => 3,
+        pro => 25,
+        enterprise => 500,
     }
 }
-```
 
-Induction also works on recursive `choice` types (`cases` without recursion, `induct` with `ih(child)`) and on `int` (`case zero`, `case positive(pred)`, `case negative(pred)`):
-
-```pleb
-choice Chain {
-    end,
-    link(Chain),
-}
-
-law chain_reflexive {
-    for c: Chain: c == c
-}
-proof {
-    induct c {
-        case end {
-            done
-        }
-        case link(prev) {
-            ih(prev)
-            done
-        }
+func allows_sso(p: Plan) bool {
+    return case p {
+        free => false,
+        pro => false,
+        enterprise => true,
     }
 }
+
+law every_plan_has_seats(p: Plan) {
+    max_seats(p) >= 1
+}
+
+law sso_requires_enterprise(p: Plan) {
+    if allows_sso(p) { p == Plan.enterprise } else { true }
+}
 ```
 
-### 3.5 Calling Previously Proved Lemmas
-Any `law` proved earlier in the module can be invoked inside a later `proof` by name to introduce its equality into the current branch:
+### Safe division guards
+
+Confirm fallback behavior when dividing by zero or negative counts:
 
 ```pleb
-law add_comm {
-    for x: int, y: int: x + y == y + x
-}
-proof {
-    done
+func avg_or_zero(total: int, count: int) int {
+    if count <= 0 { return 0 }
+    return total / count
 }
 
-law plus_one_comm {
-    for n: int: n + 1 == 1 + n
-}
-proof {
-    add_comm(n, 1)
-    done
+law avg_zero_when_empty(total: int) {
+    avg_or_zero(total, 0) == 0
 }
 ```
 
----
+## Laws vs. `func test_*`
 
-### 3.6 `auto` (and elided `proof`) — Bounded Guard-Splitting Synthesis
-Omit `proof { ... }` altogether or write `proof { auto }` for laws that close by direct reduction, `bool`/`choice` `cases`, or `if`-guard splitting. The synthesizer is strictly S3-bounded and emits the **exact same elementary `case`/`cases`/`done` proof certificate** — so Lean `4.34.0` (`KernelCheck.lean`) verifies it with zero expansion of the trusted kernel:
+Laws cover the **pure, loop-free** core of a module so checking stays fast and always terminates:
 
-```pleb
-func abs_i(x: int) int {
-    if x < 0 { return 0 - x }
-    return x
-}
-
-law abs_i_spec(x: int) {
-    if x < 0 { abs_i(x) == 0 - x } else { abs_i(x) == x }
-}
-proof {
-    auto
-}
-```
-
-> **Note:** An explicit empty `proof {}` is still rejected with `E204` (`proof branch has no closing step`). Use `proof { auto }` or omit the `proof` block when you want automatic synthesis.
-
-## 4. Laws vs. Tests: The "Functional Core, Imperative Shell" Pattern
-
-Pleb's proof kernel deliberately restricts laws to the **pure, loop-free fragment** so proof checking is always decidable (`S3`) and fast:
-
-| What works in `law` / `proof` | What belongs in `pleb test` |
+| Good fit for `law` | Good fit for `func test_*` |
 |---|---|
 | Pure functions without `for` loops | Functions with `for` loops (`E209`) |
-| `int`, `bool`, `str`, `list<T>`, `opt<T>`, tuples, `choice`, `struct` | `map<K, V>` (`E208`), `float`, channels/threads |
-| Universal domain invariants (routing, rate-limiting, bounds, collision, version ordering, bit/header math) | Side effects: sockets, files, X11, timers, RFC/NIST crypto byte vectors, integration & soak tests |
+| `int`, `bool`, `str`, `list<T>`, `opt<T>`, tuples, `choice`, `struct` | `map<K, V>` (`E208`), `float`, channels, threads |
+| Bounds, permissions, state transitions, rate limits, route tables | Sockets, files, timers, crypto byte vectors, integration tests |
 
-**Best practice — split every real module in two:**
-1. **Pure core (`*_laws.pleb` or pure helpers):** Put every decision rule, bounds check, state transition, header validator, and invariant in small loop-free functions with `law` / `proof` blocks right beside them.
-   - See `examples/web-server/router_laws.pleb` & `limiter_laws.pleb` (`12` Lean-replayed laws).
-   - See `examples/2d-game/physics_laws.pleb` & `grid_laws.pleb` (`15` Lean-replayed laws, including 8-variable universal `aabb_overlap_symmetric`).
-   - See `hardening/mvs_laws.pleb` (`12` Lean-replayed Minimal Version Selection laws).
-   - See `std/compress/zlib.pleb` (`19` Lean-replayed RFC 1950/1951 header & bit invariants).
-2. **Thin imperative shell (`main.pleb`):** Calls those verified pure functions inside `for` loops, socket handlers, or game loops, and verifies end-to-end behavior with `pleb test`.
+In practice, keep decision logic (clamping, permissions, validation, routing) in small pure helper functions with `law` checks beside them, and test the loop-heavy or I/O shell with `func test_*`.
 
----
+## When the compiler asks for a proof
 
-## 5. Exporting Certificates & Lean `4.34.0` Replay
-
-You don't have to trust Pleb's compiler to trust your laws:
-
-```sh
-# 1. Check code and print proof certificates to stdout
-pleb check --certificates my_laws.pleb
-
-# 2. Replay certificates in Lean 4.34.0 (from the Pleb repo)
-python3 hardening/emit-certificates.py "$(which pleb)" /tmp/certs
-sh hardening/replay-certificates.sh /tmp/certs
-```
-
-`replay-certificates.sh` compiles `KernelRules.lean`, runs `KernelCheck.lean` over every `.cert` file, and asserts that `KernelRules.checkLaws_sound` depends **only** on `[propext, Classical.choice, Quot.sound]`.
-
----
-
-## 6. Proof Error Reference (`E201`–`E209`)
-
-| Code | Meaning | Fix |
-|---|---|---|
-| `E201` | Non-decreasing induction (`ih` called on non-smaller term) | Apply `ih(...)` strictly to a sub-term bound by `case cons(_, tail)` or `case positive(pred)` |
-| `E202` | Undefined symbol in proof | Define the function or prove the lemma earlier in the file |
-| `E203` | Proof reduction exceeded finite budget (`S3`) | Split into smaller helper lemmas or add an intermediate `case` split |
-| `E204` | Open branch (cases are not exhaustive or missing `done`) | Cover the missing complement case (e.g. `a < b` alongside `a >= b`) and end each branch with `done` |
-| `E205` | Mismatched goal (reduced to `false` or distinct term) | Check the law statement or function logic — the invariant may genuinely be false |
-| `E206` | Law/binder mismatch (e.g. case binder shadows a `const`) | Rename the binder or instantiate the lemma with matching argument types |
-| `E207` | Circular proof | Break the cycle with an earlier base lemma |
-| `E208` | Law over partial/unsupported construct (e.g. unguarded `1/0`, `map`) | Guard divisors (`x == 0 \|\| ...`) or factor out pure core helpers |
-| `E209` | Law references a function containing a `for` loop | Factor loop-free step/invariant logic into a pure helper function and test the loop shell |
+For most bounds, branch, and `choice` rules like the ones above, you never need to write a proof. If you write a law that needs structural induction over a `list<T>`, lemma reuse, or a manual case split, the compiler reports `E204` and you can opt into explicit proof steps or certificate replay — see [Proofs](PROOFS.md).

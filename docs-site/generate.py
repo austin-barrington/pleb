@@ -89,8 +89,29 @@ def md_to_html(md_text: str) -> str:
             in_table = False
 
     def inline_fmt(s: str) -> str:
+        doc_link_map = {
+            "QUICKSTART.md": "../quickstart/index.html",
+            "GUIDE.md": "../guide/index.html",
+            "LAWS.md": "../laws/index.html",
+            "PROOFS.md": "../proofs/index.html",
+            "STD.md": "../../pkg/index.html",
+            "ERRORS.md": "../errors/index.html",
+            "SPEC.md": "../spec/index.html",
+            "GRAMMAR.md": "../spec/index.html",
+            "FMT.md": "../spec/index.html",
+            "/llm/lang-brief.md": "../../llm/lang-brief.md",
+        }
+
+        def replace_link(m: re.Match) -> str:
+            label, url = m.group(1), m.group(2)
+            if url.startswith("https://"):
+                return f'<a href="{url}">{label}</a>'
+            if url in doc_link_map:
+                return f'<a href="{doc_link_map[url]}">{label}</a>'
+            return m.group(0)
+
         esc = html.escape(s)
-        esc = re.sub(r"\[([^\]]+)\]\((https://[^)\s]+)\)", r'<a href="\2">\1</a>', esc)
+        esc = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", replace_link, esc)
         esc = re.sub(r"`([^`]+)`", r"<code>\1</code>", esc)
         esc = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", esc)
         esc = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", esc)
@@ -526,7 +547,7 @@ def main() -> int:
 
     if out.exists():
         shutil.rmtree(out)
-    for sub in ("docs", "docs/quickstart", "docs/guide", "docs/laws", "docs/spec", "docs/errors", "docs/benchmarks", "pkg", "llm", "llm/pkg"):
+    for sub in ("docs", "docs/quickstart", "docs/guide", "docs/laws", "docs/proofs", "docs/spec", "docs/errors", "docs/benchmarks", "pkg", "llm", "llm/pkg"):
         (out / sub).mkdir(parents=True, exist_ok=True)
 
     total_laws = sum(len(m["laws"]) for m in modules)
@@ -556,7 +577,8 @@ func main() err {{
     <li><a href="https://play.pleblang.org">Playground</a>: run, format, check, and prove laws in the browser</li>
     <li><a href="{{rel}}docs/quickstart/index.html">Quickstart</a>: install, first law, errors, and build</li>
     <li><a href="{{rel}}docs/guide/index.html">Language Guide</a>: types, ownership, errors, laws, concurrency, modules</li>
-    <li><a href="{{rel}}docs/laws/index.html">Laws &amp; Proofs</a>: law syntax, tactics, and Lean 4.34.0 replay</li>
+    <li><a href="{{rel}}docs/laws/index.html">Laws</a>: compile-time invariants checked across all inputs</li>
+    <li><a href="{{rel}}docs/proofs/index.html">Proofs (advanced)</a>: explicit proof tactics, induction, and Lean 4.34.0 certificate replay</li>
     <li><a href="{{rel}}pkg/index.html">Packages (/pkg/)</a>: 59 standard library modules</li>
     <li><a href="{{rel}}docs/errors/index.html">Errors</a>: {len(errors_list)} error and warning codes (E001–E306, W101–W105)</li>
     <li><a href="{{rel}}docs/spec/index.html">Spec, Grammar &amp; Format</a>: S1–S7</li>
@@ -576,8 +598,12 @@ func main() err {{
     (out / "docs" / "guide" / "index.html").write_text(page_shell("Language Guide", "../../", guide_html, "guide"), encoding="utf-8")
 
     laws_path = ROOT / "guide" / "LAWS.md"
-    laws_html = '<div class="container">' + md_to_html(laws_path.read_text(encoding="utf-8") if laws_path.exists() else "# Laws & Proofs") + "</div>"
-    (out / "docs" / "laws" / "index.html").write_text(page_shell("Laws & Proofs", "../../", laws_html, "laws"), encoding="utf-8")
+    laws_html = '<div class="container">' + md_to_html(laws_path.read_text(encoding="utf-8") if laws_path.exists() else "# Laws") + "</div>"
+    (out / "docs" / "laws" / "index.html").write_text(page_shell("Laws", "../../", laws_html, "laws"), encoding="utf-8")
+
+    proofs_path = ROOT / "guide" / "PROOFS.md"
+    proofs_html = '<div class="container">' + md_to_html(proofs_path.read_text(encoding="utf-8") if proofs_path.exists() else "# Proofs") + "</div>"
+    (out / "docs" / "proofs" / "index.html").write_text(page_shell("Proofs", "../../", proofs_html, "laws"), encoding="utf-8")
 
     spec_parts = []
     for fname in ("SPEC.md", "GRAMMAR.md", "FMT.md"):
