@@ -4,7 +4,7 @@
     python3 docs-site/generate.py [--pleb /path/to/pleb] [--out docs-site/dist]
 
 Generates:
-  Human site (Laurel & Basalt olive-led dark theme):
+  Human site (dual Vellum & Laurel light default + Laurel & Basalt dark theme):
     /index.html, /docs/index.html     - Language hub, Getting Started, Guide, Soundness & Benchmarks
     /docs/errors/index.html           - Interactive searchable error/warning matrix (E001-E306, W101-W105)
     /docs/quickstart/index.html       - Rendered QUICKSTART.md
@@ -158,11 +158,19 @@ def md_to_html(md_text: str) -> str:
 
 CSS = """
 :root {
+  color-scheme: light;
+  --bg: #fdf7ef; --bg-panel: #f5ede2; --bg-code: #efe5d8;
+  --border: #ddd2c4; --text: #2e2d2b; --muted: #66635d;
+  --accent: #565c2e; --accent-soft: #e9eed8; --accent-fg: #fdf7ef;
+  --law: #6d5685; --law-soft: #ece4f3; --law-border: #cbbcd9;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
   --bg: #161715; --bg-panel: #1f201d; --bg-code: #272924;
   --border: #373932; --text: #f3efe6; --muted: #a4a69d;
-  --accent: #b5bf72; --accent-soft: #2a2e1e;
+  --accent: #b5bf72; --accent-soft: #2a2e1e; --accent-fg: #161715;
   --law: #b59dce; --law-soft: #2d2635; --law-border: #4f4060;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.6 system-ui, -apple-system, sans-serif; }
@@ -176,6 +184,8 @@ header.topbar nav a:hover { color: var(--text); text-decoration: none; }
 header.topbar .spacer { flex: 1; }
 header.topbar input.search { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; width: 240px; }
 header.topbar input.search:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+.theme-btn { background: var(--bg); color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; font-size: 13px; cursor: pointer; white-space: nowrap; }
+.theme-btn:hover { color: var(--text); border-color: var(--accent); }
 .layout-3col { display: grid; grid-template-columns: 260px minmax(0, 1fr) 230px; min-height: calc(100vh - 53px); }
 .sidebar-left { background: var(--bg-panel); border-right: 1px solid var(--border); padding: 16px; overflow-y: auto; max-height: calc(100vh - 53px); position: sticky; top: 53px; }
 .sidebar-right { border-left: 1px solid var(--border); padding: 16px; overflow-y: auto; max-height: calc(100vh - 53px); position: sticky; top: 53px; font-size: 13px; }
@@ -217,6 +227,20 @@ function filterItems(inputId, selector) {
     el.style.display = (!q || hay.indexOf(q) >= 0) ? "" : "none";
   });
 }
+(function() {
+  var btn = document.getElementById("theme-toggle");
+  if (!btn) return;
+  function sync() {
+    btn.textContent = document.documentElement.dataset.theme === "dark" ? "Light" : "Dark";
+  }
+  sync();
+  btn.addEventListener("click", function() {
+    var next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem("pleb-theme", next); } catch (e) {}
+    sync();
+  });
+})();
 """
 
 
@@ -232,6 +256,7 @@ def page_shell(title: str, root_rel: str, body: str, active_nav: str = "") -> st
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{html.escape(title)} — Pleb</title>
 <style>{CSS}</style>
+<script>(function(){{try{{if(localStorage.getItem("pleb-theme")==="dark")document.documentElement.dataset.theme="dark";}}catch(e){{}}}})();</script>
 </head>
 <body>
 <header class="topbar">
@@ -251,6 +276,7 @@ def page_shell(title: str, root_rel: str, body: str, active_nav: str = "") -> st
   </nav>
   <span class="spacer"></span>
   <input id="quick-search" class="search" type="search" placeholder="Search (press /)..." oninput="filterItems('quick-search', '.searchable')">
+  <button id="theme-toggle" class="theme-btn" type="button" aria-label="Toggle color theme">Dark</button>
 </header>
 {body}
 <script>{SEARCH_JS}</script>
