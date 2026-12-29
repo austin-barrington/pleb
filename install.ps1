@@ -1,7 +1,7 @@
 # Install a prebuilt Pleb compiler release for Windows x86-64 with SHA-256 verification.
 #
 #   irm https://pleblang.org/install.ps1 | iex
-#   $env:PLEB_VERSION = 'v1.0.0'; irm https://pleblang.org/install.ps1 | iex
+#   $env:PLEB_VERSION = 'v0.9.0'; irm https://pleblang.org/install.ps1 | iex
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 

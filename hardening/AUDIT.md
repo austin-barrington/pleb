@@ -2,9 +2,9 @@
 
 This guide documents the formal verification perimeter of the self-hosted Pleb compiler: what is claimed, what proves each claim, what is trusted, and where the formal proofs stop. The gaps listed in [Where the proofs stop](#where-the-proofs-stop) are the primary places for independent reviewers to inspect.
 
-## Current `v1.0` Verification Summary (`v1.0.0-rc.3`)
+## Current `v0.9` Verification Summary
 
-Originally written at the `r10-audit-1` milestone and updated through `R11` and `v1.0`:
+Originally written at the `r10-audit-1` milestone and updated through `R11` and `v0.9`:
 
 - **Lean `4.34.0` + Bend compiler soundness theorems:** **77/77** Lean theorems verified mechanically to depend strictly on `[propext, Classical.choice, Quot.sound]` ([check-proofs.sh](check-proofs.sh)), plus **7/7** Bend dual checks.
 - **Lean `4.34.0` law certificate replay:** **387/387** accepted laws across **81** certificates replayed from scratch by [KernelCheck.lean](proofs/KernelCheck.lean) (`50` invalid proofs rejected with zero certificate; **3/3** broken-kernel mutations caught by [test-broken-kernel.py](test-broken-kernel.py)).
@@ -56,7 +56,7 @@ Every capped loop in `ownership.pleb`, `control.pleb` and `proofs.pleb` reports 
 
 ## What is trusted
 
-- **Lean 4.34.0 and its kernel.** Every Lean file sets `warningAsError`, so a `sorry` fails the check. The main theorems are followed by `#print axioms`, which lists only a subset of `propext`, `Classical.choice` and `Quot.sound`. Both `replay-certificates.sh` and [check-proofs.sh](check-proofs.sh) mechanically assert every `#print axioms` output uses only those axioms (**77 theorems** verified across all 16 Lean proof files in `v1.0`).
+- **Lean 4.34.0 and its kernel.** Every Lean file sets `warningAsError`, so a `sorry` fails the check. The main theorems are followed by `#print axioms`, which lists only a subset of `propext`, `Classical.choice` and `Quot.sound`. Both `replay-certificates.sh` and [check-proofs.sh](check-proofs.sh) mechanically assert every `#print axioms` output uses only those axioms (**77 theorems** verified across all 16 Lean proof files in `v0.9`).
 - **Bend**, pinned at `6180be5b`, for the restated checks. It runs on Bun 1.3.3 and checks its proofs with Lean.
 - **The models' fidelity to the code.** A theorem is only as good as its model's match with the Pleb source. The models cite the lines they follow, but nothing checks the match mechanically. **This is the main thing to audit.**
 - **`build` in KernelCheck.lean**, which reads a certificate into the Lean syntax. Where it is unsure, it fails rather than guessing, and a failed reading rejects the law. A wrong reading could still make Lean check a different law from the one the source states.
@@ -68,7 +68,7 @@ Every capped loop in `ownership.pleb`, `control.pleb` and `proofs.pleb` reports 
 These are known and are the priority for review.
 
 **S1**
-1. **Checker-to-storage seam (`S1Composition.lean`) vs. unmodelled lowering:** In `R11`/`v1.0`, [S1Composition.lean](proofs/S1Composition.lean) formally joins `OwnershipLowering.lowered_runs_walk`, `OwnershipWorklist.analyze_sound`, `ChannelSafety.channel_paths_safe`, and `NativeStorage` (`s1_end_to_end_sound`, plus `packed_list_no_ref` for packed `list<byte>`). However, the concrete lowering in `compiler/ir.pleb` from AST to IR and machine emission in `compiler/emit.pleb` / `compiler/emit_a64.pleb` remain audited by tests, differential oracle, and `checked_storage = 1` rather than Lean proofs.
+1. **Checker-to-storage seam (`S1Composition.lean`) vs. unmodelled lowering:** In `R11`/`v0.9`, [S1Composition.lean](proofs/S1Composition.lean) formally joins `OwnershipLowering.lowered_runs_walk`, `OwnershipWorklist.analyze_sound`, `ChannelSafety.channel_paths_safe`, and `NativeStorage` (`s1_end_to_end_sound`, plus `packed_list_no_ref` for packed `list<byte>`). However, the concrete lowering in `compiler/ir.pleb` from AST to IR and machine emission in `compiler/emit.pleb` / `compiler/emit_a64.pleb` remain audited by tests, differential oracle, and `checked_storage = 1` rather than Lean proofs.
 2. **The IR and x86 emission are not modelled.** NativeStorage models the IR operations. The lowering in `compiler/ir.pleb` from source to IR, and `compiler/emit.pleb` from IR to x86-64, are evidenced by tests and the checking build, not proofs.
 3. **The type checker is not modelled.** The ownership proofs rely on type distinctions (for example, `&T` and `&mut T` differ, E001). KernelRules leaves type checks out because they only reject, but it assumes the goal is well typed.
 4. **Channel operations are `nop`** in OwnershipLowering.

@@ -119,7 +119,7 @@ Linux x86-64 and Linux ARM64 (`linux-aarch64`) builds (as well as Windows PE32+ 
 
 ## Historical action backend notes (retired in Phase 6)
 
-*Historical record:* Early R10 builds used an action-table backend (`compiler/lower.pleb`, `compiler/runtime_entry.pleb`, `compiler/runtime_string.pleb`) before all five `v1.0` targets (`linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `macos-aarch64`, `macos-x86_64`) migrated to the unified per-function backend (`compiler/ir.pleb`, `compiler/emit.pleb`, `compiler/emit_a64.pleb`). The historical regression coverage referenced below remains active in [compiler/check-native.sh](../compiler/check-native.sh) and [tests/corpus/ownership.pleb.txt](../tests/corpus/ownership.pleb.txt) against [SPEC.md](../SPEC.md).
+*Historical record:* Early R10 builds used an action-table backend (`compiler/lower.pleb`, `compiler/runtime_entry.pleb`, `compiler/runtime_string.pleb`) before all five targets (`linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `macos-aarch64`, `macos-x86_64`) migrated to the unified per-function backend (`compiler/ir.pleb`, `compiler/emit.pleb`, `compiler/emit_a64.pleb`). The historical regression coverage referenced below remains active in [compiler/check-native.sh](../compiler/check-native.sh) and [tests/corpus/ownership.pleb.txt](../tests/corpus/ownership.pleb.txt) against [SPEC.md](../SPEC.md).
 
 ## Proof models
 

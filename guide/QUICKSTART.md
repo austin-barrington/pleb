@@ -22,7 +22,7 @@ Verify the binary:
 pleb --version
 ```
 
-Both installers verify `SHA256SUMS` before placing the executable. Release archives are on [GitHub Releases](https://github.com/pleblang/pleb/releases). `v1.0` supports `linux-x86_64` and `windows-x86_64`; `linux-aarch64` and macOS targets are planned for `v1.1`.
+Both installers verify `SHA256SUMS` before placing the executable. Release archives are on [GitHub Releases](https://github.com/pleblang/pleb/releases). `v0.9` supports `linux-x86_64` and `windows-x86_64`; `linux-aarch64` and macOS targets are planned for `v1.0`.
 
 ## 2. Create a project
 

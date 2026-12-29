@@ -1,4 +1,4 @@
-# Pleb `v1.0` Benchmarks & Safety-vs.-Speed Ablation (`linux-x86_64`)
+# Pleb `v0.9` Benchmarks & Safety-vs.-Speed Ablation (`linux-x86_64`)
 
 Reproducible measurements from `hardening/bench.py --suite full --samples 5` and `hardening/safety-vs-speed.py --samples 5`.
 
@@ -7,7 +7,7 @@ Reproducible measurements from `hardening/bench.py --suite full --samples 5` and
 - **CPU:** AMD Ryzen 7 3700X (8 cores / 16 threads, `x86_64`)
 - **Memory & OS:** 23 GiB RAM, Linux `6.18.58.1-microsoft-standard-WSL2` (native `tmpfs`/`ext4` working tree)
 - **Compilers & Flags:**
-  - **Pleb:** `pleb v1.0.0-rc.3` (`pleb build -O2`, warm `PLEB_CACHE_DIR`, static zero-libc ELF64)
+  - **Pleb:** `pleb v0.9.0` (`pleb build -O2`, warm `PLEB_CACHE_DIR`, static zero-libc ELF64)
   - **C:** `gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0` (`gcc -O2`, dynamically linked against `glibc`)
   - **Rust:** `rustc 1.90.0` (`rustc -C opt-level=2`)
   - **Go:** `go1.27.5 linux/amd64` (`go build`, warm `GOCACHE`)
@@ -61,11 +61,11 @@ Reproducible measurements from `hardening/bench.py --suite full --samples 5` and
 - **Self-host compiler rebuild (`Stage 2 -> Stage 3`, `80.5k` LOC compiler + `13.6k` LOC `std/*`):** `42.9 s` (`423–450 MiB` peak RSS, `21.2 MB` static binary, byte-for-byte reproducible).
 - **6-module incremental rebuild (`scripts/check-opt-parity.py`):** **`25.8 – 28.0 ms` median**, SHA-256 byte-identical to `--no-cache` cold builds.
 
-### Where Pleb Wins vs. Where `v1.0` Trades Raw Throughput for Simplicity
+### Where Pleb Wins vs. Where `v0.9` Trades Raw Throughput for Simplicity
 
 - **Wins today:** Direct native ELF emission without LLVM or an external linker compiles **`1.4×–8×` faster** than `go build`, `gcc -O2`, and `rustc`; zero-libc static binaries use **`0.4–1.2 MiB` peak RSS** (`312–685 KB` on disk); and scalar `i64`/`f64` loops plus packed `list<byte>` (`squares`, `filter`, `nbody`, `sha256_throughput`) match C/Rust/Go speed.
-- **Current `v1.0` gaps (and why):**
-  1. **`json_roundtrip` (`85.6 ms` vs. Go `6.2 ms`) & `map_churn` (`14.3 ms` vs. Go `4.6 ms`):** In `v1.0`, `list<T>` (for `T != byte`), `map<K, V>`, and `choice json` store uniform 16-byte `(tag, payload)` value cells with copy-on-write reference counting. Unboxed numeric/struct containers are scheduled for `v1.1`.
+- **Current `v0.9` gaps (and why):**
+  1. **`json_roundtrip` (`85.6 ms` vs. Go `6.2 ms`) & `map_churn` (`14.3 ms` vs. Go `4.6 ms`):** In `v0.9`, `list<T>` (for `T != byte`), `map<K, V>`, and `choice json` store uniform 16-byte `(tag, payload)` value cells with copy-on-write reference counting. Unboxed numeric/struct containers are scheduled for `v1.0`.
   2. **`zlib_decompress` (`66.7 ms` vs. Go `8.2 ms` / Rust `4.4 ms`):** `std/compress/flate` is written in 100% safe, bounds-checked pure Pleb (`19` Lean-replayed laws, zero `unsafe`, zero SIMD/C intrinsics), accelerated `4.83×` by `-O2` static RC elision over packed `list<byte>`.
   3. **`channel_pool` (`28.0 ms` vs. Rust `12.8 ms` / Go `3.1 ms`):** `std/sync` spawns 1:1 OS threads via `clone` + `futex` channels rather than a user-space M:N green-thread scheduler.
 

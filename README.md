@@ -71,8 +71,8 @@ pleb fmt clamp.pleb
 
 | Release | Targets | Notes |
 | --- | --- | --- |
-| `v1.0` | `linux-x86_64`, `windows-x86_64` | Native self-hosted builds, `std/os`, `std/net` (Linux syscalls / Winsock2), `std/net/http`, `std/crypto/tls`, `std/task`, `pleb test`. Linux-only `epoll`, Unix sockets, and X11 `window` return unsupported errors on Windows until `v1.1`. |
-| `v1.1` (planned) | `linux-aarch64`, `macos-aarch64`, `macos-x86_64` | Cross-emitters exist today and pass binary-format checks, but these targets are not yet Tier 1. |
+| `v0.9` | `linux-x86_64`, `windows-x86_64` | Native self-hosted builds, `std/os`, `std/net` (Linux syscalls / Winsock2), `std/net/http`, `std/crypto/tls`, `std/task`, `pleb test`. Linux-only `epoll`, Unix sockets, and X11 `window` return unsupported errors on Windows until `v1.0`. |
+| `v1.0` (planned) | `linux-aarch64`, `macos-aarch64`, `macos-x86_64` | Cross-emitters exist today and pass binary-format checks, but these targets are not yet Tier 1. |
 
 ## Standard library and tooling
 
@@ -97,7 +97,7 @@ For editors and automation, the compiler includes `pleb lsp` over stdio, `--form
 ## Docs and related repos
 
 - Guides: [guide/QUICKSTART.md](guide/QUICKSTART.md), [guide/GUIDE.md](guide/GUIDE.md), [guide/STD.md](guide/STD.md), [guide/LAWS.md](guide/LAWS.md), [guide/ERRORS.md](guide/ERRORS.md), [guide/FMT.md](guide/FMT.md)
-- Specification: [SPEC.md](SPEC.md), [GRAMMAR.md](GRAMMAR.md), [docs/V1.md](docs/V1.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), [hardening/AUDIT.md](hardening/AUDIT.md)
+- Specification: [SPEC.md](SPEC.md), [GRAMMAR.md](GRAMMAR.md), [docs/RELEASE.md](docs/RELEASE.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), [hardening/AUDIT.md](hardening/AUDIT.md)
 - Tooling: [`tree-sitter-pleb`](https://github.com/pleblang/tree-sitter-pleb), [`pleb-vscode`](https://github.com/pleblang/pleb-vscode), [`pleb-mcp`](https://github.com/pleblang/pleb-mcp)
 - Contributing & security: [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [GitHub Discussions](https://github.com/pleblang/pleb/discussions)
 
