@@ -4,38 +4,91 @@ Unit tests check the inputs you write down. A `law` states a rule that holds for
 
 Most everyday rules need no proof syntax at all: write the rule like a small parameterized test, and run `pleb test`.
 
-## Unit test vs. law
+## Writing your first law
 
-A unit test checks a few sample inputs:
+Suppose Rome passes a simple bread rule: anyone carrying `20` denarii or less gets free bread (`0`); everyone else pays `2`.
+
+### 1. Start with a normal function and unit test
+
+Save this as `bread.pleb` — notice the classic `< 20` vs. `<= 20` bug hiding on line 2:
 
 ```pleb
-func clamp_page_size(requested: int) int {
-    if requested < 1 { return 1 }
-    if requested > 100 { return 100 }
-    return requested
+func bread_price(denarii: int) int {
+    if denarii < 20 { return 0 }
+    return 2
 }
 
-law page_size_always_safe(requested: int) {
-    clamp_page_size(requested) >= 1 && clamp_page_size(requested) <= 100
-}
-
-func test_page_size() err {
-    if clamp_page_size(0) != 1 { return error("expected 1") }
-    if clamp_page_size(25) != 25 { return error("expected 25") }
-    if clamp_page_size(500) != 100 { return error("expected 100") }
+func test_bread_price() err {
+    if bread_price(5) != 0 { return error("expected free bread") }
+    if bread_price(50) != 2 { return error("expected 2 denarii") }
     return noerr
 }
 ```
 
-Running `pleb test` checks both together:
+Both tests pass `pleb test bread.pleb`:
 
 ```text
-PROVED  page_size_always_safe
-PASS    test_page_size
-1 laws proved, 1 passed, 0 failed
+PASS  test_bread_price
+0 laws proved, 1 passed, 0 failed
 ```
 
-`PROVED` means the rule holds for *all* integers `requested` (negative, zero, huge, arbitrary-precision). If you change `return 100` to `return 101`, `pleb check` and `pleb test` fail immediately before the program runs.
+### 2. State the rule as a law
+
+Instead of guessing more test numbers, add the rule itself to `bread.pleb`:
+
+```text
+law free_bread_for_plebs(denarii: int) {
+    if denarii <= 20 { bread_price(denarii) == 0 } else { true }
+}
+```
+
+Now `pleb test bread.pleb` rejects the file before it can even run:
+
+```text
+bread.pleb:6:1: error E204: law free_bread_for_plebs has no proof (and could not be closed automatically)
+   |
+ 6 | law free_bread_for_plebs(denarii: int) {
+   | ^^^
+   = add a proof block following this law
+```
+
+When `denarii` is `20`, `denarii < 20` is false, so `bread_price(20)` returns `2` instead of `0`. The rule doesn't hold for every input.
+
+### 3. Fix the bug and run `pleb test`
+
+Change `< 20` to `<= 20` and keep the laws right next to the function (you can add a second sanity rule like `bread_never_negative` too):
+
+```pleb
+func bread_price(denarii: int) int {
+    if denarii <= 20 { return 0 }
+    return 2
+}
+
+law free_bread_for_plebs(denarii: int) {
+    if denarii <= 20 { bread_price(denarii) == 0 } else { true }
+}
+
+law bread_never_negative(denarii: int) {
+    bread_price(denarii) >= 0
+}
+
+func test_bread_price() err {
+    if bread_price(5) != 0 { return error("expected free bread") }
+    if bread_price(50) != 2 { return error("expected 2 denarii") }
+    return noerr
+}
+```
+
+Running `pleb test bread.pleb` now succeeds:
+
+```text
+PROVED  free_bread_for_plebs
+PROVED  bread_never_negative
+PASS    test_bread_price
+2 laws proved, 1 passed, 0 failed
+```
+
+`PROVED` means both rules hold for *every* integer (negative, `0`, `20`, millions) with zero runtime cost — and stay checked every time you run `pleb check` or `pleb test`.
 
 ## Everyday examples
 
