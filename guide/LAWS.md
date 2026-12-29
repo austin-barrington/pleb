@@ -1,94 +1,75 @@
 # Laws
 
-Unit tests check the inputs you write down. A `law` states a rule that holds for *every* possible input — every integer, every enum variant — and the compiler checks it at compile time with zero runtime overhead.
+If you've used property-based testing (`rapid` in Go, `proptest` in Rust, `Hypothesis` in Python), a Pleb `law` is the same idea — except instead of sampling random inputs at runtime, the compiler checks the rule for *every* possible input at compile time with zero runtime overhead.
 
 Most everyday rules need no proof syntax at all: write the rule like a small parameterized test, and run `pleb test`.
 
 ## Writing your first law
 
-Suppose Rome passes a simple bread rule: anyone carrying `20` denarii or less gets free bread (`0`); everyone else pays `2`.
+In Go with [`rapid`](https://pkg.go.dev/pgregory.net/rapid), a property test for sorting looks like this:
 
-### 1. Start with a normal function and unit test
+```go
+package rapid_test
 
-Save this as `bread.pleb` — notice the classic `< 20` vs. `<= 20` bug hiding on line 2:
+import (
+	"slices"
+	"testing"
+
+	"pgregory.net/rapid"
+)
+
+func TestSortStrings(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		s := rapid.SliceOf(rapid.String()).Draw(t, "s")
+		slices.Sort(s)
+		if !slices.IsSorted(s) {
+			t.Fatalf("unsorted after sort: %v", s)
+		}
+	})
+}
+```
+
+In Pleb, there are no generators or random seeds. Save two one-line laws — **sorting idempotence** (sorting twice equals sorting once) and a **commutative law** (`max_int` gives the same result regardless of argument order) — as `laws_demo.pleb`:
 
 ```pleb
-func bread_price(denarii: int) int {
-    if denarii < 20 { return 0 }
-    return 2
+law sort_is_idempotent(xs: list<int>) {
+    xs.sorted_ints().sorted_ints() == xs.sorted_ints()
 }
 
-func test_bread_price() err {
-    if bread_price(5) != 0 { return error("expected free bread") }
-    if bread_price(50) != 2 { return error("expected 2 denarii") }
+func max_int(a: int, b: int) int {
+    if a >= b { return a }
+    return b
+}
+
+law max_int_commutes(a: int, b: int) {
+    max_int(a, b) == max_int(b, a)
+}
+
+func test_max_int() err {
+    if max_int(3, 7) != 7 { return error("expected 7") }
+    if max_int(-2, -5) != -2 { return error("expected -2") }
     return noerr
 }
 ```
 
-Both tests pass `pleb test bread.pleb`:
+Run `pleb test laws_demo.pleb`:
 
 ```text
-PASS  test_bread_price
-0 laws proved, 1 passed, 0 failed
-```
-
-### 2. State the rule as a law
-
-Instead of guessing more test numbers, add the rule itself to `bread.pleb`:
-
-```text
-law free_bread_for_plebs(denarii: int) {
-    if denarii <= 20 { bread_price(denarii) == 0 } else { true }
-}
-```
-
-Now `pleb test bread.pleb` rejects the file before it can even run:
-
-```text
-bread.pleb:6:1: error E204: law free_bread_for_plebs has no proof (and could not be closed automatically)
-   |
- 6 | law free_bread_for_plebs(denarii: int) {
-   | ^^^
-   = add a proof block following this law
-```
-
-When `denarii` is `20`, `denarii < 20` is false, so `bread_price(20)` returns `2` instead of `0`. The rule doesn't hold for every input.
-
-### 3. Fix the bug and run `pleb test`
-
-Change `< 20` to `<= 20` and keep the laws right next to the function (you can add a second sanity rule like `bread_never_negative` too):
-
-```pleb
-func bread_price(denarii: int) int {
-    if denarii <= 20 { return 0 }
-    return 2
-}
-
-law free_bread_for_plebs(denarii: int) {
-    if denarii <= 20 { bread_price(denarii) == 0 } else { true }
-}
-
-law bread_never_negative(denarii: int) {
-    bread_price(denarii) >= 0
-}
-
-func test_bread_price() err {
-    if bread_price(5) != 0 { return error("expected free bread") }
-    if bread_price(50) != 2 { return error("expected 2 denarii") }
-    return noerr
-}
-```
-
-Running `pleb test bread.pleb` now succeeds:
-
-```text
-PROVED  free_bread_for_plebs
-PROVED  bread_never_negative
-PASS    test_bread_price
+PROVED  sort_is_idempotent
+PROVED  max_int_commutes
+PASS  test_max_int
 2 laws proved, 1 passed, 0 failed
 ```
 
-`PROVED` means both rules hold for *every* integer (negative, `0`, `20`, millions) with zero runtime cost — and stay checked every time you run `pleb check` or `pleb test`.
+`PROVED` means the rule holds for *every* `list<int>` and *every* pair of integers `(a, b)` — no sampling, no shrinking, and no runtime cost. If you break `max_int` (for example, changing `if a >= b` to `if a > 0`), `pleb test` rejects `max_int_commutes` before the program even runs instead of waiting for a random seed to hit a counterexample:
+
+```text
+laws_demo.pleb:10:1: error E204: law max_int_commutes has no proof (and could not be closed automatically)
+   |
+10 | law max_int_commutes(a: int, b: int) {
+   | ^^^
+   = add a proof block following this law
+```
 
 ## Everyday examples
 
