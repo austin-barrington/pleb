@@ -3,7 +3,7 @@
 
     python3 scripts/check-pkg-manager.py COMPILER
 
-Verifies on linux-x86_64:
+Verifies on linux-x86_64 and windows-x86_64:
   1. Compiles and launches the pure-Pleb reference `tools/pleb-proxy/main.pleb`
      HTTP proxy server over loopback.
   2. Diamond dependency graph served via proxy (`/@v/list`, `.info`, `.mod`, `.zip`):
@@ -22,17 +22,164 @@ Verifies on linux-x86_64:
      the proxy, setting `PLEB_PROXY=off`, and deleting the global cache still
      builds cleanly 100% offline!
   9. `[replace]` local path override takes effect cleanly.
- 10. `pleb mod tidy` prunes unused dependencies and updates `pleb.toml` + `pleb.sum`.
+ 10. Direct `git` fetching (`PLEB_PROXY` unset -> `direct`, `@latest` semver tags,
+     `https://` normalization, GitHub 3-segment monorepo subdir + subdir tag, and
+     comma-separated `PLEB_PROXY=<http_proxy>,direct` fallback).
+ 11. HTTPS proxy (`PLEB_PROXY=https://127.0.0.1:<port>`) via `curl` with
+     `CURL_CA_BUNDLE`.
 """
 import argparse
+import functools
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import os
 from pathlib import Path
 import shutil
+import ssl
 import subprocess
 import tempfile
+import threading
 import time
+import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+
+
+def make_env(
+    tmp: Path,
+    cache_dir: Path,
+    proxy_val: str | None = None,
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    env: dict[str, str] = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": str(tmp),
+        "PLEB_PKG_CACHE": str(cache_dir),
+    }
+    if os.name == "nt":
+        for key in (
+            "SYSTEMROOT",
+            "WINDIR",
+            "SYSTEMDRIVE",
+            "COMSPEC",
+            "TEMP",
+            "TMP",
+            "PATHEXT",
+            "USERPROFILE",
+        ):
+            val = os.environ.get(key)
+            if val is not None:
+                env[key] = val
+    if proxy_val is not None:
+        env["PLEB_PROXY"] = proxy_val
+    if extra:
+        env.update(extra)
+    return env
+
+
+def find_openssl() -> str:
+    found = shutil.which("openssl")
+    if found:
+        return found
+    for candidate in (
+        r"C:\Program Files\Git\usr\bin\openssl.exe",
+        r"C:\Program Files\Git\mingw64\bin\openssl.exe",
+    ):
+        if Path(candidate).is_file():
+            return candidate
+    raise RuntimeError("openssl executable not found (needed for HTTPS proxy test)")
+
+
+def git_run(args: list[str], cwd: Path) -> None:
+    res = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+
+
+def init_bare_git_repo(work: Path, bare: Path, commits: list[tuple[dict[str, str], str, str]]) -> None:
+    work.mkdir(parents=True, exist_ok=True)
+    bare.parent.mkdir(parents=True, exist_ok=True)
+    git_run(["init", "-b", "main"], cwd=work)
+    git_run(["config", "user.name", "Pleb Test"], cwd=work)
+    git_run(["config", "user.email", "test@pleblang.org"], cwd=work)
+    for files, message, tag in commits:
+        for rel, content in files.items():
+            dest = work / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8", newline="\n")
+        git_run(["add", "."], cwd=work)
+        git_run(["commit", "-m", message], cwd=work)
+        git_run(["tag", tag], cwd=work)
+    git_run(["clone", "--bare", str(work), str(bare)], cwd=work.parent)
+
+
+def zip_dir_bytes(src_dir: Path) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for p in sorted(src_dir.rglob("*")):
+            if p.is_file() and ".git" not in p.parts:
+                zf.write(p, p.relative_to(src_dir).as_posix())
+    return buf.getvalue()
+
+
+class HttpsProxyHandler(BaseHTTPRequestHandler):
+    def __init__(self, *args, repo_root: Path, **kwargs):
+        self.repo_root = repo_root
+        super().__init__(*args, **kwargs)
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        return
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = self.path.split("?", 1)[0].lstrip("/")
+        if "/@v/" not in path:
+            self.send_response(404)
+            self.end_headers()
+            return
+        mod_path, tail = path.split("/@v/", 1)
+        if tail == "list":
+            parent = self.repo_root.joinpath(*mod_path.split("/")[:-1])
+            leaf = mod_path.split("/")[-1]
+            versions: list[str] = []
+            if parent.is_dir():
+                prefix = leaf + "@"
+                for child in sorted(parent.iterdir()):
+                    if child.is_dir() and child.name.startswith(prefix):
+                        versions.append(child.name[len(prefix) :])
+            if not versions:
+                self.send_response(404)
+                self.end_headers()
+                return
+            payload = ("\n".join(versions) + "\n").encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        if tail.endswith(".zip"):
+            ver = tail[:-4]
+            mod_dir = self.repo_root.joinpath(*mod_path.split("/")[:-1], f"{mod_path.split('/')[-1]}@{ver}")
+            if not mod_dir.is_dir():
+                self.send_response(404)
+                self.end_headers()
+                return
+            payload = zip_dir_bytes(mod_dir)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        self.send_response(404)
+        self.end_headers()
 
 
 def run_pleb(pleb: Path, args: list[str], cwd: Path, env: dict[str, str], check: bool = True) -> subprocess.CompletedProcess:
@@ -143,7 +290,7 @@ def main() -> int:
         populate_repo(repo)
 
         # 1. Build and launch pure-Pleb reference proxy server
-        proxy_bin = tmp / "pleb-proxy"
+        proxy_bin = tmp / f"pleb-proxy{EXE_SUFFIX}"
         run_pleb(
             pleb,
             ["build", "-O1", "--no-cache", "-o", str(proxy_bin), str(ROOT / "tools" / "pleb-proxy" / "main.pleb")],
@@ -165,12 +312,7 @@ def main() -> int:
             port = int(port_file.read_text(encoding="utf-8").strip())
             proxy_url = f"http://127.0.0.1:{port}"
 
-            env = {
-                "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-                "HOME": str(tmp),
-                "PLEB_PROXY": proxy_url,
-                "PLEB_PKG_CACHE": str(cache_dir),
-            }
+            env = make_env(tmp, cache_dir, proxy_url)
 
             # 2. `pleb init example.com/acme/app`
             r_init = run_pleb(pleb, ["init", "example.com/acme/app"], cwd=app, env=env)
@@ -204,7 +346,7 @@ def main() -> int:
                 '}\n',
                 encoding="utf-8",
             )
-            app_bin = app / "demo"
+            app_bin = app / f"demo{EXE_SUFFIX}"
             run_pleb(pleb, ["build", "--no-cache", "-o", str(app_bin), "main.pleb"], cwd=app, env=env)
             out = subprocess.run([str(app_bin)], capture_output=True, text=True, check=True).stdout.strip()
             assert out == "alpha(core-v1.2.0,15) beta(core-v1.2.0)", f"unexpected MVS runtime output: {out!r}"
@@ -245,6 +387,71 @@ def main() -> int:
             run_pleb(pleb, ["mod", "vendor"], cwd=app, env=env)
             assert (app / "vendor" / "modules.txt").exists()
             assert (app / "vendor" / "example.com" / "acme" / "core" / "lib.pleb").exists()
+
+            # 10a. Comma-separated fallback: HTTP proxy misses `gitlib`, falls back to `direct`
+            git_origin = tmp / "git-origin"
+            init_bare_git_repo(
+                tmp / "work-gitlib",
+                git_origin / "example.com" / "acme" / "gitlib.git",
+                [
+                    (
+                        {
+                            "pleb.toml": '[package]\nmodule = "example.com/acme/gitlib"\npleb = "1.0"\n\n[deps]\n',
+                            "lib.pleb": 'func label() str { return "gitlib-v0.1.0" }\n',
+                        },
+                        "v0.1.0",
+                        "v0.1.0",
+                    ),
+                    (
+                        {
+                            "pleb.toml": '[package]\nmodule = "example.com/acme/gitlib"\npleb = "1.0"\n\n[deps]\n',
+                            "lib.pleb": (
+                                'func add_one(x: int) int { return x + 1 }\n'
+                                'func label() str { return "gitlib-v0.2.0" }\n\n'
+                                'law add_one_zero {\n'
+                                '    add_one(0) == 1 && add_one(4) == 5\n'
+                                '}\n'
+                                'proof {\n'
+                                '    done\n'
+                                '}\n'
+                            ),
+                        },
+                        "v0.2.0",
+                        "v0.2.0",
+                    ),
+                ],
+            )
+            init_bare_git_repo(
+                tmp / "work-mono",
+                git_origin / "github.com" / "acme" / "mono.git",
+                [
+                    (
+                        {
+                            "README.md": "monorepo\n",
+                            "subpkg/pleb.toml": '[package]\nmodule = "github.com/acme/mono/subpkg"\npleb = "1.0"\n\n[deps]\n',
+                            "subpkg/lib.pleb": 'func greet() str { return "subpkg-v0.2.0" }\n',
+                        },
+                        "subpkg v0.2.0",
+                        "subpkg/v0.2.0",
+                    ),
+                ],
+            )
+            git_origin_uri = git_origin.resolve().as_uri().rstrip("/") + "/"
+            git_cfg_extra = {
+                "GIT_CONFIG_COUNT": "2",
+                "GIT_CONFIG_KEY_0": f"url.{git_origin_uri}.insteadOf",
+                "GIT_CONFIG_VALUE_0": "https://",
+                "GIT_CONFIG_KEY_1": "protocol.file.allow",
+                "GIT_CONFIG_VALUE_1": "always",
+            }
+            fb_cache = tmp / "fb-cache"
+            fb_app = tmp / "fb-app"
+            fb_app.mkdir()
+            fb_env = make_env(tmp, fb_cache, f"{proxy_url},direct", git_cfg_extra)
+            run_pleb(pleb, ["init", "example.com/acme/fbapp"], cwd=fb_app, env=fb_env)
+            r_fb = run_pleb(pleb, ["get", "example.com/acme/gitlib"], cwd=fb_app, env=fb_env)
+            assert "v0.2.0" in r_fb.stdout, f"expected proxy->direct fallback to v0.2.0, got: {r_fb.stdout}"
+            print("  [ok] PLEB_PROXY=<http>,direct fallback fetches missing module via git")
         finally:
             proxy_proc.terminate()
             try:
@@ -253,13 +460,8 @@ def main() -> int:
                 proxy_proc.kill()
 
         shutil.rmtree(cache_dir)
-        offline_env = {
-            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            "HOME": str(tmp),
-            "PLEB_PROXY": "off",
-            "PLEB_PKG_CACHE": str(cache_dir),
-        }
-        offline_bin = app / "demo-offline"
+        offline_env = make_env(tmp, cache_dir, "off")
+        offline_bin = app / f"demo-offline{EXE_SUFFIX}"
         run_pleb(pleb, ["build", "--no-cache", "-o", str(offline_bin), "main.pleb"], cwd=app, env=offline_env)
         out_off = subprocess.run([str(offline_bin)], capture_output=True, text=True, check=True).stdout.strip()
         assert out_off == "alpha(core-v1.2.0,15) beta(core-v1.2.0)"
@@ -282,13 +484,122 @@ def main() -> int:
             cur_toml + '\n[replace]\n"example.com/acme/core" = { path = "../local-core" }\n',
             encoding="utf-8",
         )
-        rep_bin = app / "demo-replace"
+        rep_bin = app / f"demo-replace{EXE_SUFFIX}"
         run_pleb(pleb, ["build", "--no-cache", "-o", str(rep_bin), "main.pleb"], cwd=app, env=offline_env)
         out_rep = subprocess.run([str(rep_bin)], capture_output=True, text=True, check=True).stdout.strip()
         assert out_rep == "alpha(core-local-replace,105) beta(core-local-replace)", f"replace failed: {out_rep!r}"
         print(f"  [ok] [replace] local path override: {out_rep}")
 
-    print("Package manager verification OK: pleb.toml v2, pleb.sum (h1 + laws), MVS, pure-Pleb proxy, vendor, replace, tidy/verify/graph/why all passed")
+        # 10b. Direct git mode with PLEB_PROXY unset (default=direct)
+        git_cache = tmp / "git-cache"
+        git_app = tmp / "git-app"
+        git_app.mkdir()
+        git_env = make_env(tmp, git_cache, None, git_cfg_extra)
+        run_pleb(pleb, ["init", "example.com/acme/gitapp"], cwd=git_app, env=git_env)
+        r_gl = run_pleb(pleb, ["get", "example.com/acme/gitlib"], cwd=git_app, env=git_env)
+        assert "v0.2.0" in r_gl.stdout, f"expected gitlib v0.2.0, got: {r_gl.stdout}"
+        r_sub = run_pleb(
+            pleb,
+            ["get", "https://github.com/acme/mono/subpkg@v0.2.0"],
+            cwd=git_app,
+            env=git_env,
+        )
+        assert "v0.2.0" in r_sub.stdout, f"expected subpkg v0.2.0, got: {r_sub.stdout}"
+        git_sum = (git_app / "pleb.sum").read_text(encoding="utf-8")
+        assert "example.com/acme/gitlib v0.2.0 h1:" in git_sum
+        assert "example.com/acme/gitlib v0.2.0 laws:" in git_sum
+        assert "example.com/acme/gitlib v0.2.0 laws:none" not in git_sum, git_sum
+        assert "github.com/acme/mono/subpkg v0.2.0 h1:" in git_sum
+        assert not (git_cache / "example.com" / "acme" / "gitlib@v0.2.0" / ".git").exists()
+        assert not (git_cache / "github.com" / "acme" / "mono" / "subpkg@v0.2.0" / ".git").exists()
+        (git_app / "main.pleb").write_text(
+            'import std/io\nimport gitlib\nimport subpkg\n\n'
+            'func main() err {\n'
+            '    return io::print(gitlib::label() + " " + subpkg::greet())\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        git_bin = git_app / f"git-demo{EXE_SUFFIX}"
+        run_pleb(pleb, ["build", "--no-cache", "-o", str(git_bin), "main.pleb"], cwd=git_app, env=git_env)
+        git_out = subprocess.run([str(git_bin)], capture_output=True, text=True, check=True).stdout.strip()
+        assert git_out == "gitlib-v0.2.0 subpkg-v0.2.0", f"unexpected git output: {git_out!r}"
+        run_pleb(pleb, ["mod", "verify"], cwd=git_app, env=git_env)
+        print(f"  [ok] direct git fetch (default PLEB_PROXY=direct, https:// URL, monorepo subdir, verify): {git_out}")
+
+        # 11. HTTPS proxy via curl + CURL_CA_BUNDLE
+        openssl = find_openssl()
+        cert_file = tmp / "proxy-cert.pem"
+        key_file = tmp / "proxy-key.pem"
+        ext_file = tmp / "proxy-ext.cnf"
+        ext_file.write_text("subjectAltName=IP:127.0.0.1\n", encoding="utf-8")
+        subprocess.run(
+            [
+                openssl,
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                str(key_file),
+                "-out",
+                str(cert_file),
+                "-days",
+                "1",
+                "-subj",
+                "/CN=127.0.0.1",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        handler = functools.partial(HttpsProxyHandler, repo_root=repo)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        https_port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            https_cache = tmp / "https-cache"
+            https_app = tmp / "https-app"
+            https_app.mkdir()
+            https_env = make_env(
+                tmp,
+                https_cache,
+                f"https://127.0.0.1:{https_port}",
+                {"CURL_CA_BUNDLE": str(cert_file)},
+            )
+            run_pleb(pleb, ["init", "example.com/acme/httpsapp"], cwd=https_app, env=https_env)
+            r_ht = run_pleb(pleb, ["get", "example.com/acme/core@latest"], cwd=https_app, env=https_env)
+            assert "v1.2.0" in r_ht.stdout, f"expected https proxy v1.2.0, got: {r_ht.stdout}"
+            (https_app / "main.pleb").write_text(
+                'import std/io\nimport core\n\n'
+                'func main() err {\n'
+                '    return io::print(core::version_tag())\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            https_bin = https_app / f"https-demo{EXE_SUFFIX}"
+            run_pleb(pleb, ["build", "--no-cache", "-o", str(https_bin), "main.pleb"], cwd=https_app, env=https_env)
+            https_out = subprocess.run([str(https_bin)], capture_output=True, text=True, check=True).stdout.strip()
+            assert https_out == "core-v1.2.0", f"unexpected https proxy output: {https_out!r}"
+            run_pleb(pleb, ["mod", "verify"], cwd=https_app, env=https_env)
+            print(f"  [ok] HTTPS proxy via curl + CURL_CA_BUNDLE: {https_out}")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+
+    print(
+        "Package manager verification OK: pleb.toml v2, pleb.sum (h1 + laws), MVS, "
+        "pure-Pleb HTTP proxy, HTTPS proxy (curl), direct git fetch, proxy fallback, "
+        "vendor, replace, tidy/verify/graph/why all passed"
+    )
     return 0
 
 

@@ -1,6 +1,7 @@
 # Go-style package manager: pleb.toml v2, pleb.sum (h1: SHA-256 tree hash +
 # laws: attestation), Minimal Version Selection (MVS), immutable module cache,
-# offline vendoring, and pure-Pleb HTTP/file proxy fetch.
+# offline vendoring, pure-Pleb HTTP/file proxy fetch, HTTPS proxy via curl, and
+# direct git fetching.
 
 import std/io
 import std/process
@@ -144,10 +145,87 @@ func mod_cache_root() (str, err) {
     return dir, noerr
 }
 
-func proxy_url() str {
-    v := env_var("PLEB_PROXY")
-    if v != "" { return v }
-    return "off"
+func proxy_entries() list<str> {
+    raw_val := env_var("PLEB_PROXY").trim()
+    if raw_val == "" { return ["direct"] }
+    out: list<str>
+    for part in raw_val.split(",") {
+        entry := part.trim()
+        for entry.ends_with("/") && entry.len() > 1 {
+            entry = entry.slice(0, entry.len() - 1)
+        }
+        if entry != "" { out.push(entry) }
+    }
+    if out.len() == 0 { return ["direct"] }
+    return out
+}
+
+func str_find_sub(haystack: str, needle: str) int {
+    hb := haystack.bytes()
+    nb := needle.bytes()
+    if nb.len() == 0 { return 0 }
+    if nb.len() > hb.len() { return -1 }
+    limit := hb.len() - nb.len() + 1
+    for i := 0; i < limit; i = i + 1 {
+        matched := true
+        for j := 0; j < nb.len(); j = j + 1 {
+            if raw::byte_val(hb[i.clone() + j.clone()].clone()) != raw::byte_val(nb[j].clone()) {
+                matched = false
+                break
+            }
+        }
+        if matched { return i }
+    }
+    return -1
+}
+
+func mod_temp_dir() (str, err) {
+    parent := tooling::temporary_dir()
+    for attempt := 0; attempt < 4096; attempt = attempt + 1 {
+        path := paths::join(parent.clone(), ".pleb-mod-" + attempt.to_str())
+        made := io::create_dir(path.clone())
+        if made == noerr { return path, noerr }
+        text := made.to_str()
+        if !text.contains("(os error 17)") && !text.contains("(os error 183)") &&
+                !text.contains("(os error 80)") && io::kind(path, true) != "dir" {
+            return "", made
+        }
+    }
+    return "", error("mod: cannot create a temporary directory")
+}
+
+func remove_tree_best_effort(root: str) {
+    kind := io::kind(root.clone(), false)
+    if kind == "" { return }
+    if kind == "file" || kind == "link" {
+        rm := io::remove(root)
+        if rm != noerr { return }
+        return
+    }
+    if kind != "dir" { return }
+    stack := [root.clone()]
+    dirs  := [root]
+    for stack.len() > 0 {
+        cur := stack[stack.len() - 1].clone()
+        stack.pop()
+        entries, le := io::list_dir(cur.clone())
+        if le != noerr { continue }
+        for name in entries {
+            full := paths::join(cur.clone(), name)
+            k    := io::kind(full.clone(), false)
+            if k == "dir" {
+                stack.push(full.clone())
+                dirs.push(full)
+            } else if k != "" {
+                rm := io::remove(full)
+                if rm != noerr { continue }
+            }
+        }
+    }
+    for i := dirs.len() - 1; i >= 0; i = i - 1 {
+        rd := io::remove_dir(dirs[i.clone()].clone())
+        if rd != noerr { continue }
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -458,7 +536,7 @@ func zip_extract(archive: &list<byte>, dest_dir: str) err {
 func parse_http_url(url_str: str) (str, int, str, err) {
     if !url_str.starts_with("http://") {
         return "", 0, "",
-                error("mod: unsupported proxy URL scheme in %s (expected http:// or file://)",
+                error("mod: unsupported proxy URL scheme in %s (expected https://, http://, or file://)",
                 url_str)
     }
     rest   := url_str.slice(7, url_str.len())
@@ -548,6 +626,49 @@ func close_sock_err(fd: int, problem: err) err {
     return problem
 }
 
+func curl_get_bytes(full_url: str) (int, list<byte>, err) {
+    tmp_dir, terr := mod_temp_dir()
+    if terr != noerr { return 0, [], terr }
+    out_file := paths::join(tmp_dir.clone(), "response.bin")
+    args     := ["-sS", "-L", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "10",
+            "--connect-timeout", "30", "-A", "pleb-mod/1.0", "-o", out_file.clone(), "-w",
+            "%{http_code}"]
+    ca := env_var("CURL_CA_BUNDLE")
+    if ca != "" {
+        args.push("--cacert")
+        args.push(ca)
+    }
+    args.push("--")
+    args.push(full_url.clone())
+    status, out, errs, run_err := process::output("curl", args)
+    if run_err != noerr {
+        remove_tree_best_effort(tmp_dir)
+        return 0, [], error("mod: failed to execute curl for %s: %s", full_url, run_err)
+    }
+    if status != 0 {
+        remove_tree_best_effort(tmp_dir)
+        return 0, [], error("mod: curl failed for %s (exit %d): %s", full_url, status,
+                errs.trim())
+    }
+    code, ok := parse_int_dec(out.trim())
+    if !ok || code < 100 || code > 599 {
+        remove_tree_best_effort(tmp_dir)
+        return 0, [], error("mod: invalid HTTP status code from curl for %s: %s", full_url,
+                out.trim())
+    }
+    data: list<byte>
+    if io::exists(out_file.clone()) {
+        bs, re := read_file_raw(out_file)
+        if re != noerr {
+            remove_tree_best_effort(tmp_dir)
+            return 0, [], re
+        }
+        data = bs
+    }
+    remove_tree_best_effort(tmp_dir)
+    return code, data, noerr
+}
+
 func http_get_bytes(full_url: str) (int, list<byte>, err) {
     if full_url.starts_with("file://") {
         local_path := full_url.slice(7, full_url.len())
@@ -556,6 +677,7 @@ func http_get_bytes(full_url: str) (int, list<byte>, err) {
         if re != noerr { return 500, [], re }
         return 200, data, noerr
     }
+    if full_url.starts_with("https://") { return curl_get_bytes(full_url) }
     host, port, req_path, uerr := parse_http_url(full_url)
     if uerr != noerr { return 0, [], uerr }
     fd, cerr := raw::tcp_connect(host.clone(), port.clone())
@@ -724,35 +846,202 @@ func write_sum(sum_path: str, entries: &map<str, str>) err {
 }
 
 # ---------------------------------------------------------------------------
-# Module fetching into cache & MVS resolver
+# Direct git module fetching (PLEB_PROXY=direct)
 
-func proxy_base_trimmed() str {
-    p := proxy_url()
-    for p.ends_with("/") && p.len() > 1 { p = p.slice(0, p.len() - 1) }
-    return p
+func is_three_seg_git_host(host: str) bool {
+    return host == "github.com" || host == "gitlab.com" || host == "codeberg.org" ||
+            host == "bitbucket.org" || host == "gitea.com" || host == "git.sr.ht"
 }
 
-func fetch_latest_version(mod_path: str) (str, err) {
-    base := proxy_base_trimmed()
-    if base == "off" || base == "" {
-        return "", error("mod: PLEB_PROXY is off; cannot query versions for %s", mod_path)
+func git_repo_split(mod_path: str) (str, str, err) {
+    if mod_path == "" || mod_path.starts_with("-") {
+        return "", "", error("mod: invalid module path %s", mod_path)
     }
-    status, body, he := http_get_bytes(base + "/" + mod_path.clone() + "/@v/list")
-    if he != noerr { return "", he }
-    if status != 200 {
-        return "", error("mod: proxy returned HTTP %d for %s/@v/list", status, mod_path)
+    parts := mod_path.split("/")
+    if parts.len() < 2 || !parts[0].contains(".") {
+        return "", "", error("mod: module path %s has no host for git direct fetch", mod_path)
     }
-    txt, te := bytes_to_str(&body)
-    if te != noerr { return "", te }
-    best := ""
-    for raw_line in txt.split(nl_str()) {
-        v := raw_line.trim()
-        if manifest::valid_semver(v.clone()) {
-            if best == "" { best = v } else { best = manifest::max_semver(best, v) }
+    for i := 0; i < parts.len(); i = i + 1 {
+        if parts[i.clone()].ends_with(".git") {
+            repo_url := "https://" + str::join("/", parts.slice(0, i.clone() + 1))
+            subdir   := if i + 1 < parts.len() {
+                str::join("/", parts.slice(i + 1, parts.len()))
+            } else {
+                ""
+            }
+            return repo_url, subdir, noerr
         }
     }
-    if best == "" { return "", error("mod: no valid versions listed for %s", mod_path) }
-    return best, noerr
+    if is_three_seg_git_host(parts[0].clone()) {
+        if parts.len() < 3 {
+            return "", "", error("mod: incomplete module path %s (expected host/owner/repo)",
+                    mod_path)
+        }
+        repo_url := "https://" + parts[0].clone() + "/" + parts[1].clone() + "/" +
+                parts[2].clone() + ".git"
+        subdir := if parts.len() > 3 { str::join("/", parts.slice(3, parts.len())) } else { "" }
+        return repo_url, subdir, noerr
+    }
+    return "https://" + mod_path + ".git", "", noerr
+}
+
+func git_latest_version(mod_path: str) (str, err) {
+    repo_url, subdir, serr := git_repo_split(mod_path)
+    if serr != noerr { return "", serr }
+    status, out, errs, run_err := process::output("git",
+            ["ls-remote", "--tags", "--refs", "--", repo_url.clone()])
+    if run_err != noerr {
+        return "", error("mod: failed to execute git for %s: %s", repo_url, run_err)
+    }
+    if status != 0 {
+        return "", error("mod: git ls-remote failed for %s (exit %d): %s", repo_url, status,
+                errs.trim())
+    }
+    best_sub   := ""
+    best_root  := ""
+    sub_is_maj := subdir != "" && manifest::is_major_suffix(subdir.clone())
+    sub_prefix := subdir.clone() + "/"
+    maj_prefix := subdir.clone() + "."
+    for raw_line in out.split(nl_str()) {
+        line := raw_line.trim()
+        idx  := str_find_sub(line.clone(), "refs/tags/")
+        if idx < 0 { continue }
+        tag := line.slice(idx + 10, line.len()).trim()
+        if tag.ends_with("^{}") { continue }
+        if subdir != "" && !sub_is_maj && tag.starts_with(sub_prefix.clone()) {
+            cand := tag.slice(sub_prefix.len(), tag.len())
+            if manifest::valid_semver(cand.clone()) {
+                best_sub = if best_sub == "" { cand } else { manifest::max_semver(best_sub, cand) }
+            }
+        }
+        if manifest::valid_semver(tag.clone()) {
+            if sub_is_maj && !tag.starts_with(maj_prefix.clone()) { continue }
+            best_root = if best_root == "" { tag } else { manifest::max_semver(best_root, tag) }
+        }
+    }
+    if best_sub != "" { return best_sub, noerr }
+    if best_root != "" { return best_root, noerr }
+    return "", error("mod: no valid semver tags (vMAJOR.MINOR.PATCH) found in %s", repo_url)
+}
+
+func git_clone_tag(repo_url: str, tag: str, clone_dir: str) (bool, str, err) {
+    status, out, errs, run_err := process::output("git",
+            ["-c", "advice.detachedHead=false", "clone", "--depth", "1", "--branch", tag,
+            "--single-branch", "--", repo_url, clone_dir])
+    if run_err != noerr { return false, "", run_err }
+    return status == 0, errs.trim(), noerr
+}
+
+func git_fetch_module(mod_path: str, ver: str, target_dir: str) err {
+    repo_url, subdir, serr := git_repo_split(mod_path.clone())
+    if serr != noerr { return serr }
+    tmp_dir, terr := mod_temp_dir()
+    if terr != noerr { return terr }
+    clone_dir  := paths::join(tmp_dir.clone(), "repo")
+    sub_is_maj := subdir != "" && manifest::is_major_suffix(subdir.clone())
+    ok         := false
+    last_err   := ""
+    if subdir != "" && !sub_is_maj {
+        sub_tag := subdir.clone() + "/" + ver.clone()
+        ok1, err1, run1 := git_clone_tag(repo_url.clone(), sub_tag, clone_dir.clone())
+        if run1 != noerr {
+            remove_tree_best_effort(tmp_dir)
+            return error("mod: failed to execute git for %s: %s", repo_url, run1)
+        }
+        if ok1 {
+            ok = true
+        } else {
+            last_err = err1
+            remove_tree_best_effort(clone_dir.clone())
+            ok2, err2, run2 := git_clone_tag(repo_url.clone(), ver.clone(), clone_dir.clone())
+            if run2 != noerr {
+                remove_tree_best_effort(tmp_dir)
+                return error("mod: failed to execute git for %s: %s", repo_url, run2)
+            }
+            if ok2 {
+                ok = true
+            } else {
+                last_err = err2
+            }
+        }
+    } else {
+        ok1, err1, run1 := git_clone_tag(repo_url.clone(), ver.clone(), clone_dir.clone())
+        if run1 != noerr {
+            remove_tree_best_effort(tmp_dir)
+            return error("mod: failed to execute git for %s: %s", repo_url, run1)
+        }
+        if ok1 {
+            ok = true
+        } else {
+            last_err = err1
+        }
+    }
+    if !ok {
+        remove_tree_best_effort(tmp_dir)
+        return error("mod: git clone failed for %s@%s: %s", repo_url, ver, last_err)
+    }
+    src_dir := clone_dir.clone()
+    if subdir != "" {
+        sub_dir := paths::join(clone_dir.clone(), subdir.clone())
+        if io::kind(sub_dir.clone(), true) == "dir" {
+            src_dir = sub_dir
+        } else if sub_is_maj && io::exists(paths::join(clone_dir.clone(), "pleb.toml")) {
+            src_dir = clone_dir
+        } else {
+            remove_tree_best_effort(tmp_dir)
+            return error("mod: subdirectory %s not found in %s@%s", subdir, mod_path, ver)
+        }
+    }
+    copy_err := copy_tree(src_dir, target_dir)
+    remove_tree_best_effort(tmp_dir)
+    return copy_err
+}
+
+# ---------------------------------------------------------------------------
+# Module fetching into cache & MVS resolver
+
+func fetch_latest_version(mod_path: str) (str, err) {
+    last_err := noerr
+    has_err  := false
+    for entry in proxy_entries() {
+        if entry == "off" { break }
+        if entry == "direct" {
+            v, ge := git_latest_version(mod_path.clone())
+            if ge == noerr { return v, noerr }
+            last_err = ge
+            has_err = true
+            continue
+        }
+        status, body, he := http_get_bytes(entry + "/" + mod_path.clone() + "/@v/list")
+        if he != noerr {
+            last_err = he
+            has_err = true
+            break
+        }
+        if status == 404 || status == 410 {
+            last_err = error("mod: proxy returned HTTP %d for %s/@v/list", status, mod_path.clone())
+            has_err = true
+            continue
+        }
+        if status != 200 {
+            last_err = error("mod: proxy returned HTTP %d for %s/@v/list", status, mod_path.clone())
+            has_err = true
+            break
+        }
+        txt, te := bytes_to_str(&body)
+        if te != noerr { return "", te }
+        best := ""
+        for raw_line in txt.split(nl_str()) {
+            v := raw_line.trim()
+            if manifest::valid_semver(v.clone()) {
+                if best == "" { best = v } else { best = manifest::max_semver(best, v) }
+            }
+        }
+        if best == "" { return "", error("mod: no valid versions listed for %s", mod_path) }
+        return best, noerr
+    }
+    if has_err { return "", last_err }
+    return "", error("mod: PLEB_PROXY is off; cannot query versions for %s", mod_path)
 }
 
 func ensure_cached(
@@ -778,19 +1067,42 @@ func ensure_cached(
         entries, le := io::list_dir(target.clone())
         if le == noerr && entries.len() > 0 { return target, noerr }
     }
-    base := proxy_base_trimmed()
-    if base == "off" || base == "" {
-        return "", error("mod: %s@%s is not cached and PLEB_PROXY is off", mod_path, ver)
+    last_err := noerr
+    has_err  := false
+    for entry in proxy_entries() {
+        if entry == "off" { break }
+        if entry == "direct" {
+            ge := git_fetch_module(mod_path.clone(), ver.clone(), target.clone())
+            if ge == noerr { return target, noerr }
+            last_err = ge
+            has_err = true
+            continue
+        }
+        zip_url := entry + "/" + mod_path.clone() + "/@v/" + ver.clone() + ".zip"
+        status, zip_bytes, he := http_get_bytes(zip_url)
+        if he != noerr {
+            last_err = he
+            has_err = true
+            break
+        }
+        if status == 404 || status == 410 {
+            last_err = error("mod: proxy returned HTTP %d for %s@%s", status, mod_path.clone(),
+                    ver.clone())
+            has_err = true
+            continue
+        }
+        if status != 200 {
+            last_err = error("mod: proxy returned HTTP %d for %s@%s", status, mod_path.clone(),
+                    ver.clone())
+            has_err = true
+            break
+        }
+        xe := zip_extract(&zip_bytes, target.clone())
+        if xe != noerr { return "", xe }
+        return target, noerr
     }
-    zip_url := base + "/" + mod_path.clone() + "/@v/" + ver.clone() + ".zip"
-    status, zip_bytes, he := http_get_bytes(zip_url)
-    if he != noerr { return "", he }
-    if status != 200 {
-        return "", error("mod: proxy returned HTTP %d for %s@%s", status, mod_path, ver)
-    }
-    xe := zip_extract(&zip_bytes, target.clone())
-    if xe != noerr { return "", xe }
-    return target, noerr
+    if has_err { return "", last_err }
+    return "", error("mod: %s@%s is not cached and PLEB_PROXY is off", mod_path, ver)
 }
 
 # Deterministic Minimal Version Selection (MVS) across transitive pleb.toml graphs.
@@ -969,7 +1281,8 @@ func copy_tree(src_dir: str, dst_dir: str) err {
 
 func get_command(arguments: list<str>) err {
     if arguments.len() != 1 { return error("usage: pleb get <module>[@<version>]") }
-    spec     := arguments[0].clone()
+    spec := arguments[0].clone()
+    if spec.starts_with("https://") { spec = spec.slice(8, spec.len()) }
     mod_path := spec.clone()
     ver      := "latest"
     at_idx   := -1
@@ -983,6 +1296,12 @@ func get_command(arguments: list<str>) err {
     if at_idx >= 0 {
         mod_path = spec.slice(0, at_idx.clone())
         ver = spec.slice(at_idx + 1, spec.len())
+    }
+    for mod_path.ends_with("/") && mod_path.len() > 1 {
+        mod_path = mod_path.slice(0, mod_path.len() - 1)
+    }
+    if mod_path.ends_with(".git") && mod_path.len() > 4 {
+        mod_path = mod_path.slice(0, mod_path.len() - 4)
     }
     if !manifest::valid_module_path(mod_path.clone()) {
         return error("mod: invalid module path %s", mod_path)
