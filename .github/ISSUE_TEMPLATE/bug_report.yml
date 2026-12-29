@@ -14,7 +14,7 @@ body:
     id: version
     attributes:
       label: "`pleb --version` output"
-      placeholder: "pleb v1.0.0-rc.1 (target: linux-x86_64, compiler hash: ...)"
+      placeholder: "pleb v1.0.0 (target: linux-x86_64, compiler hash: ...)"
     validations:
       required: true
   - type: dropdown
