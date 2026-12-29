@@ -292,6 +292,12 @@ Laws cover the **pure, loop-free** core of a module so checking stays fast and a
 
 In practice, keep decision logic (clamping, permissions, validation, routing) in small pure helper functions with `law` checks beside them, and test the loop-heavy or I/O shell with `func test_*`.
 
+## Laws vs. property-based testing
+
+Property-based and seeded tests generate random inputs and run your code against a finite sample at test time. They work on any function, including loops and I/O, but rare edge cases can slip past a sample and results can depend on the seed.
+
+A Pleb `law` is not sampled or executed at runtime: the compiler checks the rule symbolically across *all* inputs (every integer, every list, every `choice` variant) at compile time, deterministically, with no generators or seeds. The trade-off is scope — laws only cover pure, loop-free functions, while loops, `map`, and I/O stay in `func test_*`.
+
 ## When the compiler asks for a proof
 
 For most bounds, branch, and `choice` rules like the ones above, you never need to write a proof. If you write a law that needs structural induction over a `list<T>`, lemma reuse, or a manual case split, the compiler reports `E204` and you can opt into explicit proof steps or certificate replay — see [Proofs](PROOFS.md).
