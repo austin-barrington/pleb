@@ -16,8 +16,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PLEB_BOOTSTRAP_URL: https://github.com/pleblang/pleb/releases/download/v1.0.0/pleb-linux-x86_64.tar.gz
-  PLEB_BOOTSTRAP_SHA256: 9cf69aa787d5d5a901d328177c3cb49bdccd531c6855c7eb8960114784eb7a5f
+  PLEB_BOOTSTRAP_URL: https://github.com/pleblang/pleb/releases/download/v0.9.0/pleb-linux-x86_64.tar.gz
+  PLEB_BOOTSTRAP_SHA256: 77606b587de29244d04fa21b939cea7fc72e5f0d0482968d33a2e072e603e90f
 
 jobs:
   build:
