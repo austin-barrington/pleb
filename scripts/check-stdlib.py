@@ -1304,6 +1304,96 @@ def check_net_limits(program: Path) -> None:
                 s.close()
 
 
+TASK_POLL_PLEB = r'''
+import std/io
+import std/net
+import std/sync
+import std/task
+import std/time
+
+func ended(mark: channel<int>, ms: int) err {
+    e := time::sleep(time::ms(ms))
+    if e != noerr { return e }
+    return mark.send(1)
+}
+
+func pair() (net::TcpConn, net::TcpConn, err) {
+    none := net::TcpConn{fd: -1, peer_host: "", peer_port: 0, closed: true}
+    l, e1 := net::listen_tcp("127.0.0.1", 0)
+    if e1 != noerr { return none.clone(), none, e1 }
+    a, e2 := net::dial_tcp("127.0.0.1", l.port.clone())
+    if e2 != noerr { return none.clone(), none, e2 }
+    b, e3 := net::accept(&l)
+    if e3 != noerr { return none.clone(), none, e3 }
+    return a, b, net::close_listener(&mut l)
+}
+
+func write_later(c: net::TcpConn, ms: int) err {
+    e1 := time::sleep(time::ms(ms))
+    if e1 != noerr { return e1 }
+    n, e2 := net::tcp_write(&c, "x".bytes())
+    return e2
+}
+
+func all() err {
+    a, b, e1 := pair()
+    if e1 != noerr { return e1 }
+    c, d, e2 := pair()
+    if e2 != noerr { return e2 }
+    fds := [a.fd.clone(), c.fd.clone()]
+    evs := [net::poll_in(), net::poll_in()]
+    # Nothing is there yet, neither now nor soon.
+    now, e3 := net::poll_fd(a.fd.clone(), net::poll_in(), 0)
+    if e3 != noerr { return e3 }
+    both, e4 := net::poll_many(fds.clone(), evs.clone(), 0)
+    if e4 != noerr { return e4 }
+    if now != 0 || both != [0, 0] { return error("something is there that nobody sent") }
+    # While a task waits for two sockets, the others on its worker go on. There are more tasks than workers.
+    began, e5 := time::monotonic_ns()
+    if e5 != noerr { return e5 }
+    mark := sync::channel<int>(1000)
+    for i := 0; i < 4 * task::workers(); i = i + 1 { h := task::spawn(ended, mark.clone(), 20) }
+    both21, e21 := net::poll_many(fds.clone(), evs.clone(), 400)
+    if e21 != noerr { return e21 }
+    after, e6 := time::monotonic_ns()
+    if e6 != noerr { return e6 }
+    if both21 != [0, 0] || after - began < 390000000 { return error("it did not wait") }
+    if mark.len() != 4 * task::workers() { return error("only %s of the others went on", mark.len().to_str()) }
+    # What comes later ends the wait, and says from where.
+    h := task::spawn(write_later, d.clone(), 30)
+    both22, e22 := net::poll_many(fds.clone(), evs.clone(), 5000)
+    if e22 != noerr { return e22 }
+    if both22 != [0, 1] { return error("the second one is ready") }
+    e7 := h.join()
+    if e7 != noerr { return e7 }
+    # And what is there is seen without waiting.
+    now23, e23 := net::poll_fd(c.fd.clone(), net::poll_in(), 0)
+    if e23 != noerr { return e23 }
+    if now23 != 1 { return error("poll_fd misses what is there") }
+    both24, e24 := net::poll_many(fds, evs, 0)
+    if e24 != noerr { return e24 }
+    if both24 != [0, 1] { return error("poll_many misses what is there") }
+    # The same one twice, for reading and for writing.
+    twice, e8 := net::poll_many([a.fd.clone(), a.fd.clone()], [net::poll_in(), net::poll_out()], 5000)
+    if e8 != noerr { return e8 }
+    if twice != [0, 4] { return error("the same one twice") }
+    return noerr
+}
+
+func main() err {
+    h := task::spawn(all)
+    e := h.join()
+    if e != noerr { return e }
+    return io::print("ok")
+}
+'''
+
+
+def check_task_poll(compiler: Path, tmp: Path) -> None:
+    out = build_and_run(compiler, TASK_POLL_PLEB, "task_poll", tmp, [])
+    assert out.strip() == "ok", out
+
+
 def make_py_png(path: Path) -> None:
     """Write a valid 4x4 8-bit RGBA PNG (filter=0) where every pixel is (10,20,30,255)."""
     w, h = 4, 4
@@ -2129,6 +2219,10 @@ def main() -> int:
         # 7. Cooperative M:N tasks (std/task)
         out7 = check_task(compiler, tmp)
         print(f"  [ok] std/task ({out7})")
+
+        # 8. poll within tasks
+        check_task_poll(compiler, tmp)
+        print("  [ok] poll within tasks")
 
         elapsed = time.monotonic() - t0
         print(
