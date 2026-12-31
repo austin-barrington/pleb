@@ -1,7 +1,12 @@
 # RFC 7748 X25519 Diffie-Hellman and RFC 8032 Ed25519 digital signatures over Curve25519.
+#
+# On Linux x86-64 the arithmetic is that of s2n-bignum, whose machine code is formally proved (see hardening/AUDIT.md).
+# Elsewhere it is plain Pleb: the functions whose names begin with plain, and what they call.
 
 import std/crypto/sha512
 import std/math/bits
+
+import host/s2n
 
 # ---- X25519 in fixed-size arithmetic.
 #
@@ -306,6 +311,15 @@ func x25519(scalar: &list<byte>, u_point: &list<byte>) (list<byte>, err) {
     if !valid_key_len(scalar.len()) || !valid_key_len(u_point.len()) {
         return [], error("x25519: scalar and point must be 32 bytes")
     }
+    out := if s2n::s2n_ready() { s2n::x25519(scalar, u_point) } else { plain_x25519(scalar, u_point) }
+    seen := 0
+    for b in out.clone() { seen = bits::bit_or(seen, bits::byte_to_int(b)) }
+    if seen == 0 { return [], error("x25519: the peer's key is not usable") }
+    return out, noerr
+}
+
+# The same in plain Pleb, for targets without s2n-bignum. Both arguments have 32 bytes.
+func plain_x25519(scalar: &list<byte>, u_point: &list<byte>) list<byte> {
     k := scalar.clone()
     k[0] = bits::low_byte(clamp_low_byte(bits::byte_to_int(k[0].clone())))
     k[31] = bits::low_byte(clamp_high_byte(bits::byte_to_int(k[31].clone())))
@@ -336,11 +350,7 @@ func x25519(scalar: &list<byte>, u_point: &list<byte>) (list<byte>, err) {
     }
     xa, xb := fe_swap_if(swap.clone(), x2, x3)
     za, zb := fe_swap_if(swap, z2, z3)
-    out  := fe_to_bytes(fe_mul(xa, fe_invert(za)))
-    seen := 0
-    for b in out.clone() { seen = bits::bit_or(seen, bits::byte_to_int(b)) }
-    if seen == 0 { return [], error("x25519: the peer's key is not usable") }
-    return out, noerr
+    return fe_to_bytes(fe_mul(xa, fe_invert(za)))
 }
 
 # Computes the RFC 7748 X25519 public key corresponding to a 32-byte private key.
@@ -471,14 +481,76 @@ func expand_seed(seed: &list<byte>) (int, list<byte>) {
 # Derives the 32-byte RFC 8032 Ed25519 public key from a 32-byte private seed.
 func public_key(seed: &list<byte>) (list<byte>, err) {
     if !valid_key_len(seed.len()) { return [], error("ed25519: seed must be 32 bytes") }
+    if s2n::s2n_ready() {
+        a, prefix := secret_halves(seed)
+        return base_times(&a), noerr
+    }
+    return plain_public_key(seed), noerr
+}
+
+func plain_public_key(seed: &list<byte>) list<byte> {
     a, prefix := expand_seed(seed)
     ab := int_to_le32(a)
-    return point_encode(point_mul(&ab, base_point())), noerr
+    return point_encode(point_mul(&ab, base_point()))
+}
+
+# The scalar and the prefix that a seed stands for, 32 bytes each.
+func secret_halves(seed: &list<byte>) (list<byte>, list<byte>) {
+    h := sha512::sum(seed)
+    a := h.slice(0, 32)
+    a[0] = bits::low_byte(clamp_low_byte(bits::byte_to_int(a[0].clone())))
+    a[31] = bits::low_byte(clamp_high_byte(bits::byte_to_int(a[31].clone())))
+    return a, h.slice(32, 64)
+}
+
+# k times the base point, encoded, by s2n-bignum.
+func base_times(k: &list<byte>) list<byte> {
+    zero: list<byte>
+    for zero.len() < 32 { zero.push(0x00) }
+    # The point (0, 1), which changes nothing.
+    neutral := zero.clone() + zero.clone()
+    neutral[32] = 0x01
+    p := s2n::edwards_times(&zero, &neutral, k)
+    return s2n::edwards_encode(&p)
+}
+
+# p - x for x from 0 to p, little-endian, where p is 2^255 - 19.
+func negated(x: &list<byte>) list<byte> {
+    out: list<byte>
+    borrow := 0
+    for i := 0; i < 32; i = i + 1 {
+        top  := if i == 0 { 237 } else { if i == 31 { 127 } else { 255 } }
+        left := top - bits::byte_to_int(x[i.clone()].clone()) - borrow
+        borrow = if left < 0 { 1 } else { 0 }
+        out.push(bits::low_byte(left + 256 * borrow))
+    }
+    return out
+}
+
+# SHA-512 of three pieces modulo the order of the base point, by s2n-bignum.
+func hashed(a: &list<byte>, b: &list<byte>, message: &list<byte>) list<byte> {
+    all := a.clone() + b.clone()
+    all = all + message.clone()
+    h := sha512::sum(&all)
+    return s2n::n25519_mod(&h)
 }
 
 # Signs message with a 32-byte Ed25519 private seed, producing a 64-byte RFC 8032 signature.
 func sign(seed: &list<byte>, message: &list<byte>) (list<byte>, err) {
     if !valid_key_len(seed.len()) { return [], error("ed25519: seed must be 32 bytes") }
+    if s2n::s2n_ready() {
+        a, prefix := secret_halves(seed)
+        none: list<byte>
+        public := base_times(&a)
+        r      := hashed(&prefix, &none, message)
+        point  := base_times(&r)
+        k      := hashed(&point, &public, message)
+        return point + s2n::n25519_madd(&k, &a, &r), noerr
+    }
+    return plain_sign(seed, message), noerr
+}
+
+func plain_sign(seed: &list<byte>, message: &list<byte>) list<byte> {
     l := group_l()
     a, prefix := expand_seed(seed)
     ab      := int_to_le32(a.clone())
@@ -499,22 +571,42 @@ func sign(seed: &list<byte>, message: &list<byte>) (list<byte>, err) {
     s      := mod_norm(r + k * a, l)
     sig    := r_enc
     for b in int_to_le32(s) { sig.push(b) }
-    return sig, noerr
+    return sig
 }
 
 # Verifies a 64-byte RFC 8032 Ed25519 signature against a 32-byte public key and message.
 func verify(pub_key: &list<byte>, message: &list<byte>, signature: &list<byte>) (bool, err) {
     if !valid_key_len(pub_key.len()) { return false, error("ed25519: public key must be 32 bytes") }
     if !valid_sig_len(signature.len()) { return false, error("ed25519: signature must be 64 bytes") }
+    if s2n::s2n_ready() {
+        a := s2n::edwards_decode(pub_key)
+        if a.len() == 0 { return false, noerr }
+        point := signature.slice(0, 32)
+        s     := signature.slice(32, 64)
+        # s has to be below the order of the base point, which is when nothing changes modulo that.
+        long := s.clone()
+        for long.len() < 64 { long.push(0x00) }
+        if s2n::n25519_mod(&long) != s { return false, noerr }
+        k := hashed(&point, pub_key, message)
+        # s B - k A has to be the point in the signature. -A is (-x, y).
+        x     := a.slice(0, 32)
+        minus := negated(&x) + a.slice(32, 64)
+        sum   := s2n::edwards_times(&k, &minus, &s)
+        return s2n::edwards_encode(&sum) == point, noerr
+    }
+    return plain_verify(pub_key, message, signature), noerr
+}
+
+func plain_verify(pub_key: &list<byte>, message: &list<byte>, signature: &list<byte>) bool {
     l := group_l()
     a_pt, aerr := point_decode(pub_key)
-    if aerr != noerr { return false, noerr }
+    if aerr != noerr { return false }
     r_bytes: list<byte>
     for i := 0; i < 32; i = i + 1 { r_bytes.push(signature[i.clone()].clone()) }
     r_pt, rerr := point_decode(&r_bytes)
-    if rerr != noerr { return false, noerr }
+    if rerr != noerr { return false }
     s := le_to_int(signature, 32, 32)
-    if s >= l { return false, noerr }
+    if s >= l { return false }
     k_in := r_bytes
     for i := 0; i < 32; i = i + 1 { k_in.push(pub_key[i.clone()].clone()) }
     for i := 0; i < message.len(); i = i + 1 { k_in.push(message[i.clone()].clone()) }
@@ -528,7 +620,7 @@ func verify(pub_key: &list<byte>, message: &list<byte>, signature: &list<byte>) 
     # Compares X / Z and Y / Z without dividing.
     ok_x := fe_to_bytes(fe_mul(lhs.0, rhs.2.clone())) == fe_to_bytes(fe_mul(rhs.0, lhs.2.clone()))
     ok_y := fe_to_bytes(fe_mul(lhs.1, rhs.2)) == fe_to_bytes(fe_mul(rhs.1, lhs.2))
-    return ok_x && ok_y, noerr
+    return ok_x && ok_y
 }
 
 law ed25519_key_and_sig_sizes {

@@ -127,7 +127,7 @@ func private_power(key: &Private, data: &list<byte>) (list<byte>, err) {
         parts.push(modular::power(&one.0, data, &one.1))
     }
     out  := modular::join(&key.p, &key.q, &parts[0], &parts[1], &key.inverse)
-    back := modular::power(&key.public.ready, &out, &key.public.exponent)
+    back := modular::power_public(&key.public.ready, &out, &key.public.exponent)
     if !hmac::equal(&back, data) { return zero, error("rsa: the signature came out wrong") }
     return out, noerr
 }
@@ -180,7 +180,7 @@ func sign_pss(key: &Private, digest: &list<byte>, salt: &list<byte>) (list<byte>
 # What a signature was made from, or nothing if it can't be one.
 func opened(key: &Public, signature: &list<byte>) list<byte> {
     if signature.len() != key.size || !below(signature, &key.modulus) { return [] }
-    return modular::power(&key.ready, signature, &key.exponent)
+    return modular::power_public(&key.ready, signature, &key.exponent)
 }
 
 # Tells whether signature is an RSASSA-PSS signature of a SHA-256 digest, with a salt of 32 bytes.

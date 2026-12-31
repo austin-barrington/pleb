@@ -9,6 +9,8 @@
 
 import std/math/bits
 
+import host/s2n
+
 # A modulus, made ready. limbs is the modulus, low is -1 / modulus modulo 2^26, and square is R^2 modulo it.
 struct Modulus {
     size:   int,
@@ -222,7 +224,69 @@ func raise(m: &Modulus, base: &list<int>, exponent: &list<byte>) list<int> {
 }
 
 # Returns data ^ exponent modulo the modulus, as big-endian bytes of the modulus' size. data can have any size.
+#
+# On Linux x86-64, where the exponent has the size of the modulus, a multiple of 8, s2n-bignum does this, whose machine
+# code is formally proved (see hardening/AUDIT.md).
 func power(m: &Modulus, data: &list<byte>, exponent: &list<byte>) list<byte> {
+    if !proven_size(m) || exponent.len() != m.size { return plain_power(m, data, exponent) }
+    base := little(m, data)
+    e    := reversed(exponent)
+    n    := little_modulus(m)
+    out  := s2n::mod_power(&base, &e, &n)
+    return reversed(&out)
+}
+
+# The same for an exponent that everybody may know: how long it takes depends on the exponent.
+func power_public(m: &Modulus, data: &list<byte>, exponent: &list<byte>) list<byte> {
+    top := 0
+    for top < exponent.len() && exponent[top.clone()] == 0x00 { top = top + 1 }
+    if !proven_size(m) || top == exponent.len() { return plain_power(m, data, exponent) }
+    n      := little_modulus(m)
+    square := s2n::mont_square(&n)
+    base   := little(m, data)
+    base = s2n::mont_mul(&base, &square, &n)
+    out: list<byte>
+    for i := top; i < exponent.len(); i = i + 1 {
+        b := bits::byte_to_int(exponent[i.clone()].clone())
+        for bit := 7; bit >= 0; bit = bit - 1 {
+            set := bits::bit_and(bits::shr(b.clone(), bit.clone()), 1) == 1
+            if out.len() > 0 {
+                out = s2n::mont_mul(&out, &out, &n)
+                if set { out = s2n::mont_mul(&out, &base, &n) }
+            } else if set {
+                out = base.clone()
+            }
+        }
+    }
+    one: list<byte> = [0x01]
+    for one.len() < m.size { one.push(0x00) }
+    out = s2n::mont_mul(&out, &one, &n)
+    return reversed(&out)
+}
+
+func proven_size(m: &Modulus) bool { return s2n::s2n_ready() && m.size > 0 && m.size <= 512 && m.size % 8 == 0 }
+
+func reversed(data: &list<byte>) list<byte> {
+    out: list<byte>
+    for i := data.len() - 1; i >= 0; i = i - 1 { out.push(data[i.clone()].clone()) }
+    return out
+}
+
+func little_modulus(m: &Modulus) list<byte> {
+    n := to_bytes(&m.limbs, m.size.clone())
+    return reversed(&n)
+}
+
+# data as a number of the modulus' size that is the same modulo it, little-endian.
+func little(m: &Modulus, data: &list<byte>) list<byte> {
+    if data.len() == m.size { return reversed(data) }
+    base  := reduced(m, data)
+    plain := leave(m, &base)
+    out   := to_bytes(&plain, m.size.clone())
+    return reversed(&out)
+}
+
+func plain_power(m: &Modulus, data: &list<byte>, exponent: &list<byte>) list<byte> {
     base   := reduced(m, data)
     out    := raise(m, &base, exponent)
     result := leave(m, &out)
