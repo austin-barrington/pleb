@@ -1373,6 +1373,23 @@ func main() err {
         data.push(0x7a)
         if data.len() != size + 1 || kept.len() != size || data.slice(0, size) != kept { return error("reserve") }
     }
+    # A list that map() has made holds its bytes in another way.
+    for size in [0, 1, 3, 300] {
+        numbers: list<int>
+        for i := 0; i < size; i = i + 1 { numbers.push(i.clone()) }
+        made := numbers.map(func(x: int) byte { return bits::low_byte(x) })
+        want: list<byte>
+        for i := 0; i < size; i = i + 1 { want.push(bits::low_byte(i.clone())) }
+        kept := made.clone()
+        buf  := bytes::Buffer{data: made.clone()}
+        bytes::write_str(&mut buf, "xyz")
+        bytes::write_bytes(&mut buf, &made)
+        if buf.data != want + "xyz".bytes() + want { return error("write to a list that map() made") }
+        bytes::reserve(&mut made, 1000)
+        if made != want { return error("reserve in a list that map() made") }
+        bytes::append(&mut made, &kept, 0, kept.len())
+        if made != want + want || kept != want { return error("append to a list that map() made") }
+    }
     long: list<byte>
     piece := "0123456789abcdef".bytes()
     for i := 0; i < 100000; i = i + 1 { bytes::append(&mut long, &piece, 0, 16) }
