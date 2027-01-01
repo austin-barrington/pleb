@@ -201,8 +201,8 @@ func parse_host_port(addr: str) (str, int, err) {
     return host, port, noerr
 }
 
-# Opens a TCP listening socket on host:port (port 0 chooses an available ephemeral port). host is an IPv4 or IPv6
-# address. On "::" it accepts IPv4 connections too, whose peer_host is then an IPv4 address.
+# Opens a TCP listening socket on host:port (port 0 chooses an available ephemeral port). host is an IPv4 address, or
+# on Linux an IPv6 address too. On "::" it accepts IPv4 connections as well, whose peer_host is then an IPv4 address.
 func listen_tcp(host: str, port: int) (TcpListener, err) {
     empty := TcpListener{fd: -1, host: host.clone(), port: 0, closed: true}
     if !valid_bind_port(port.clone()) { return empty, error("net: port out of range 0..65535") }
