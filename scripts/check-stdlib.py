@@ -1377,7 +1377,47 @@ func all() err {
     twice, e8 := net::poll_many([a.fd.clone(), a.fd.clone()], [net::poll_in(), net::poll_out()], 5000)
     if e8 != noerr { return e8 }
     if twice != [0, 4] { return error("the same one twice") }
+    # Also when it has to wait, and the others go on then too.
+    l, e9 := net::listen_tcp("127.0.0.1", 0)
+    if e9 != noerr { return e9 }
+    m, e10 := net::listen_tcp("127.0.0.1", 0)
+    if e10 != noerr { return e10 }
+    for i := 0; i < 4 * task::workers(); i = i + 1 { h2 := task::spawn(ended, mark.clone(), 20) }
+    both25, e25 := net::poll_many([l.fd.clone(), l.fd.clone()], [net::poll_in(), net::poll_in()], 400)
+    if e25 != noerr { return e25 }
+    if both25 != [0, 0] || mark.len() != 8 * task::workers() { return error("the same one twice, with a wait") }
+    # Several wait without end and one of them takes what came. The others go on waiting.
+    back := sync::channel<int>(100)
+    for i := 0; i < 8; i = i + 1 { h3 := task::spawn(taker, l.clone(), m.fd.clone(), back.clone()) }
+    e11 := time::sleep(time::ms(50))
+    if e11 != noerr { return e11 }
+    for i := 1; i <= 3; i = i + 1 {
+        k, e12 := net::dial_tcp("127.0.0.1", l.port.clone())
+        if e12 != noerr { return e12 }
+        e13 := time::sleep(time::ms(100))
+        if e13 != noerr { return e13 }
+        if back.len() != i { return error("%s of them came back for %s connections", back.len().to_str(), i.to_str()) }
+    }
+    for back.len() > 0 {
+        seen, e14 := back.recv()
+        if e14 != noerr { return e14 }
+        if seen != 1 { return error("one came back with nothing") }
+    }
     return noerr
+}
+
+# Waits without end for one of two listeners, and takes the connection if nobody else has.
+func taker(l: net::TcpListener, other: int, back: channel<int>) err {
+    e1 := net::set_listener_nonblocking(&l, true)
+    if e1 != noerr { return e1 }
+    for {
+        came, e2 := net::poll_many([l.fd.clone(), other.clone()], [net::poll_in(), net::poll_in()], -1)
+        if e2 != noerr { return e2 }
+        if came == [0, 0] { return back.send(0) }
+        c, got, e3 := net::accept_nb(&l)
+        if e3 != noerr { return e3 }
+        if got { return back.send(1) }
+    }
 }
 
 func main() err {
