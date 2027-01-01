@@ -615,6 +615,13 @@ func look_up(table: &list<int>, row: int, digit: int) Point {
 
 # Multiplies the base point by a scalar, with the same steps whatever the scalar.
 func base_times(table: &list<int>, k: Num) Point {
+    # base_table() is empty where s2n-bignum does this.
+    if table.len() > 0 { return table_times(table, k) }
+    made := plain_table()
+    return table_times(&made, k)
+}
+
+func table_times(table: &list<int>, k: Num) Point {
     digits: list<int>
     for raw in to_bytes(k) {
         b := bits::byte_to_int(raw)

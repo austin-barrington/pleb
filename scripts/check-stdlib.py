@@ -1619,6 +1619,8 @@ func all(expected: bool) err {
         small := seed.clone()
         small[0] = 0x01
         n := p256::from_bytes(&small)
+        ready := p256::base_table()
+        if p256::coordinates(p256::base_times(&ready, n.clone())) != p256::coordinates(p256::base_times(&table, n.clone())) { return error("p256: the table of base_table() does not serve") }
         if expected && p256::proven_times(n.clone(), &base) != p256::coordinates(p256::base_times(&table, n)) { return error("p256: points differ") }
         slow := modular::plain_power(&m, &u, &seed)
         if modular::power(&m, &u, &seed) != slow || modular::power_public(&m, &u, &seed) != slow { return error("modular: powers differ") }
