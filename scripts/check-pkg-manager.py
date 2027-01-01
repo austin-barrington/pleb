@@ -577,23 +577,29 @@ def main() -> int:
         assert before == [(pin_app / name).read_bytes() for name in ("pleb.toml", "pleb.sum")]
         print("  [ok] pleb get names the module that needs a newer version, and changes nothing")
 
-        # 10e. A library of a module, fetched alone, can import its siblings
+        # 10e. A library that uses its siblings comes with the whole module; one that does not comes alone
         kit_app = tmp / "kit-app"
         kit_app.mkdir()
         run_pleb(pleb, ["init", "example.com/acme/kitapp"], cwd=kit_app, env=git_env)
-        run_pleb(pleb, ["get", "github.com/acme/kit/cache"], cwd=kit_app, env=git_env)
-        kit_toml = (kit_app / "pleb.toml").read_text(encoding="utf-8")
-        assert '"github.com/acme/kit" = "v0.1.0"' in kit_toml, kit_toml
-        assert '"github.com/acme/kit/cache" = "v0.1.0"' in kit_toml, kit_toml
-        kit_main = "import std/io\nimport cache\n\nfunc main() err { return io::print(cache::wait_for(4).to_str()) }\n"
+        before = (kit_app / "pleb.toml").read_bytes()
+        r_part = run_pleb(pleb, ["get", "github.com/acme/kit/cache"], cwd=kit_app, env=git_env, check=False)
+        assert r_part.returncode != 0, r_part.stdout
+        assert "uses other parts of github.com/acme/kit" in r_part.stderr + r_part.stdout, r_part.stderr
+        assert before == (kit_app / "pleb.toml").read_bytes() and not (kit_app / "pleb.sum").exists()
+        run_pleb(pleb, ["get", "github.com/acme/kit/retry"], cwd=kit_app, env=git_env)
+        run_pleb(pleb, ["get", "github.com/acme/kit"], cwd=kit_app, env=git_env)
+        kit_main = (
+            "import std/io\nimport kit/cache\nimport retry\n\n"
+            "func main() err { return io::print((cache::wait_for(4) + retry::twice(1)).to_str()) }\n"
+        )
         (kit_app / "main.pleb").write_text(kit_main, encoding="utf-8")
         run_pleb(pleb, ["mod", "tidy"], cwd=kit_app, env=git_env)
         run_pleb(pleb, ["mod", "verify"], cwd=kit_app, env=git_env)
         kit_bin = kit_app / f"kit-demo{EXE_SUFFIX}"
         run_pleb(pleb, ["build", "--no-cache", "-o", str(kit_bin), "main.pleb"], cwd=kit_app, env=git_env)
         kit_out = subprocess.run([str(kit_bin)], capture_output=True, text=True, check=True).stdout.strip()
-        assert kit_out == "8", f"unexpected kit output: {kit_out!r}"
-        print("  [ok] a library fetched from inside a module imports its siblings")
+        assert kit_out == "10", f"unexpected kit output: {kit_out!r}"
+        print("  [ok] a library that uses its siblings is refused alone, and works with the whole module")
 
         # 10f. With nothing downloaded, a build says what to run, and that is enough
         clean_env = make_env(tmp, tmp / "clean-cache", None, git_cfg_extra)
@@ -602,7 +608,7 @@ def main() -> int:
         assert "run `pleb mod verify` to download it" in r_clean.stderr + r_clean.stdout, r_clean.stderr
         run_pleb(pleb, ["mod", "verify"], cwd=kit_app, env=clean_env)
         run_pleb(pleb, ["check", "main.pleb"], cwd=kit_app, env=clean_env)
-        (kit_app / "typo.pleb").write_text("import cache/nothing\n\nfunc main() err { return noerr }\n", encoding="utf-8")
+        (kit_app / "typo.pleb").write_text("import kit/nothing\n\nfunc main() err { return noerr }\n", encoding="utf-8")
         r_typo = run_pleb(pleb, ["check", "typo.pleb"], cwd=kit_app, env=clean_env, check=False)
         assert r_typo.returncode != 0 and "pleb mod verify" not in r_typo.stderr + r_typo.stdout, r_typo.stderr
         print("  [ok] a module that is not downloaded is reported with the command that fetches it")

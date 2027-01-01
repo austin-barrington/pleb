@@ -940,7 +940,6 @@ func git_fetch_module(mod_path: str, ver: str, target_dir: str) err {
     clone_dir  := paths::join(tmp_dir.clone(), "repo")
     sub_is_maj := subdir != "" && manifest::is_major_suffix(subdir.clone())
     ok         := false
-    sub_tagged := false
     last_err   := ""
     if subdir != "" && !sub_is_maj {
         sub_tag := subdir.clone() + "/" + ver.clone()
@@ -951,7 +950,6 @@ func git_fetch_module(mod_path: str, ver: str, target_dir: str) err {
         }
         if ok1 {
             ok = true
-            sub_tagged = true
         } else {
             last_err = err1
             remove_tree_best_effort(clone_dir.clone())
@@ -994,38 +992,48 @@ func git_fetch_module(mod_path: str, ver: str, target_dir: str) err {
             return error("mod: subdirectory %s not found in %s@%s", subdir, mod_path, ver)
         }
     }
-    copy_err := copy_tree(src_dir, target_dir.clone())
-    if copy_err == noerr && subdir != "" && !sub_is_maj && !sub_tagged {
-        copy_err = link_to_parent(mod_path, subdir, ver, clone_dir, target_dir.clone())
-        if copy_err != noerr { remove_tree_best_effort(target_dir) }
+    if subdir != "" && !sub_is_maj {
+        whole := needs_whole(mod_path.clone(), subdir, clone_dir, src_dir.clone())
+        if whole != "" {
+            remove_tree_best_effort(tmp_dir)
+            return error("mod: %s uses other parts of %s; get the whole module with `pleb get %s`",
+                    mod_path,
+                    whole.clone(), whole)
+        }
     }
+    copy_err := copy_tree(src_dir, target_dir)
     remove_tree_best_effort(tmp_dir)
     return copy_err
 }
 
 # A subdirectory without a pleb.toml belongs to the module at the root of its
-# repository, and may import its siblings by that module's name. Fetched alone,
-# it gets a manifest that requires the same version of that module.
-func link_to_parent(
-    mod_path:   str,
-    subdir:     str,
-    ver:        str,
-    clone_dir:  str,
-    target_dir: str
-) err {
-    own_manifest  := paths::join(target_dir, "pleb.toml")
+# repository, and may import its siblings by that module's name. Alone it does
+# not build then. Returns the name of the module in that case, and "" if not.
+func needs_whole(mod_path: str, subdir: str, clone_dir: str, src_dir: str) str {
     root_manifest := paths::join(clone_dir, "pleb.toml")
-    if io::exists(own_manifest.clone()) || !io::exists(root_manifest.clone()) { return noerr }
+    if io::exists(paths::join(src_dir.clone(), "pleb.toml")) || !io::exists(root_manifest.clone()) { return "" }
     src, re := io::read_file(root_manifest)
-    if re != noerr { return re }
+    if re != noerr { return "" }
     pn, root_mod, pv, pd, vd, rep, pe := manifest::parse_v2(src)
-    if pe != noerr { return error("mod: pleb.toml of %s@%s: %s", mod_path, ver, pe) }
-    if root_mod.clone() + "/" + subdir != mod_path { return noerr }
-    no_paths: map<str, str>
-    deps: map<str, str>
-    deps.put(root_mod, ver)
-    lines := manifest::format_v2("", mod_path, pv, &no_paths, &deps, &no_paths)
-    return tooling::write_lines(own_manifest, lines)
+    if pe != noerr || root_mod.clone() + "/" + subdir != mod_path { return "" }
+    parts := root_mod.split("/")
+    short := parts[parts.len() - 1].clone()
+    # A folder or file of its own by that name comes first.
+    own := paths::join(src_dir.clone(), short.clone())
+    if io::exists(own.clone()) || io::exists(own + ".pleb") { return "" }
+    files, we := walk_rel_files(src_dir.clone())
+    if we != noerr { return "" }
+    for rel in files {
+        if !rel.ends_with(".pleb") || rel.ends_with("_test.pleb") { continue }
+        text, te := io::read_file(paths::join(src_dir.clone(), rel))
+        if te != noerr { continue }
+        imports, ie := parser::import_paths(text)
+        if ie != noerr { continue }
+        for name in imports {
+            if name == short || name.starts_with(short.clone() + "/") { return root_mod }
+        }
+    }
+    return ""
 }
 
 # ---------------------------------------------------------------------------
